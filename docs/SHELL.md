@@ -1,0 +1,2076 @@
+# hyper-shell in Rust: the shell's structure and the contracts of phases P1 and P2
+
+Version 0.0.1. Sections 1 to 19 are the shell's structure and the contract of
+phase P1; sections 20 to 35 the contract of phase P2 (its eight build agents:
+`p2-core`, `p2-notifications`, `p2-shade`, `p2-quick-settings`,
+`p2-tiles-network`, `p2-tiles-display`, `p2-tiles-tools`,
+`p2-osd-power-tray-dialogs`), which adds to P1's sections where it says so.
+Phase P3's contract is `docs/SHELL-P3.md`, the screenshot application's
+`docs/SCREENSHOT.md`, hyper-dialog's `docs/DIALOG.md`. Fleet 3: phase P4
+(the lock screen, the on-screen keyboards) and the plan of the shared files
+for the whole fleet are `docs/SHELL-P4.md` (section 12: P5 and the idle
+policy of `docs/SHELL-P5.md`, the owner's newest changes of
+`docs/NEXT-PORT.md` and the settings application of `docs/SETTINGS.md` plug
+in there; the shared files are `shell-core`'s in that fleet).
+
+Binding for the build agents of phase P1 (`shell-core`,
+`shell-surfaces`, `shell-wallpaper-dock`), together with the stubs in
+`crates/hyper-shell/src/`: the stubs' public items (names, types, signatures,
+doc comments) are as binding as this text. Where something cannot work as
+written, implement the closest working form, keep the other owners' files
+compiling, and report it under `contract_issues`. HyperTK's `docs/API.md`
+section 2 (threading, errors, logging, unsafe, portability, headers, tests)
+and the translation rules of `docs/PORT-MAP.md` section 3 (with HyperTK's
+`docs/api/hypertk.md` section 10, which overrides them) apply. The reference
+is the QML shell's working tree as it is now.
+
+Contents: 1 Scope, 2 Ownership, 3 Conventions, 4 The shell context,
+5 Services, 6 Startup, shutdown, command line, 7 Screens and modules,
+8 Windows, 9 IPC, 10 Dev hooks, 11 Settings, 12 Theme, fonts, shaders,
+13 Panel details, 14 Phase seams, 15 Logging, 16 File mapping, 17 Tests,
+18 Done, 19 Comparison with the QML shell; phase P2: 20 Scope,
+21 Ownership, 22 Conventions, 23 The shell context, 24 Services, 25 Native
+replacements, 26 Modules, screens, the panel, 27 Windows, 28 IPC, 29 Dev
+hooks, 30 Agents and dialogs, 31 Quick settings and the shade, 32 Logging,
+33 File mapping, 34 Tests, 35 Done.
+
+## 1. Scope
+
+P1 ports, 1:1 (the same behaviour, layout rules, constants, IPC functions and
+dev hooks): `shell.qml`, `ScreenShell.qml`; the Core files P1's modules need;
+all ten `Widgets`; `Modules/Frame`; `Modules/Panel/Panel.qml`;
+`Modules/Wallpaper/Wallpaper.qml` (image and shader; the video is P5);
+`Modules/Dock` (with `DockDefaults.qml`); `Modules/Debug`; the shaders
+`frame.frag` and `wallpaper.frag`; `tools/hyper-shell.in` (the command line)
+and `tools/build-shaders.sh` (`build.rs`).
+
+**The Core files, checked against the QML** (PORT-MAP section 6 named a set;
+this is the decided one): `Fonts`, `HyprlandDecoration`, `Inputs`,
+`Overrides`, `RunningApps`, `ScreenProfile`, `Settings`, `ShellState`,
+`Theme`, `Version` as PORT-MAP says, and besides:
+
+| file | why it is in P1 |
+|---|---|
+| `Core/HomeItems.qml` | the dock's items (`Dock.qml` `HomeItems.dock()`, `keyOf`, `entryOf`, `resolve`), DockDefaults' pins reach the dock only through it, RunningApps keys apps with `keyOf` |
+| `Core/KeyboardState.qml` | ScreenProfile's `keyboardInset` and `keyboardRect`, the frame's dock stash, FolderPanel's name field; its IPC target `frame` (`frame inset` is the dev hook for trying the frame without the keyboard) |
+| `Core/FolderState.qml` | DockButton opens dock folders there; FolderPanel and the wallpaper read it |
+| `Modules/Shade/ShadeControl.qml` | the panel's and the desktop's pull of the shade, the frame's shade surface (the shade itself is P2) |
+
+`Core/PidFile.qml` is not used by any P1 file (NightLight and ScreenRecorder
+use it): it moves to P2. `Core/DragController.qml` and
+`Modules/Home/DesktopGrid.qml` are P3; P1 holds their **seams** (section 14).
+
+Sizes: 5,404 lines of QML, GLSL and launcher in the current tree (PORT-MAP's
+P1 count was 4,683 before the four files above).
+
+## 2. Ownership
+
+Three builders work in parallel; every file belongs to one owner; nobody edits
+another owner's file. A builder may add private submodules only inside its own
+files (`mod foo;` in `x.rs`, the file in `src/<dir>/x/foo.rs`).
+
+**Final, written by the contract, never edited by builders**: `src/main.rs`,
+every `mod.rs` (`core`, `services`, `widgets`, `frame`, `panel`, `dock`,
+`wallpaper`, `home`, `shade`, `debug`), `src/shaders.rs`, `build.rs`,
+`crates/hyper-shell/shaders/*`, `data/org.hyperde.shell.gschema.xml`,
+`data/fonts/*`, this document. A needed change is a contract issue.
+
+| owner | files |
+|---|---|
+| `shell-core` | `src/cli.rs`, `context.rs`, `ipc.rs`, `shell.rs`, `screen_shell.rs`; `src/services/{hyprland,toplevels,desktop_entries,battery,network,clock}.rs`; `src/core/{fonts,folder_state,home_items,hyprland_decoration,inputs,keyboard_state,overrides,running_apps,screen_profile,settings,shell_state,theme,version,drag_controller}.rs`; `src/shade/shade_control.rs`; `src/debug/profile_overlay.rs`; `tests/common/mod.rs`, `tests/rig_shell.rs`; **the crate's `Cargo.toml`** |
+| `shell-surfaces` | `src/widgets/{app_icon,drop_outline,folder_icon,folder_panel,icon,item_menu,press_tracker,round_icon_button,toggle_switch,wallpaper_view}.rs`; `src/frame/{edge_exclusion,frame_window}.rs`; `src/panel/panel.rs`; `tests/rig_frame_panel.rs` |
+| `shell-wallpaper-dock` | `src/wallpaper/wallpaper.rs`; `src/dock/{dock,dock_button,dock_defaults}.rs`; `src/home/desktop_grid.rs` (the seam); `tests/rig_wallpaper_dock.rs` |
+
+Already complete in the stubs (their owner keeps and tests them):
+`core/version.rs`, `core/drag_controller.rs` (the inert seam),
+`shade/shade_control.rs`, `home/desktop_grid.rs` (the empty seam),
+`services/network.rs` (no backend in P1), `shell::module_names`,
+`screen_shell::exclusion_size`, the data types in `item_menu.rs`
+(`MenuAction`, `MenuSide`), `folder_icon.rs` (`PreviewItem`),
+`toplevels.rs` (`Toplevel`, `WindowSnapshot`, `snapshot`),
+`desktop_entries.rs` (`AppEntry` but `command`), `settings.rs`
+(`KeyboardPosition`, the schema tests).
+
+The crate's manifest is shell-core's (one write of the complete file). It
+already has every dependency the three builders need: `hyper-shell-logic`,
+`hypertk`, `hypertk-color`, `hypertk-shaders`, `hypertk-svc-desktop`,
+`hypertk-svc-hyprland`, `libc`, `log`, `serde`, `serde_json`; build:
+`hypertk-shaders` (compiler); dev: `hypertk-xtask`, `png`. shell-core adds
+`hypertk-svc-wayland` and `hypertk-svc-system` (root
+`[workspace.dependencies]` by relative path, `Cargo.lock` offline) once they
+build, and `hypertk = { workspace = true, features = ["testing"] }` under
+`[dev-dependencies]` once HyperTK's manifest declares the feature (its
+`src/testing.rs` with `HeadlessWindow` is being added by the fixes agent;
+`docs/api/hypertk.md` section 9). The other builders report any further need
+to shell-core's result instead of editing.
+
+## 3. Conventions
+
+- **Components.** A QML component is a `pub struct` with `pub fn new(shell:
+  &Shell, ...) -> Rc<Self>` (windows: `Result<Rc<Self>, hypertk::Error>`);
+  an item's root is `pub item: Item`, a window's `pub window: LayerWindow`.
+  The creator keeps the `Rc` (a field of the parent) for the object's life;
+  closures that need the object capture `Rc::downgrade` (no cycles).
+- **Members.** QML `readonly property` → `pub x: Memo<T>`; a property the
+  parent sets or binds → `pub x: Prop<T>`; `signal` → `pub x: Signal<T>`;
+  a function called from outside → `pub fn`. Names are the QML's in snake
+  case, the doc comment names the QML member in backticks. Internal QML
+  properties may stay private. Public items are the stub's; a builder may
+  add private fields and items; a missing public item is a contract issue
+  (add it, additively, in your own file, and report it).
+- **Numbers.** Layout values are `f64` in the screen's logical pixels, as
+  hyper-shell-logic computes them; rectangles are
+  `hyper_shell_logic::geometry::Rect`. Item geometry is HyperTK's `f32`:
+  convert at the item with `core::item_rect` / `core::layout_rect`. Times are
+  ms `f64` from `core::now_ms()` (`Date.now()`). JS number semantics where
+  they show (`Math.round`, `toFixed`, number to text) use
+  `hyper_shell_logic::js`.
+- **Order of effects.** QML runs a property's handlers at each assignment;
+  `Prop::set` outside a batch does the same, so a QML sequence of
+  assignments stays a sequence (no `batch` where the QML has none; input and
+  frame handlers already run in HyperTK's batch). `Qt.callLater(f)` → the
+  loop's idle callback (`EventLoop::add_idle`); `Timer` → `hypertk::Timer`;
+  `Behavior` → `Prop::behavior(Anim::duration_ms(..).easing(..))`;
+  `NumberAnimation`/`SequentialAnimation`/`ScriptAction` →
+  `hypertk::PropertyAnimation`/`SequentialAnimation`/`ScriptAction`;
+  `FrameAnimation` → `hypertk::FrameAnimation`.
+- **Handlers** as `docs/api/hypertk.md` section 10 maps them: `MouseArea` →
+  an exclusive `PointHandler` (+ `HoverHandler`/`TapHandler`); accepted
+  devices map to HyperTK's device classes (a mouse is not a finger).
+- **Enums.** Closed sets internal to the shell are enums (`DrawerState`,
+  `DragPhase`, `FolderHost`, `KeyboardMode`, `BatteryState`,
+  `ExclusionEdge`, `DockAction`, `MenuSide`, `GridMode`); open string sets
+  the QML passes through (shade panel, menu host, played surface, settings'
+  enum keys) stay `String`.
+- **Headers.** A ported file starts with
+  `// Ported from hyper-shell (Apache-2.0):` / `//   <QML file>` /
+  `// See LICENSES/Apache-2.0.txt.` and `// PORT:` lines for deviations; a
+  new file with `// hyper-shell, no QML counterpart: ...`. Upstream notes the
+  QML file carries (DankMaterialShell, AOSP) stay in the Rust file.
+- **Stubs** start with `#![allow(unused_variables, dead_code)]`: the owner
+  removes it when the file is done. Dead-code warnings in the final files
+  go away as the owners wire them; each builder keeps its own files free of
+  warnings and clippy findings, and the last one to finish runs clippy
+  `-D warnings` on the whole crate.
+- **unsafe** only in `services/clock.rs` (`localtime_r`), with `// SAFETY:`.
+
+## 4. The shell context
+
+QML singletons become one context created once: `context::Shell =
+Rc<ShellContext>`, passed to every constructor. Fields (see `context.rs`):
+`app` (`None` only headless), `hooks` (`DevHooks`, section 10), `ipc`,
+`screens`, `screen_names`, `services` (section 5), and the singletons:
+`overrides`, `settings`, `theme`, `fonts`, `inputs`, `hyprland_decoration`,
+`keyboard_state`, `shell_state`, `shade_control`, `home_items`,
+`running_apps`, `folder_state`, `drag_controller` (`DragController`,
+Core/DragController.qml), `overview_gesture` (`OverviewGesture`,
+Modules/Recents/OverviewGesture.qml: the swipe that gesture navigation shares
+with the overview; P3, docs/SHELL-P3.md section 12); P2's singletons are made
+on first use through accessors (section 23).
+
+`ShellContext::new(app, hooks)` creates, in this order: the IPC server
+(`ipc::bind`; `AddrInUse` → error, section 6); the services (Hyprland,
+desktop entries, toplevels, battery, network, clock); `Overrides::from_env`;
+`Settings::open` (migration first, section 11); `Theme::new`; `Fonts::load`
+(the app's font database, the data directory); `Inputs::new`;
+`HyprlandDecoration::new`; `KeyboardState::new`; `ShellState::new`;
+`ShadeControl::new`; `HomeItems::new`; `RunningApps::new`;
+`FolderState::new`; `DragController::connect` (P1: `DragController::new`;
+P3's R2 switches it, with the new `screens` parameter of
+`Singletons::new`); `OverviewGesture::new` (R2); then registers the IPC targets
+`shell` (`ShellState::register_ipc`) and `frame`
+(`KeyboardState::register_ipc`) and keeps their handlers. The QML creates
+singletons on first use; creating them all at the start changes nothing
+observable (ScreenProfile reads every one of them at once anyway).
+
+`ShellContext::headless(options)` makes the same context without Wayland,
+dconf, IPC or service backends, for unit tests: `Settings::in_memory`, the
+adapters' `headless()` constructors, `Fonts::fallback()`, `screen_names`
+from the options. shell-core implements `headless`, `ScreenProfile::new`
+and the singletons' constructors first: the other builders' unit tests use
+them (until then those tests fail; they are written against this contract
+anyway, and their builders finish once shell-core's pieces have landed).
+
+## 5. Services
+
+The QML reads Quickshell's service types; the shell reads narrow adapters in
+`src/services/` (shell-core's), each bound to a HyperTK service. Builders of
+modules use only the adapters.
+
+| adapter | replaces | bound to | without backend |
+|---|---|---|---|
+| `HyprlandState` | `Hyprland.monitorFor(s).lastIpcObject`, `refreshMonitors()`, `focusedMonitor`, `rawEvent`, `dispatch()`, `hyprctl -j` requests | `hypertk_svc_hyprland::Hyprland` (`subscribe` → `monitors`/`focused_monitor`, `subscribe_events` → `raw_event`, `dispatch_detached`, `refresh`, `ipc().request` on the loop's executor) | no monitors, no events, requests fail `NotConnected` |
+| `Toplevels` | `ToplevelManager.toplevels`, `activeToplevel`, `Toplevel.{appId,title,activated,screens,activate()}` | `hypertk_svc_wayland::toplevels::Toplevels` (`new(conn, globals)`, `list`, `active`, `subscribe` with `ToplevelsChange`; a toplevel's `app_id`, `title`, `state().activated`, `outputs()` mapped to screen names through `Screen::wl_output`, `activate(seat)`) | empty |
+| `DesktopEntries` | `DesktopEntries.{applications,byId,heuristicLookup,applicationsChanged}`, `DesktopEntry.{id,name,icon,categories,execString,command,execute()}` | `hypertk_svc_desktop::Applications` (entries without `Exec` kept: they give windows icons; launching one fails) | no entries |
+| `Battery` | `UPower.displayDevice.{percentage,state,isLaptopBattery}` | `hypertk_svc_system::upower::UPower`'s display device (`PowerDevice`, `DeviceKind`, `DeviceState`, `UPowerChange`) | not a laptop battery |
+| `Network` | `Networking` (first Wi-Fi device, its connected network's `signalStrength`, a connected wired device) | NetworkManager in P2 (HyperTK batch 4) | no devices (P1) |
+| `SystemClock` | `SystemClock { precision: Minutes }` | a timer to each minute boundary, `localtime_r` | `fixed(time)` |
+
+Both service crates exist in HyperTK as stubs being specified now (their
+contracts will be `docs/api/hypertk-svc-wayland.md` and
+`docs/api/hypertk-svc-system.md`); what the shell needs from them, should
+their contracts differ: from foreign toplevels, the list in the
+compositor's order with each toplevel's app id, title, activated state and
+the outputs it is on, all with change notification, `activate()`, and the
+active toplevel; from UPower, the display device's `Percentage` (0 to 100),
+`State` (0 to 6), `Type` and `PowerSupply` with change notification.
+Quickshell's semantics the adapters keep: a desktop entry's id is the file
+id without `.desktop`; `byId` matches exactly, then in lower case, and sees
+`NoDisplay` entries; `heuristicLookup` is `byId`, then the first entry whose
+`StartupWMClass` equals the name, then the same ignoring case;
+`applications` are the entries of type Application that are neither
+`Hidden` nor `NoDisplay` (no `OnlyShowIn`/`TryExec` filtering); UPower's
+percentage is divided by 100; `isLaptopBattery` is `Type == Battery (2) &&
+PowerSupply`.
+
+**Interim backends** (shell-core switches inside the adapter's file when the
+service works; modules notice nothing): while `hypertk-svc-wayland`'s
+toplevels are not implemented, `Toplevels::connect` uses Hyprland's clients
+(`Change::Clients`/`ActiveWindow`: app id = `class`, `activated` = the active
+window, `screens` = the client's monitor's name, `activate()` = a dispatch
+focusing `address:0x<hex>`, written in 0.57.2's Lua dispatcher form checked
+against `Hyprland-0.57.2/src`); while `hypertk-svc-system`'s UPower is not
+implemented, `Battery::connect` has no backend. Each interim is listed in
+shell-core's result.
+
+As built (shell-core): both services work, so no interim is in use.
+`Toplevels::connect` binds `hypertk_svc_wayland::Toplevels` (outputs named
+through `Screen::wl_output`, `activate` with `Seat::wl_seat`) and falls back
+to Hyprland's clients only where the compositor has no foreign toplevel
+manager; `Battery::connect` follows `hypertk_svc_system::upower::UPower` on
+`Bus::system()` (`PowerDevice::fraction`, `state`, `is_laptop_battery`).
+`HyprlandState::raw_event` is emitted from an idle callback, after the
+service applied the event (the service calls its event subscribers before);
+`refresh_monitors` re-fetches every model (the service has no monitors-only
+refresh). A headless `HyprlandState` holds requests until a test answers them
+(`take_requests`, `PendingRequest::answer`) and records dispatches
+(`dispatched`).
+
+Launching (`DesktopEntries::launch`, Quickshell's `execute()`):
+`hypertk_svc_desktop::launch` with the action id; a `Terminal=true` entry in
+`terminals::preferred_terminal` (PORT: Quickshell ignores `Terminal`).
+
+P4's adapters (`pam`, `input_method`, `accessible_focus`, `logind`, fields of
+`Services` made after the agents): docs/SHELL-P4.md section 7.
+
+## 6. Startup, shutdown, command line
+
+`hyper-shell` (cli.rs, replacing `tools/hyper-shell.in`):
+
+- no argument: run the shell; `ipc ARGS...`: `hypertk::ipc::run_cli(
+  "hyper-shell", ARGS)` (`hyper-shell ipc shell drawer`, also `ipc call ...`
+  and `ipc show`; its exit codes); `--version`: `hyper-shell 0.0.1`;
+  `--help`/`-h`: `USAGE` on stdout, exit 0; anything else: `hyper-shell:
+  unknown argument X` and `USAGE` on stderr, exit 2.
+- Run: `hypertk_core::log::init()` (`HYPERTK_LOG`, default info);
+  `App::new(AppOptions { app_id: "hyper-shell", icon_theme, .. })` (the icon
+  theme: `org.gnome.desktop.interface icon-theme` when that schema is
+  installed, else HyperTK's default); `ShellContext::new`;
+  `ShellRoot::new`; SIGTERM and SIGINT (`EventLoop::add_signal`) quit the
+  loop with 0; `app.run()`; then `ShellRoot::close` (modules, then screens),
+  the context is dropped (the IPC socket goes). The compositor going away
+  ends `run` with an error: logged, exit 1.
+- Another instance (the IPC socket answers): `log::error!("another
+  hyper-shell is running ({path})")`, exit 1. A dconf that cannot be opened
+  is not fatal (section 11); a screen whose windows cannot be made is logged
+  and the other screens go on.
+
+## 7. Screens and modules
+
+`ShellRoot::new` (shell.rs):
+
+1. `hypertk::per_screen(app, ...)` makes a `ScreenShell` per screen (QML
+   `Variants { model: Quickshell.screens }`), disposed when the screen goes.
+   `ScreenShell::new` makes `ScreenProfile::new(shell,
+   ScreenInfo::from_screen(screen))`, `FrameWindow::new`, the `EdgePull`
+   (the pull from the top edge for the shade over a fullscreen window) and
+   the `SmallScreenLayout` (one window at a time on a phone-sized screen;
+   both docs/NEXT-PORT.md section 3.6), the four `EdgeExclusion`s (top,
+   bottom, left, right) with their `size` bound to
+   `screen_shell::exclusion_size(...)` of the frame's bands, dock edge and
+   thickness and the profile's `bottom_inset` (the bottom band, or the
+   on-screen keyboard lying over it) and `dock_gives_way`, and with
+   `HYPER_SHELL_DEBUG=1` a `ProfileOverlay`.
+2. `DockDefaults::new` once for all screens.
+3. The modules of `shell::module_names(HYPER_SHELL_MODULES)` in that order:
+   `load_module(shell, name)` (P2 adds `"Notifications"`, `"Shade"`, `"Osd"`,
+   `"PowerMenu"`, section 26; P3 `"AppDrawer"`, `"Home"`, `"Recents"`,
+   `"Navigation"`, docs/SHELL-P3.md section 12; P4 `"Lock"`, `"Keyboard"`,
+   docs/SHELL-P4.md; P5 `"Idle"`, `"Screensaver"`, the Rust shell's own
+   idle policy and screensaver, docs/SHELL-P5.md sections 9, 10 and 13);
+   P1 has only `"Wallpaper"` (`Wallpaper::new`); a name this build has no
+   module for (the others until their phases, an empty name) logs `log::warn!("no module {name}")`
+   and is skipped; a module whose `new` fails is logged and the others go
+   on. Modules are kept as `Rc<dyn Module>` and closed at shutdown.
+
+`HYPER_SHELL_DISPLAYS` is not a screen filter: it gives an output's diagonal
+(Overrides, ScreenProfile's `display_override`), before the setting
+`displays`. Screens are HyperTK's (`Screens`, names = output names); the
+QML's `Quickshell.screens[0]` is `screen_names[0]`.
+
+## 8. Windows
+
+All layer windows are created with `LayerWindowOptions { output:
+Some(screen name), .. }` and have their QML colour (`Window::color`).
+
+| window | file | layer | anchors | exclusive zone | keyboard | input region | namespace |
+|---|---|---|---|---|---|---|---|
+| FrameWindow | frame/frame_window.rs | `frame_layer(up, covered)` (`raise::frame_layer`): Overlay while up (`ShellState.desktop_raised[s]`), else Bottom while a fullscreen window covers the screen (`covered_by_fullscreen(s)`), else Top; hidden for a 0 ms timer when it becomes covered while not up, so that it is remade in the Bottom layer (owner's changes after P3: docs/NEXT-PORT.md 3.1 and 4.2) | all | -1 | none | window minus the two cutouts' inner pixels; whole window while carrying a dock icon | `hyper-shell:frame` |
+| EdgeExclusion ×4 | frame/edge_exclusion.rs | Top | edge and both sides along it | `ceil(size)`; visible while `size > 0` | none | empty | `hyper-shell:frame-exclusion` |
+| WallpaperWindow | wallpaper/wallpaper.rs | Background; Overlay while raised (`ShellState.desktop_raised[s]`, docs/NEXT-PORT.md 4.2) | all | -1 | none; raised at home: exclusive while taking the keyboard or an overlay holds it, else on demand | whole window | `hyper-shell:wallpaper` |
+| ProfileOverlay | debug/profile_overlay.rs | Overlay | all | -1 | none | empty | `hyper-shell:debug` |
+
+Size 1×1 for EdgeExclusion (the anchors stretch it), 0×0 (stretched) for the
+others. Colours: frame, exclusions, overlay transparent; the wallpaper
+`Theme.surface` while it draws the wallpaper and is not raised, else
+transparent. The panel and the dock are items in the frame window: the panel
+at (0, 0, window width, `topBand`), the dock at `geometry.dock` shifted by
+`(dockStash - (dockGivesWay ? 1 : 0)) * dockStashTravel` in y.
+
+## 9. IPC
+
+`hyper-shell ipc TARGET FUNCTION [ARGS]` is `qs ipc call TARGET FUNCTION
+[ARGS]`; the socket is `$XDG_RUNTIME_DIR/hypertk-ipc/hyper-shell.sock`
+(HyperTK's wire format). P1's targets, exactly the QML's:
+
+| target | function | answer |
+|---|---|---|
+| `shell` | `drawer()` | void: `toggleAppDrawer("")` |
+| `shell` | `home()` | void: `closeAll()`, `goHome(focusedScreen())` |
+| `shell` | `toggleHome()` | void: `toggleHome("")`: on the focused screen, `leaveHome(name)` while it is home (the windows back), else `closeAll()`, `goHome(name)` (the dock's home button; HyperDE binds a lone Super to it). Added with the owner's changes after P3 (docs/NEXT-PORT.md 3.1) |
+| `shell` | `recents()` | void: `toggleRecents("")` |
+| `shell` | `shade(panel: string)` | void: `toggleShade("", panel)` |
+| `shell` | `power()` | void: `togglePowerMenu("")` |
+| `shell` | `lock()` | void: `lockRequested` |
+| `shell` | `close()` | void: `closeAll()` |
+| `shell` | `version(): string` | `0.0.1` |
+| `shell` | `wallpaper(path: string): string` | a non-empty path not starting with `/`: `the wallpaper's path must be absolute` (nothing set); else sets `Settings.wallpaper` and answers `the default wallpaper` for "" or the path |
+| `frame` | `inset(output: string, px: real): string` | without `HYPER_SHELL_DEV=1`: `HYPER_SHELL_DEV=1 needed`; else publishes the inset (mode `frame` and screen = output while px > 0, screen "" otherwise) and answers `JSON.stringify(frameInsets)` |
+| `frame` | `menu(output: string, host: string, x: real, y: real): string` | without dev: as above; else `requestItemMenu(output, {kind "test", name "Test"}, {container "test", host, output, rect (x, y, 0, 0), title "Test", actions [{label "Nothing", icon "check", run: nothing}], fromKeyboard false})`, answers `requested` |
+| `frame` | `state(): string` | `JSON.stringify({screen, mode, frameInsets, keyboardRects, target, shellField: {id, purpose, screen} or null})` |
+
+JSON answers are written as `JSON.stringify` writes them (`ipc::js_json`:
+compact, members in insertion order, whole numbers without a fraction). The
+targets register in this order: `shell`, `frame`.
+
+## 10. Dev hooks
+
+Read once at startup into `DevHooks` (context.rs) or where the QML reads them:
+
+| variable | read by | effect |
+|---|---|---|
+| `HYPER_SHELL_MODULES` | shell.rs | the modules to load (section 7) |
+| `HYPER_SHELL_DEBUG=1` | screen_shell.rs | the profile overlay on every screen |
+| `HYPER_SHELL_DISPLAYS` | core/overrides.rs | `{"<output>": {"diagonal": 6.1}}` |
+| `HYPER_SHELL_INPUT` | core/overrides.rs | `{"touch", "pointer", "keyboard", "tabletMode"}`; set, Inputs does not probe |
+| `HYPER_SHELL_HYPRCTL` | core/inputs.rs, core/hyprland_decoration.rs | a stand-in program run as the QML runs `hyprctl` (`-j devices`, `-j getoption NAME`), through hypertk-svc-desktop's processes; unset: the native IPC |
+| `HYPER_SHELL_TABLET_MODE_FILE`, else `HYPERDE_TABLET_MODE_FILE` | core/inputs.rs | the tablet-mode file (holds 1 while folded) |
+| `HYPER_SHELL_DEV=1` | core/keyboard_state.rs | `frame inset`, `frame menu` (later phases: the played fingers and keys) |
+| `XDG_SESSION_ID`, `HYPER_SHELL_LIBPAM`, `HYPER_SHELL_PAM_DIR` (P4) | lock/, services/logind.rs, services/pam.rs | docs/SHELL-P4.md section 6 |
+| `HYPER_SHELL_GAMEPAD_ROOT` (P5) | idle/gamepads.rs | docs/SHELL-P5.md section 12 |
+| `HYPER_SHELL_CONFIG_DIR` | core/settings.rs | where settings.json is migrated from |
+| `HYPRLAND_INSTANCE_SIGNATURE` | hyprland adapter, core/hyprland_decoration.rs | the compositor's IPC; `inHyprland` |
+| `XDG_*`, `HOME` | dock/dock_defaults.rs (through hypertk-svc-desktop's `XdgDirs`), the migration's config home | as the QML |
+| `HYPER_SHELL_DATA_DIR` (new) | core/fonts.rs | the data directory (default `<exe dir>/../share/hyper-shell`) |
+| `HYPERTK_LOG` (new) | cli.rs | the log filter |
+
+Gone with their programs: `HYPER_SHELL_MATUGEN` (hypertk-color replaces
+matugen). `HYPER_SHELL_DEV_DRYRUN` is read by no P1 file (`DevHooks` keeps
+it for P2).
+
+## 11. Settings
+
+**Schema.** `org.hyperde.shell` at `/org/hyperde/shell/`
+(`data/org.hyperde.shell.gschema.xml`; GLib's `glib-compile-schemas
+--strict` accepts it). Every member of settings.json:
+
+| settings.json | key | type | default |
+|---|---|---|---|
+| `wallpaper` | `wallpaper` | `s` | `''` |
+| `drawWallpaper` | `draw-wallpaper` | `b` | `true` |
+| `seedColor` | `seed-color` | `s` | `'#6750A4'` |
+| `darkMode` | `dark-mode` | `b` | `true` |
+| `colorScheme` | `color-scheme` | enum `scheme-monochrome` … `scheme-fruit-salad` (matugen's types) | `'scheme-tonal-spot'` |
+| `pinnedApps` | `pinned-apps` | `as` | `[]` |
+| `homeItems` | `home-items` | `s` (JSON) | `'{}'` |
+| `dockDefaultsApplied` | `dock-defaults-applied` | `b` | `false` |
+| `displaySize` | `display-size` | `d` | `1.0` |
+| `frameScale` | `frame-scale` | `d` | `1.0` |
+| `displays` | `displays` | `a{sa{sv}}` | `{}` |
+| `appsLaunched` | `apps-launched` | `a{sx}` | `{}` |
+| `doNotDisturb` | `do-not-disturb` | `b` | `false` |
+| `keyboardPositions` | `keyboard-positions` | `a{s(dd)}` | `{}` |
+| `keyboardModes` (P4, docs/SHELL-P4.md section 11) | `keyboard-modes` | `a{ss}` | `{}` |
+| `quickSettings` | `quick-settings` | `s` (JSON) | `'{}'` |
+| `nightLight` | `night-light`, `night-light-temperature`, `night-light-schedule`, `night-light-start`, `night-light-end` | `b`, `u` (1000–6000), enum `manual`/`custom`, `s`, `s` | `false`, `4000`, `'manual'`, `'22:00'`, `'06:00'` |
+| `screenEffects` | `invert-colors`, `color-correction`, `last-color-correction`, `extra-dim`, `extra-dim-intensity` | `b`, enum `none`…`grayscale`, enum `deuteranomaly`…`grayscale`, `b`, `d` (0–1) | `false`, `'none'`, `'deuteranomaly'`, `false`, `0.5` |
+| `keepAwake` | `keep-awake`, `keep-awake-until` | `b`, `x` | `false`, `0` |
+| `recentColors` | `recent-colors` | `as` | `[]` |
+| `screenRecord` | `screen-record-audio` | enum `none`/`device`/`microphone` | `'none'` |
+| `diskUsage` | `disk-usage-mount` | `s` | `'/'` |
+| (marker) | `settings-json-migrated` | `b` | `false` |
+
+The split objects' defaults are what the QML reads from their empty default
+objects (`nightLight.js`, `screenShader.js`, `recording.js`, `KeepAwake.qml`,
+`DiskUsage.qml`). Unlike PORT-MAP's proposal, `pinned-apps` stays a key:
+DockDefaults still writes the dock's first apps there and HomeItems takes
+them into `home-items`, as in the QML.
+
+**Compiling and finding it.** The shell embeds the XML
+(`settings::SCHEMA_XML`) and compiles it in memory at startup with
+hypertk-dconf (`parse_schema_xml`, `compile`, `CompiledSchemas::from_bytes`;
+`Settings::schema`), so it never depends on an installed schema. The
+installed copy (a later `xtask dist`: `share/glib-2.0/schemas/` with the XML
+and `gschemas.compiled`) serves GLib's tools and dconf-editor. Tests compile
+the XML into a private directory under `CARGO_TARGET_TMPDIR`
+(`hypertk::dconf::schema::compile_dir`) where they need a schema directory
+(`gsettings --schemadir`, when installed).
+
+**Binding.** `Settings::open(app, hooks)`: migration (below), then
+`Settings::bind(Rc::new(hypertk::dconf::Settings::new(app.dconf()?, schema,
+Some(SCHEMA_PATH))?), watcher from App::watch_dconf)`: every prop is a
+`hypertk::Setting`'s prop (reads the key, follows external changes, writes on
+set). dconf that cannot be opened (no session bus, ...): `log::warn!(
+"settings: dconf is not available: {error}")` and `Settings::in_memory(
+false)`: not ready, as the QML's settings with an unreadable file (HomeItems
+refuses changes, DockDefaults waits).
+
+A write that fails after the prop was set (no dconf writer service on the
+bus: the client reports the keys as changed, `own` and without a tag, after
+it dropped its overlay) keeps the value in memory, as Settings.qml keeps what
+it cannot write (`Bound::prop` ignores such a change, `is_failed_write`).
+Putting the value back would loop: `dockDefaultsApplied` reverts, DockDefaults
+decides again and writes the pins, HomeItems migrates them again (11 000
+changes of its model in 3 s on a bus without the writer; the regression test
+`settings_that_cannot_be_written_take_the_pins_into_the_dock_once` in
+`core/home_items.rs`). A write the schema rejects at once (out of range) is
+still put back.
+
+**Migration** (`settings::migrate_settings_json`, once): the file
+`hypertk::dconf::migrate::MigrationSources::locate(config_home,
+HYPER_SHELL_CONFIG_DIR)` finds (`$HYPER_SHELL_CONFIG_DIR/settings.json`, else
+`$XDG_CONFIG_HOME/hyperde/hyper-shell/settings.json` (HyperDE's), else
+`$XDG_CONFIG_HOME/hyper-shell/settings.json`; `config_home` from
+`XDG_CONFIG_HOME`, else `$HOME/.config`), with `hyperde_dir: None` (HyperDE's
+other files are not the shell's). `map_settings_json` maps the parsed file:
+
+- flat members to their keys as they are (`wallpaper`, `drawWallpaper`,
+  `seedColor`, `darkMode`, `dockDefaultsApplied`, `displaySize`,
+  `frameScale`, `doNotDisturb`), when their JSON type is the key's;
+- `colorScheme` when it is one of the enum's nicks (else skipped);
+- `pinnedApps`, `recentColors`: their string elements;
+- `homeItems`, `quickSettings`: the member's JSON text (member order kept);
+- `displays`: per output, numbers as `d`, booleans as `b`, strings as `s`
+  in the `a{sv}`; `appsLaunched`: numbers truncated to `x`;
+  `keyboardPositions`: entries with numeric `x` and `y`;
+- `nightLight` through `night_light::normalize_settings`, `screenEffects`
+  through `screen_shader::normalize`, `screenRecord` through
+  `recording::normalize_options`, `keepAwake` as `on === true` and
+  `until ?? 0`, `diskUsage` as `mount ?? "/"`;
+- a value equal to its key's default is not written; unknown members are
+  skipped.
+
+`hypertk_dconf::migrate` writes the mapped keys and the marker in one change
+set (its `map` returns, for each flattened leaf, the keys of the leaf's
+top-level member, computed once). A file that does not parse: `log::warn!(
+"settings: settings.json was not migrated: {error}")`, no marker (tried
+again next start). Success: `log::info!("settings: migrated {n} keys from
+{path}")`. No file: only the marker. The file is left as it is.
+
+## 12. Theme, fonts, shaders
+
+**Theme** (`core/theme.rs`): `scheme` starts as the baseline
+(`core::baseline::ROLES`); `generate()` takes the source colour from the
+wallpaper image when `Settings.wallpaper` is set (decoded at
+`hypertk_color::theme::extraction_size` with `hypertk::image::decode`,
+`source_colors_from_rgba(...)[0]`, on a worker thread, the result posted to
+the main loop) or from `seedColor`, and makes `role_table_for(source,
+colorScheme)`: `hypertk_color::theme::role_table_with(source, variant,
+0.0, SpecVersion::Spec2021, OnContainerTones::Original2021)`, the option that
+gives the light `onPrimaryContainer`, `onSecondaryContainer`,
+`onTertiaryContainer` and `onErrorContainer` tone 10 as matugen and
+`baseline.js` have them (hypertk-color.md section 6: with it the baseline
+seed equals `baseline.js` in all 49 roles). The 31 named roles are
+`Memo<Color>` picking `[dark, light]` by `Settings.darkMode`. Regeneration 50 ms after any of
+`wallpaper`, `seedColor`, `colorScheme` changed, and once at the start. No
+colours (an unreadable image, a seed that is not `#rrggbb`): the scheme stays,
+`log::warn!("the theme got no colours: {error}")`.
+
+**Font sizes.** QML's `font.pixelSize` is an `int`: Qt rounds the size the
+QML gives it to whole pixels (`qRound`), while item sizes and `opsz` keep
+the fraction. Every text and symbol size the QML sets through
+`font.pixelSize` goes through `widgets::icon::pixel_size` (the clock, the
+app icon's letter and label, the folder icon's letter, the item menu, the
+folder panel's field, `Icon`'s glyph; `Icon`'s item and `opsz` stay
+fractional). Observed in the rig at 0.667 px/dp (section 19).
+
+**Fonts** (`core/fonts.rs`): `data/fonts/google-sans-flex/GoogleSansFlex.ttf`
+(SIL OFL 1.1) and `data/fonts/material-symbols/MaterialSymbolsRounded.ttf`
+(Apache-2.0), copied unchanged from the QML shell with their licence files,
+are added to the app's `FontDb` from `<data dir>/fonts/...`; `Fonts.text`
+and `Fonts.icons` are their family names, else `sans-serif` and `Material
+Symbols Rounded` (FontLoader's fallback). Every `Text` takes
+`font_families` from `Fonts.text`, every symbol `Icon` its `symbol_family`
+from `Fonts.icons`. As built: the families are the faces' name-table
+families, as FontLoader's `name`; MaterialSymbolsRounded.ttf names its family
+(name ID 1, no ID 16) `DCommon Material Symbols Rounded` (fc-query agrees),
+so `Fonts.icons` is that name once the font loads.
+
+**Shaders**: `crates/hyper-shell/shaders/{frame,wallpaper}.frag` are the QML
+shell's files unchanged; `build.rs` compiles them with hypertk-shaders into
+`shaders::FRAME_FRAG` and `shaders::WALLPAPER_FRAG`. Their uniforms are set
+by name as the QML `ShaderEffect` properties: `widthPx`/`heightPx` the item
+size in logical px, colours as `UniformValue::Color`, cutouts as `vec4`
+edges; the frame's `shadowParam` `(dp(8), 0, 0, dp(4))`, `ambientParam`
+`(dp(14), 1, 0.125, 0)`, `shadowColor` shadow at alpha 0.25, `surfaceColor`
+surfaceContainer, `drawerColor` surface, `shadeColor` surface at alpha
+`ShadeControl.surface[screen]`.
+
+## 13. Panel details
+
+- The clock: `Qt.formatTime(clock.date, pattern)` with `pattern =
+  Qt.locale().timeFormat(Locale.ShortFormat).replace(/[^Hhm: ap]/g,
+  "").trim() || "HH:mm"`. The locale is `LC_ALL`, else `LC_TIME`, else
+  `LANG` (its part before `.`); `panel::clock_pattern` holds Qt's short
+  time patterns as Qt 6.12.1 reports them (observed with `qml`, offscreen)
+  and filters them: `C`, `POSIX`, unset → `HH:mm`; `en_US`, `en_CA`,
+  `en_AU`, `es_US` `h:mm\u{202f}Ap` → `h:mmp`; `en_GB`, `de_DE`, `fr_FR`,
+  `pl_PL`, `zh_CN` → `HH:mm`; `ja_JP` → `H:mm`; `ko_KR` `Ap h:mm` →
+  `p h:mm`; `zh_TW` `Aph:mm` → `ph:mm`; `hi_IN`, `ar_EG` `h:mm Ap` →
+  `h:mm p`; any other locale `HH:mm`. `format_time` as Qt formats them (no
+  am/pm marker remains, so `h` is 0–23 and the lone `p` is literal):
+  `h:mmp` at 14:35 is `14:35p`, at 9:05 `9:05p` (observed).
+- `batteryIcon()`: charging or fully charged → `battery_charging_full`;
+  else `level = round(percentage * 7)` (JS rounding), `battery_full` at 7 or
+  more, else `battery_{max(0, level)}_bar`; shown while `isLaptopBattery`,
+  rotated 90°.
+- `wifiIcon()`: no connected network `signal_wifi_off`; strength > 0.75
+  `signal_wifi_4_bar`, > 0.5 `network_wifi_3_bar`, > 0.25
+  `network_wifi_2_bar`, else `network_wifi_1_bar`; `lan` (filled) while a
+  wired device is connected, the Wi-Fi icon only without one.
+- Sizes: icons `dp(17)`, clock `dp(14)` medium; start group spacing `dp(6)`,
+  row spacing `dp(4)`, end group spacing `dp(4)`; right margin `endInset -
+  round(iconSize * 2 / 24)`.
+- Input: a tap or click toggles the shade (`clicked`); a finger or pen
+  dragging down (`DragHandler`, y only, touch and stylus) drives
+  `ShadeControl` (`begin_drag` unless the shade is open here, `move_drag`
+  with the translation, `end_drag` with the last velocity); the pointing
+  hand over it.
+
+## 14. Phase seams
+
+What P1's files meet that later phases fill, so that P1 builds and runs now
+and later phases change only their own files:
+
+| seam | P1 state | filled by |
+|---|---|---|
+| `core/drag_controller.rs` | inert: idle, keeps zones, `begin` false (a dock item's long press asks for its menu only; a pointer's drag of an item does nothing) | filled by P3 (docs/SHELL-P3.md): `Core/DragController.qml`, keeping its public items |
+| `home/desktop_grid.rs` | an empty item; `item_at` none | filled by P3 (docs/SHELL-P3.md): `Modules/Home/DesktopGrid.qml` |
+| item menus (`ShellState.item_menu_requested`) | emitted (dock items); nobody hosts them | filled by P3 (docs/SHELL-P3.md: the home overlay) and P2 (the shade and heads-up windows, section 31) |
+| `ShellState.drawer_pointer_played` | the dock and the wallpaper take it | filled by P3 (docs/SHELL-P3.md): `appdrawer drag` emits it |
+| the panel's notification icons and tray | empty places, as the QML panel without those files | P2 (`NotificationIcons`, `panel/panel_tray.rs`; section 26) |
+| `Network` adapter | no backend | P2 (NetworkManager; section 24) |
+| `KeyboardState` writers, `ShellState.locked` | written only by `frame inset` | P4 (Keyboard, Lock; docs/SHELL-P4.md) |
+| `ShadeControl` consumers (`drag_released`, `surface`) | the frame draws `surface` | P2's shade (section 26) |
+| `FolderPanel`, `ItemMenu`, `RoundIconButton`, `ToggleSwitch` | ported, tested headless, hosted by no P1 window | P2, P3 |
+
+## 15. Logging
+
+`log::warn!`/`info!` with the QML's texts:
+
+| text | level | file |
+|---|---|---|
+| `` `${name} is not JSON: ${error}` `` | warn | core/overrides.rs |
+| `HomeItems: the settings are not read yet; the change is dropped` | warn | core/home_items.rs |
+| `the theme got no colours: ${error}` (QML: `matugen gave no colours: ...`; matugen's stderr line has no counterpart) | warn | core/theme.rs |
+
+New texts (no QML counterpart): `no module {name}`, `another hyper-shell is
+running ({path})`, `settings: dconf is not available: {error}`,
+`settings: migrated {n} keys from {path}`, `settings: settings.json was not
+migrated: {error}`, `{screen}: {error}` for a screen whose windows failed,
+the adapters' connection failures. A failed launch: `{entry id}: {error}`.
+
+## 16. File mapping
+
+| QML | Rust | owner |
+|---|---|---|
+| `shell.qml` | `src/shell.rs` | shell-core |
+| `ScreenShell.qml` | `src/screen_shell.rs` | shell-core |
+| `Core/Fonts.qml` | `src/core/fonts.rs` | shell-core |
+| `Core/FolderState.qml` | `src/core/folder_state.rs` | shell-core |
+| `Core/HomeItems.qml` | `src/core/home_items.rs` | shell-core |
+| `Core/HyprlandDecoration.qml` | `src/core/hyprland_decoration.rs` | shell-core |
+| `Core/Inputs.qml` | `src/core/inputs.rs` | shell-core |
+| `Core/KeyboardState.qml` | `src/core/keyboard_state.rs` | shell-core |
+| `Core/Overrides.qml` | `src/core/overrides.rs` | shell-core |
+| `Core/RunningApps.qml` | `src/core/running_apps.rs` | shell-core |
+| `Core/ScreenProfile.qml` | `src/core/screen_profile.rs` | shell-core |
+| `Core/Settings.qml` | `src/core/settings.rs`, `data/org.hyperde.shell.gschema.xml` | shell-core |
+| `Core/ShellState.qml` | `src/core/shell_state.rs` | shell-core |
+| `Core/Theme.qml` | `src/core/theme.rs` | shell-core |
+| `Core/Version.qml` | `src/core/version.rs` | shell-core |
+| (seam) `Core/DragController.qml` | `src/core/drag_controller.rs` | shell-core |
+| `Modules/Shade/ShadeControl.qml` | `src/shade/shade_control.rs` | shell-core |
+| `Modules/Debug/ProfileOverlay.qml` | `src/debug/profile_overlay.rs` | shell-core |
+| `tools/hyper-shell.in` | `src/cli.rs` (+ `src/ipc.rs`) | shell-core |
+| Quickshell services | `src/services/*.rs` | shell-core |
+| `Widgets/AppIcon.qml` … `Widgets/WallpaperView.qml` (10) | `src/widgets/<snake>.rs` | shell-surfaces |
+| `Modules/Frame/FrameWindow.qml` | `src/frame/frame_window.rs` | shell-surfaces |
+| `Modules/Frame/EdgeExclusion.qml` | `src/frame/edge_exclusion.rs` | shell-surfaces |
+| `Modules/Panel/Panel.qml` | `src/panel/panel.rs` | shell-surfaces |
+| `Modules/Wallpaper/Wallpaper.qml` | `src/wallpaper/wallpaper.rs` | shell-wallpaper-dock |
+| `Modules/Dock/Dock.qml` | `src/dock/dock.rs` | shell-wallpaper-dock |
+| `Modules/Dock/DockButton.qml` | `src/dock/dock_button.rs` | shell-wallpaper-dock |
+| `Modules/Dock/DockDefaults.qml` | `src/dock/dock_defaults.rs` | shell-wallpaper-dock |
+| (seam) `Modules/Home/DesktopGrid.qml` | `src/home/desktop_grid.rs` | shell-wallpaper-dock |
+| `Shaders/frame.frag`, `Shaders/wallpaper.frag` | `crates/hyper-shell/shaders/` (unchanged), `src/shaders.rs` | contract |
+| `tools/build-shaders.sh` | `crates/hyper-shell/build.rs` | contract |
+| `assets/fonts/*` | `data/fonts/*` (unchanged) | contract |
+| `Modules/Panel/PanelTray.qml` | P2 | |
+| `Core/PidFile.qml` | P2 | |
+
+Their logic is P0's: `core::{density, profile, drawer, drag_motion,
+drag_targets, home_items, home_grid, launch_order, folder_names,
+folder_preview, hyprland_decoration, baseline, night_light, screen_shader,
+recording, tray_items}`, `dock::{dock_model, default_apps}`,
+`wallpaper::shade_pull`. Call them; never re-implement them.
+
+## 17. Tests
+
+Rules: HyperTK's API.md section 2 "Tests". Expected values come from the QML
+shell's code and constants, hyper-shell-logic (the verified port of the
+QML's JS), AOSP sources, GLib's tools and observed Qt behaviour (section 13),
+never from running the code under test. Unit tests sit in `#[cfg(test)] mod
+tests` of each file (the crate is a binary: integration tests cannot reach
+its items). Fixtures are committed under `crates/hyper-shell/tests/fixtures/`
+and read through `env!("CARGO_MANIFEST_DIR")`; cargo gives unit tests no
+`CARGO_TARGET_TMPDIR`, so a unit test that writes files uses
+`<target>/tmp/hyper-shell/<test name>`, `<target>` being
+`option_env!("CARGO_TARGET_DIR")` at build time, else
+`env!("CARGO_MANIFEST_DIR")/../../target`, made and removed by the test;
+sockets go under `hypertk::core::testing::ShortTempDir`; headless item tests build items under
+`hypertk::testing::HeadlessWindow` (feature `testing`: frames, synthetic
+mouse, touch and key events) on a `ShellContext::headless` with
+`ScreenInfo::fixed`; rig tests are `#[ignore = "needs the rig: cargo xtask
+rig run -- cargo test --offline -p hyper-shell -- --ignored
+--test-threads=1"]` in each owner's `tests/rig_*.rs`, using
+`tests/common/mod.rs` (shell-core's: `start_shell` with a dconf writer on a
+thread of the test, `ipc`, `screenshot`, `layers`, `reserved`). Rig
+expectations for geometry come from hyper-shell-logic's `profile`,
+`density` and `dock_model` with the rig's outputs (1280x720@1 and
+1920x1080@1.5, `hyprctl monitors -j` for their physical size), colours from
+`baseline.js` (default settings: dark, seed `#6750A4`).
+
+**shell-core**
+
+- `overrides`: parse of JSON, empty and broken values (the warning);
+  `display`; `input_flag` truthiness.
+- `settings`: the schema tests (in the stub); `in_memory` equals every key's
+  default; `bind` against a private dbus-daemon with hypertk-dconf's service
+  on a thread (as HyperTK's `tests/tk_items_settings.rs`): read, external
+  change, write, a rejected write (out of range) restores the prop;
+  `map_settings_json` with fixture settings.json files under
+  `tests/fixtures/settings/` (every member; defaults not written; an
+  unknown colour scheme skipped; nested objects normalised, e.g.
+  `screenEffects {"correction": "protanomaly"}` gives `color-correction` and
+  `last-color-correction` protanomaly); `migrate_settings_json` end to end:
+  written once, the marker, a second run does nothing, the HyperDE and plain
+  locations and `HYPER_SHELL_CONFIG_DIR` (paths under
+  `CARGO_TARGET_TMPDIR`).
+- `theme`: `role_table_for(0xff6750a4, "scheme-tonal-spot")` equals
+  `baseline::ROLES` for all 49 roles, dark and light; `pick` per mode, a
+  missing role is magenta; seed and image sources (a PNG fixture whose
+  source colour comes from MCU's documented algorithm via hypertk-color);
+  regeneration once for several changes within 50 ms.
+- `fonts`: loading from `env!("CARGO_MANIFEST_DIR")/../../data` gives the
+  families `Google Sans Flex` and `Material Symbols Rounded` (the fonts'
+  name tables); a missing directory gives the fallbacks.
+- `inputs`: `read` of `hyprctl -j devices` fixtures in 0.57.2's format
+  (`Commands.cpp`): a touchscreen, virtual pointers and keyboards filtered by
+  the word lists, broken JSON ignored; overrides win; the tablet-mode file.
+- `hyprland_decoration`: replies of `getoption` through a headless adapter
+  answering requests (P0 parsers), the re-read on `configreloaded`, the
+  `again` of a read during a read, -1 outside Hyprland.
+- `keyboard_state`: publish semantics (zero removes, equal values no
+  change); `frame` IPC through `IpcServer::bind_at` in a `ShortTempDir` and
+  `call_at`: the dev gate, the inset answer `{"DP-1":300}`, `state` text.
+- `shell_state`: the drawer's state machine with P0's motions (open on a
+  phone 600 ms emphasized, closing 200 ms accelerate, a desktop 300/250),
+  progress after a drag and release (`releaseTarget`, `releaseMotion`),
+  `focusedScreen` fallbacks, `closeAll`/`closeOthers`, home/raise/keyboard
+  holds, lock closes everything, Hyprland events end home; the `shell` IPC
+  through `call_at` (every function, the wallpaper answers).
+- `home_items`, `running_apps`, `folder_state`: commits and loads, pins
+  migrated into the dock, `key_of`/`entry_of` with fixture desktop entries,
+  launch records, folder closing rules (lock, overlays, a new window, the
+  folder removed).
+- `screen_profile`: metrics and layout of fixed screens equal P0's
+  `density::measure`/`profile::profile` for the same inputs, with and
+  without monitor data and diagonal overrides; `dp`; the dock edge keeps its
+  side on a nearly square screen; the keyboard inset moves the work area and
+  makes a bottom dock give way.
+- `debug::describe` against a hand-computed text; `cli::parse`;
+  `ipc::js_json` numbers; `services`: `AppEntry` ids, `by_id`/
+  `heuristic_lookup` rules, `snapshot`, `SystemClock::local_time` hour and
+  minute ranges.
+- `tests/rig_shell.rs`: the version over IPC; `ipc show` lists `shell` then
+  `frame` with the functions and types of section 9; a second instance
+  exits 1; SIGTERM exits 0 and removes the socket; `HYPER_SHELL_DEBUG=1`
+  maps `hyper-shell:debug` on every output; `HYPER_SHELL_MODULES=Shade`
+  maps no wallpaper; the migration of a fixture settings.json (dark mode off)
+  shows the light baseline's surfaceContainer in the frame.
+- As built (shell-core): `tests/common/mod.rs` also gives `start_shell_in`
+  (a test directory whose `config/` is the shell's `XDG_CONFIG_HOME`),
+  `spawn_command`, `test_dir`, `dconf_client`, `monitors`, and
+  `RunningShell::{dir, log, log_text}` (the shell's stderr); the shell under
+  test gets `DBUS_SYSTEM_BUS_ADDRESS` = the rig's bus, so UPower never reaches
+  the machine's system bus; `screenshot` runs the rig's grim directly in the
+  rig's environment (`rig screenshot` needs a rig started by `rig start`).
+  `MigrationReport::written` lists the mapped keys without the marker, so the
+  log's `settings: migrated {n} keys` counts settings.json's keys. The icon
+  theme is set after `App::new` (`App::set_icon_theme`): reading
+  `org.gnome.desktop.interface` needs the dconf client, whose threads must
+  start after the event loop blocked SIGTERM and SIGINT.
+
+**shell-surfaces**
+
+- Widgets, headless: `AppIcon` implicit sizes (80 × 94 at 1 px/dp with a
+  label), `icon_rect`, the press scale (1.1 over 200 ms, InQuad in) and
+  hover (300 ms, the emphasized decelerate path), running lines 6/16 dp;
+  `FolderIcon` positions equal `folder_preview::layout`; `DropOutline`
+  opacity fade; `Icon` axes (opsz clamp 20–48, FILL); `PressTracker` against
+  P0's `drag_motion::PressTracker` timings (tap flash 64 ms, held at 100 ms,
+  long press at 375 ms, slop cancels); `RoundIconButton` 48/40 dp and keys;
+  `ToggleSwitch` handle x `dp(8)` off and `width − dp(28)` on; `ItemMenu`
+  card placement (below, above, start, reserved bottom), `next_runnable`
+  over separators and disabled rows, keys, `play_tap`; `FolderPanel`
+  panel rect clamping, `cell_at`, scrolling, the published zone, the name
+  field's shell-field announcements; `WallpaperView` image fade.
+- `panel`: `battery_icon`, `wifi_icon`, `clock_pattern` (the table of
+  section 13), `format_time`; headless: a tap toggles the shade; a touch
+  drag calls `ShadeControl`.
+- `frame`: `input_region` rectangles; the published dock rect and drawer
+  metrics; the layer of `(up, covered)` (docs/NEXT-PORT.md 4.2: the face
+  growing in with `raise_progress`, the return fade, the remap on first
+  cover); the stash behaviour (80 ms).
+- `tests/rig_frame_panel.rs`: per output one `hyper-shell:frame` (top
+  layer, the output's size) and four `hyper-shell:frame-exclusion`; the
+  reserved area equals the bands plus the dock thickness on its edge (from
+  P0); band pixels in baseline dark surfaceContainer `#211f24` (`baseline.js`);
+  `ipc shell drawer` leaves the frame in the top layer (all apps no longer
+  raises the shell, docs/NEXT-PORT.md 3.1) and `ipc shell toggleHome` puts it
+  into the overlay layer and back; `HYPER_SHELL_DEV=1` `frame inset OUTPUT 200` grows the bottom
+  reservation by 200.
+
+**shell-wallpaper-dock**
+
+- `dock`: entries for fixture items and toplevels (pinned first, running
+  apps after, tablet mode without buttons and running-only apps), slots and
+  placement from P0, `entry_at` by slot, played fingers: a press/release
+  without movement taps the button under it, a move past the slop drags all
+  apps (ShellState progress follows), a long press asks for the item's menu
+  (`item_menu_requested` with the dock entry) and the inert drag refuses to
+  lift; `DockButton`: names, the open rules (launch, next window, leave
+  home), the middle and right buttons, the line; `DockDefaults`: decides
+  once with fixture mimeapps/terminal lists and desktop files (expected apps
+  from P0's `default_apps` tests' data), not when the dock has items,
+  `dock_defaults_applied` set.
+- `wallpaper`: the face following `ShellState.raise_progress` (scale
+  `raise::scale_at`, opacity `raise::opacity_at`, about the centre) and the
+  layer following `desktop_raised` (the owner's changes replaced P1's 150 ms
+  opacity fades with raise.js's motion: docs/NEXT-PORT.md 3.1 and 4.2),
+  keyboard focus rules, swipes (all apps
+  axis by the dock's edge, the pull of the shade only on the plain desktop,
+  a mouse never swipes), played fingers on "desktop".
+- `tests/rig_wallpaper_dock.rs`: per output one `hyper-shell:wallpaper` on
+  the background layer; the default wallpaper's pixels within 2/255 of
+  `wallpaper.frag`'s formula for the baseline dark colours (the test
+  evaluates the shader's math); `ipc shell home` raises it to the overlay
+  layer; with a fixture applications directory (`XDG_DATA_DIRS`) the dock
+  shows its first apps; a toplevel the test opens itself (a HyperTK
+  `ToplevelWindow`, app id without a desktop entry) shows as a running app
+  after the pinned ones: the letter tile in tertiaryContainer at the slot
+  `dock_model::place` gives, with the short line; a click on it (the rig's
+  `hypertk-pointer`) activates it and the line grows to 16 dp in primary.
+
+## 18. Done
+
+A builder is done when: its files implement this contract with no `todo!()`
+left and the stub's `allow` removed; `cargo build --offline -p
+hyper-shell` and `cargo test --offline -p hyper-shell` pass (its tests, and
+everything else that already passes); its files are clean under clippy
+`-D warnings` and the glibc check (rustup's musl toolchain) passes; `cargo
+check --offline --workspace --all-targets` passes; its rig tests pass in the
+rig (`HYPERTK_RIG_HYPRLAND=<the Hyprland binary> cargo xtask rig run
+--instance <slug> -- cargo test --offline -p hyper-shell -- --ignored
+--test-threads=1`, the Hyprland path given on the command line only);
+`cargo xtask license-check` and `check-glibc` pass. The result lists what
+passes with numbers, the interim backends in use, and every contract issue.
+
+## 19. Comparison with the QML shell
+
+**Running both.** `cargo xtask shell start qml|rust` starts a rig
+(instance `shell-qml` or `shell-rust`), the shell and its fixtures and
+leaves them running (`cargo xtask rig screenshot|exec|stop --instance
+...` reach it); `cargo xtask compare` runs the QML shell, then the Rust
+shell, each in a fresh rig with the same outputs (default 1280x720 at
+scale 1 and 1920x1080 at scale 1.5) and saves per shell the screenshot
+of every output, once complete and settled, as it starts and with a running
+toplevel
+(`<output>.png`, `<output>-running.png`), `hyprctl -j` layers, monitors and
+clients and the shell's log under `target/compare/<qml|rust>/`. Both get
+the same private layout (`xtask/src/shells.rs`): the rig's fresh `HOME`
+(no settings.json, an empty dconf database written by HyperTK's
+`hypertk-dconf-service` on the rig's bus), the rig's bus as the system bus,
+`XDG_DATA_DIRS` with only the three fixture applications (`Rig Browser`,
+`Rig Files`, `Rig Terminal`, each starting `hypertk-toplevel`) and, since
+the P2/P3 scenes, 36 more (`Rig Tool 01` to `36`, category `Utility`, so
+that all apps scrolls; no dock place takes them), an empty
+`XDG_CONFIG_DIRS`, HyperDE's four layer rules for hyper-shell and its layer
+setting for hyper-shell sessions, `hl.config({ layers = {
+allow_new_top_layers_over_existing_fullscreen = false } })` (`hyprctl eval`
+before either shell starts, as `base/finish.lua` sets them; the owner's
+notes on the changes after P3, entry 3), the safety defaults (a stand-in
+`rfkill` for `HYPER_SHELL_RFKILL` and empty trees for `HYPER_SHELL_LEDS_DIR`
+and `HYPER_SHELL_BACKLIGHT_DIR`, written under the rig's state directory
+unless `--env` or a scene gives its own: neither shell can switch the
+machine's radios, torch or backlight; the rig tests'
+`tests/common::spawn_command` and `start_qml_shell` do the same, and the
+layer rules of the rig tests come from `tests/common::HYPERDE_LAYER_RULES`,
+the same list), and what `tools/nested.sh` gives the QML shell:
+`XDG_CURRENT_DESKTOP=Hyprland`, `XDG_SESSION_TYPE=wayland`,
+`QT_QPA_PLATFORM=wayland` (QML), `HYPER_SHELL_DISPLAYS` (`--display
+NAME=INCHES`), `HYPER_SHELL_MODULES` (default the ported modules
+`Wallpaper,Notifications,Shade,AppDrawer,Home,Recents,Navigation,Osd,PowerMenu`;
+`--modules Wallpaper --scenes none` is P1's comparison),
+`HYPER_SHELL_INPUT` (default a pointer and a keyboard), `--env NAME=VALUE`
+for more (`HYPER_SHELL_DEBUG=1`). The running application is
+`hypertk-toplevel --app-id org.example.RigRunning` (no desktop entry). The
+QML tree is `../hyper-shell` (`--qml-dir`), `qs` from `$HYPER_SHELL_QS` or
+`PATH`; the binaries are built first (`--no-build` skips it).
+
+**Complete and settled.** Both `cargo xtask compare` (`settled_screenshots`
+in `xtask/src/shells.rs`) and the rig test (`settled` in
+`tests/rig_compare.rs`) sample every output every 500 ms (the layer list,
+the reserved areas from `hyprctl monitors -j`, a screenshot) and take the
+screenshots only when a sample is complete, every output showing the
+shell's layers (`hyper-shell:frame`, and `hyper-shell:wallpaper` with the
+Wallpaper module) and at least the three fixture applications in its dock
+(found as tiles along the dock's strip, as the rig test finds them; four
+with the running toplevel), and the samples stayed equal for 3 s
+(`SETTLE_WINDOW`). Two equal screenshots 500 ms apart were not enough: in
+one of two runs the QML shell, still starting, showed the scale-1.5
+output's dock without its applications and a smaller frame for longer than
+that. The xtask checks the screens once more after writing the PNGs and
+starts over when they changed; it gives up after `--timeout` (printing
+"incomplete or still changing"), the rig test fails after 60 s. Seven
+`cargo xtask compare` runs in a row (2026-12-25) gave both shells the same
+layer surfaces and reserved areas and five dock tiles (six with the running
+toplevel) on both outputs every time.
+
+**What matched** (2026-12-25, a discrete GPU, both outputs, desktop and running
+phases, also with `--display HTK-1=10.1 --display HTK-2=6.1` and a
+touch-only tablet input): the layer surfaces (namespace, level, position,
+size) and the reserved areas exactly (`[7, 24, 63, 7]` and `[7, 16, 44,
+7]`); the debug overlay's profile text; every pixel outside the panel's
+band and the dock's strip (wallpaper, frame bands, corners, shadows, the
+toplevel) within 2/255 (the wallpaper's dither); the dock's tiles and
+buttons at the same rectangles (within 1 px at the circles' rims), their
+fills, the running line (position, length, `primary`), tile corners within
+11/255 (scale 1) and 14/255 (scale 1.5) on 1–10 antialiased pixels per
+corner.
+
+**Differences**:
+
+- Fixed: fractional font sizes (above). The Rust shell drew the dock
+  letter at 14.67 px and the clock at 9.33 px on the scale 1.5 output, the
+  QML shell at 15 and 9 px; with `pixel_size` both draw the same sizes
+  (unit tests in `widgets/icon.rs`, `widgets/app_icon.rs`,
+  `panel/panel.rs`).
+- Decided (the owner chose the QML's look): the QML runtime renders
+  Google Sans Flex at its default instance (wght 400) where Panel.qml,
+  AppIcon.qml, FolderIcon.qml and ItemMenu.qml ask `Font.Medium`; the Rust
+  shell rendered wght 500 as written. Measured then: the dock letter's ink
+  1.23–1.26 times the QML's, its stems about 2.3 px against 1.5 px at
+  22 px; the clock's ink box 1 px wider and 1 px taller at scale 1; the
+  centred letter's centroid 0.9 px (scale 1) and 1.25 device px (1.5) left
+  of the QML's (the wider advance rounds the centred position the other
+  way, `anchors.alignWhenCentered`). The QML's ink equals FreeType's wght
+  400 rendering of the font within 1 %. `icon::MEDIUM` is now wght 400, so
+  every `Font.Medium` text of the shell is drawn as the QML shows it
+  (unit test `font_medium_is_drawn_at_the_qml_runtimes_weight`).
+- Text rendering (Qt Quick's distance-field glyphs against HyperTK's
+  coverage rasteriser, Qt's rounded line metrics): glyph centroids within
+  0.5 px vertically (the clock and the symbols lie up to 0.5 px lower in
+  the Rust shell; the all apps symbol 0.5 px at scale 1 and 1 device px at
+  1.5), symbol ink within 1 %, glyph edges up to 82/255 apart on single
+  pixels.
+
+**The rig test** `tests/rig_compare.rs`
+(`the_rust_shell_draws_what_the_qml_shell_draws`, `#[ignore]`: needs the
+rig, `qs` (`$HYPERTK_RIG_QS` or `PATH`) and the QML tree
+(`$HYPERTK_QML_SHELL`, else `../hyper-shell` beside this workspace)) runs
+both shells one after the other in the same rig with the layout above
+(`common::start_qml_shell`) and checks what matched, with the tolerances
+for text: the clock's ink box within 1 device px at its start and top (and
+at its end when both show the same minute), each tile's glyph height
+within 1 px, centroid within 1.5 px and ink within 0.95–1.05 times the
+QML's (measured with both at wght 400: 1.00–1.01). Its screenshots stay
+under `CARGO_TARGET_TMPDIR/rig-compare/`.
+
+**Fixed** (batch-4 integration): HyperTK's centring anchors now follow Qt's
+`alignWhenCentered` as observed with Qt 6 (an odd whole size centres at
+`(size + 1) / 2`, then the position is rounded) and its text lines are Qt's
+(`ceil(ascent + descent)`, both truncated to 1/64 px); with both, the
+scale 1.5 output's desktop differs from the QML's in 46 pixels (the
+clock's minute) instead of 519, the dock's letter tiles included. Before
+(2026-12-25, after `icon::MEDIUM` became wght 400): on the scale
+1.5 output the dock's letter tiles' glyphs lie 1.48–1.52 device px (one
+logical px) left of the QML's (centroid x 1880.96 against 1882.44 in a
+44 px tile at x 1860; 0.09 px at scale 1), so the rig test fails its
+1.5 px centroid tolerance on the running app's "O" tile. The letter is
+centred with `anchors.centerIn` (`widgets/app_icon.rs`), the QML's
+`Text` with `anchors.centerIn` and Qt's `alignWhenCentered`, which rounds
+the centred position to whole logical pixels; with the narrower wght 400
+advance the two round to neighbouring pixels. At wght 500 the offset was
+1.25 px.
+
+**P2 and P3 scenes** (`xtask/src/scenes.rs`, `xtask/src/report.rs`;
+batch-4 integration). After the desktop phases `cargo xtask compare`
+drives both shells, the same way, through the scenes of `--scenes`
+(default all), each on every output: the shade with notifications
+(`shade openOn`), every quick settings page (`shade pages`, `shade page
+N`), the Internet tile's details (`shade details wifi`), a critical
+heads-up notification and the list with a second, low-urgency one
+(`notify-send` on the rig's bus), the volume OSD (the sink's volume set
+on a private PipeWire with `pw-cli`) and the brightness OSD (`osd
+brightnessUp`), the power menu (`shell power`), a tray item in the panel
+(the xtask's own `fixture-tray-item`, a StatusNotifierItem with a magenta
+pixmap), all apps open, scrolled three wheel notches (`hypertk-pointer`)
+and searched (`appdrawer search`), the home grid with three placed apps
+and a folder made by a played drag (`home place`, `longpress`, `move`,
+`release`, `folder`), recents with two more fixture clients
+(`shell recents`), and the navigation gesture's states (`navigation
+swipe`: begin, a pull, a hold, the end). Once the screens are quiet
+(at most 260 device px changing in 1.2 s, for a caret) every output's
+screenshot, the shell's layer surfaces (`hyprctl layers`) and the
+scene's state queries (`shade status|pages|qsTiles|qsLayout`,
+`notifications count`, `appdrawer state`, `home state`, `recents
+state`, the navigation answers) are saved under
+`<out>/<qml|rust>/scenes/`. The scenes' fixtures are the same for both
+shells: the stand-ins of the network tiles (`HYPER_SHELL_NMCLI`,
+`_RFKILL`, `_TAILSCALE`, from `tests/fixtures/p2-tiles-network`),
+do-nothing stand-ins for every program a tile could start, a backlight
+tree (`HYPER_SHELL_BACKLIGHT_DIR`, its `actual_brightness` following
+`brightness`) with a `brightnessctl` stand-in for the QML's Backlight.qml,
+`HYPER_SHELL_DEV=1` and `HYPER_SHELL_DEV_DRYRUN=1`. `--only qml|rust`
+runs one shell and measures it against the other's last run.
+`report.txt` lists per pair of screenshots the pixels that differ by
+more than 40/255 in a channel and their regions (8 px cells joined when
+they touch: logical bounding box, pixels, mean colour in each shell),
+with `diff/<name>.png` (the Rust screenshot dimmed, differing pixels
+red), and every state text that differs.
+
+**Measured** (2026-12-25, a discrete GPU, outputs 1280x720@1 and
+1920x1080@1.5, 81 pairs of screenshots: 4 desktop phases and 77 scene
+screenshots): every state text equal (layer surfaces' namespaces, levels,
+positions and sizes; `shade status|pages|qsTiles|qsLayout`, `notifications
+count`, `appdrawer state`, `home state` with every icon's rectangle, `recents
+state`, the navigation answers); 69,063 differing pixels in all, at most
+0.56 % of an output (all apps with 39 letter tiles and labels). Fixed on the
+Rust side on the way (each with a regression test): the all apps list ended
+16 px short (QML's `bottomMargin: dp(16)`: HyperTK's `Flickable` had none);
+the recents desk tile's wallpaper was not clipped to its rounded corners
+(HyperTK drew shader nodes under a rounded clip with a scissor only); text
+lines were `ascent + descent` high instead of Qt's `ceil` of both
+(heads-up card 1 px short, second lines 1 px high); centring rounded 8.5 to
+9 where Qt's `alignWhenCentered` gives 8 (letters 1 px low, the dock's
+letters 1.5 device px left at scale 1.5); home stayed raised on a screen
+when a layer with the keyboard closed on another (the raw `activewindowv2`
+was handled with the focused monitor of a later `focusedmon` of the same
+read).
+
+**Remaining differences** (screenshots under
+`target/integration/compare5/<qml|rust>/scenes/`, differences in
+`target/integration/compare5/diff/`):
+
+- Text rendering: Qt Quick's distance-field glyphs carry more ink than
+  HyperTK's coverage rasteriser (the differing pixels of labels are 10–30/255
+  lighter in the QML), and glyphs lie within about 1 px of each other
+  (quick settings tile labels 1.3–1.5 px lower in the Rust shell at scale 1).
+  These are most of the remaining pixels (all apps, the notification list,
+  the shade's date, the power menu's labels).
+- Filled Material Symbols: the QML asks `FILL 1`, but its runtime draws
+  glyphs whose filled form overlaps its own contours with holes (the volume
+  icon of the quick settings slider and of the OSD looks outlined, the
+  notification bell has a notch); the Rust shell draws them filled.
+- Scaled live windows (recents' thumbnails, the navigation gesture's
+  shrinking window): the QML blends the 1 px edge with what lies behind,
+  the Rust shell draws a hard edge (one row or column of pixels).
+- The OSD pill's bottom corners are aliased in the QML (a stair step),
+  antialiased in the Rust shell.
+- The clock shows the minute of each run.
+- Not compared: services the QML reads over D-Bus that the comparison does
+  not fake (NetworkManager, BlueZ, polkit; both show Internet off, Bluetooth
+  unavailable, "Wi-Fi is off" in the details); the dialogs have no QML
+  counterpart (they are tested in `tests/rig_dialogs.rs`).
+
+**The owner's changes after P3** (docs/NEXT-PORT.md; fleet 3's
+integration). The rig is configured as HyperDE configures a hyper-shell
+session: besides the layer rules and the layer setting above, its keys
+(`shells::key_binds`, bound with `hyprctl eval` before either shell starts):
+a lone Super, on its release, runs `<ipc> shell toggleHome` and Super+Space
+`<ipc> shell drawer`, `<ipc>` being `hyper-shell ipc` or `qs ipc -p TREE
+call`. Four scenes more (16 in all): `home-button` (the dock's home button,
+found one slot before the dock's first item in `home state`, clicked by
+`hypertk-pointer`: the shell up, then the windows back; then the same by the
+lone Super, and all apps by Super+Space), `tray-fade` (a finger played on
+the desktop, `appdrawer drag`, pulls the shade down by half the height over
+4 s: the tray caught half way, then settled), `navigation-quick` (a quick
+swipe up played by `navigation replay` at 5 px per ms: home with the
+overview's layer never mapped, sampled every 10 ms, then the windows back)
+and `phone-band` (the screen with Hyprland's monitors, clients and workspace
+rules in the scene's text: on a phone-sized output the gesture band, the
+cutout's rounded corners, the monocle rule without gaps and the window's
+place). The phone-sized run: `cargo xtask compare --output 720x1600@2
+--display HTK-1=6.5 --input '{"touch": true, "pointer": false, "keyboard":
+false, "tabletMode": false}' --scenes
+phone-band,navigation-quick,tray-fade,home-button,app-drawer,navigation,shade-notifications`.
+The report takes each output's scale from the run's `monitors.json`.
+
+Fixed in the comparison itself (each with a unit test in `xtask`): the scenes'
+reset leaves home on every output whose desktop is raised (`shell
+toggleHome`; the home grid's scene left home raised when the running
+application had the focus already, so the next scenes started at home); the
+navigation scene moves at the pace gesture.js judges, so that the overview
+comes in by its speed and not by whether the screenshots outlasted the stall
+timer (with the owner's entry 7 the overview no longer begins at the first
+move, and the old scene's 250 ms wait after a 40 px move straddled the 300 ms
+stall: the overview showed in one shell's run and not in the other's); a
+screenshot taken in a hurry takes the scene's own output first; regions are
+given in each output's logical px.
+
+**Measured** (2026-12-26, a discrete GPU): the default outputs (1280x720@1,
+1920x1080@1.5), 120 pairs of screenshots (4 desktop phases, 116 scene
+screenshots of 16 scenes), every state text equal (the layer surfaces, the
+scenes' queries, Hyprland's monitors, clients and workspace rules), 101,089
+differing pixels in all, at most 0.56 % of an output (all apps); the
+phone-sized output, 20 pairs, every state text equal (reserved `[0, 21, 0,
+75]`, the rule `m[HTK-1]` with gaps 0, the window at 1,22 358x702), 71,946
+pixels, at most 1.28 % (all apps' labels). Both shells: the home button and
+the lone Super raise the desktop and the frame into the overlay layer and
+bring the windows back, Super+Space opens all apps, the quick swipe goes home
+and back with the overview's layer never mapped, the tray stands faded with
+the shade half pulled and is gone once it is open. Screenshots under
+`target/integration-shell/compare2/` and `target/integration-shell/compare-phone2/`
+(`<qml|rust>/scenes/`, differences in `diff/`). Remaining differences besides
+the ones above (text, filled symbols, scaled live windows' edges, the OSD's
+corners, the clock):
+
+- The tray's icons lie one device pixel apart (up at scale 1, left at 1.5).
+  The end group stands at a half pixel (y 3.5 in the 24 px band at scale 1)
+  in both shells; Qt's OpenGL renderer fills a half-pixel edge with the pixel
+  below (rows 4 to 20; a plain `Rectangle` at y 3.5 draws the same in a
+  Quickshell window, an experiment in the rig), HyperTK's Vulkan renderer
+  with the pixel above (rows 3 to 19), the two fill conventions with their y
+  axes flipped. A renderer matter, not the panel's layout. Not changed in
+  fleet 3: the fix is a rasterisation rule for every primitive HyperTK draws
+  (for example a 1/256 px bias of every vertex downwards), which moves every
+  half-pixel edge of every pixel test in both workspaces and needs its own
+  round of measurements.
+- Text widths (fixed in fleet 3): Qt's natural line width counts the last
+  glyph's overhang (`ceil(ink right) - round(advance)` when positive), so
+  Qt-sized items (buttons whose width is their label's) were about 1 px
+  narrower in the Rust shell. HyperTK's layout now counts it (HyperTK
+  `docs/API.md`, `hypertk-text`, Layout), with Qt's widths of 544 texts
+  observed in the rig.
+
+**Performance** (fleet-3 integration; `tests/rig_performance.rs`, a release
+build in the rig, nested Hyprland on an NVIDIA GPU, both default outputs,
+all 13 modules, tablet mode, the idle policy and the screensaver turned off
+while measuring):
+
+- Idle for 30 s: 0.033 % of one core (0.01 s). About 9 to 11 context
+  switches a second, by thread: the NVIDIA driver's own Vulkan thread
+  (`[vkps] Update`, 4 to 6/s), the `blocking` crate's two pool threads (2/s
+  each: blocking 1.7's idle threads wait in 500 ms slices and do not exit),
+  the main thread about 1.1/s and the `async-io` reactor 2 per 30 s. Nothing
+  of the shell's own polls while idle.
+- Frames (the shell's `WAYLAND_DEBUG` trace, 10 open and close cycles each):
+  the shade 1823 commits, all apps 1311, recents 630, the on-screen keyboard
+  264, all at a median interval of 16.7 ms (the outputs' 60 Hz), 95th
+  percentile 16.8 to 17.1 ms, worst 18.4 ms (shade), 18.5 ms (all apps),
+  32.8 ms (recents: one missed frame), 23.1 ms (keyboard). CPU per frame
+  (the same cycles without the trace): shade 0.18 ms, all apps 0.23 ms,
+  recents 0.35 ms, keyboard 0.27 ms.
+- Memory: 338.9 MiB resident after the start (96.5 MiB anonymous; most of
+  the rest is the GPU driver's mappings; PSS 224.1 MiB, 18 threads); after
+  60, 120, 180 and 240 loop cycles of six modules opened and closed (shade,
+  all apps, recents, keyboard, power menu, OSD; 728 s) 367.1, 373.6, 376.5
+  and 379.7 MiB (anonymous 119.3, 125.8, 128.7, 131.9 MiB). After the first
+  60 cycles the growth is about 3 MiB per 60 cycles; alone, after 20 cycles
+  to warm up, the keyboard keeps about 10.6 KiB per open and close, all apps
+  9.1 KiB, the shade 4.7 KiB, recents 1.2 KiB, the power menu 0.8 KiB and
+  the OSD nothing (`HYPERTK_PERF_PER_MODULE=1`). Not yet explained: caches
+  that grow or a small leak.
+- Video wallpaper, a 1080p 30 fps testsrc2 video on both outputs: 1.25 %
+  of one core for H.264 and 1.30 % for H.265 (2.75 % for H.264 in another
+  run); RSS 387.0 MiB with H.264. The GPU's share could not be separated:
+  `nvidia-smi --query-gpu` reports the whole GPU, which the machine's own
+  session used at the same time (8 to 11 % of the decoder before the
+  wallpaper started), and `nvidia-smi pmon` does not run with that driver.
+
+
+# Phase P2
+
+Sections 20 to 35 are the contract of phase P2, binding for its eight build
+agents together with the stubs in `crates/hyper-shell/src/` (written by the
+contract phase; their public items, signatures and doc comments are as binding
+as this text, with the exception in section 22). Sections 1 to 18 stay in
+force for everything P2 does not change; where P2 adds to a P1 section, the P2
+section says so. The reference is the QML shell's working tree as it is now
+(`Modules/Notifications`, `Modules/Shade` with `Tiles`, `Modules/Osd`,
+`Modules/PowerMenu`, `Modules/Panel/PanelTray.qml`, the Core files below).
+Phase P3's contract is `docs/SHELL-P3.md`; the screenshot application's is
+`docs/SCREENSHOT.md`, the compositor's dialog program's `docs/DIALOG.md`.
+
+## 20. P2: scope
+
+P2 ports, 1:1 (PORT-MAP sections 1 and 3: the same modules, behaviour,
+layout rules, constants, animations, IPC functions, dev hooks and log texts):
+
+- `Modules/Notifications`: all twelve QML files, `silhouette.frag`
+  (`crates/hyper-shell/shaders/silhouette.frag`, unchanged, compiled by
+  `build.rs` into `shaders::SILHOUETTE_FRAG`: done by the contract).
+- `Modules/Shade`: all files but `ShadeControl.qml` (P1), and
+  `Modules/Shade/Tiles`: 25 tiles, 12 details files, `AudioDeviceDetails`,
+  `QsDetailsHost`, `QsTileDef`, `TileRegistry`.
+- `Modules/Panel/PanelTray.qml` and the panel's notification icons (the
+  panel's two empty places of P1, section 14).
+- `Modules/Osd`, `Modules/PowerMenu`.
+- The Core backends of quick settings: `AutoRotate`, `DiskUsage`, `Hotspot`,
+  `KeepAwake`, `NightLight`, `NmConnections`, `PidFile`, `Printers`,
+  `Radios`, `ScreenEffects`, `ScreenRecorder`, `TailscaleState`, `Torch`,
+  `VpnConnections`.
+- The service adapters P2 reads (section 24): Networking (the P1 `Network`
+  adapter gets its backend), Pipewire, Bluetooth, Mpris, NotificationServer,
+  SystemTray, PowerProfiles and logind's power actions, the backlight.
+- New, without QML counterpart: the shell's three agents (polkit,
+  NetworkManager secrets, BlueZ pairing; `services/agents.rs`) and their
+  dialogs (`src/dialogs/`; section 30).
+
+Sizes: 14,051 lines of QML, JS and GLSL in PORT-MAP's count (the JS is P0's,
+already ported: `hyper-shell-logic`'s `notifications`, `shade`, `osd`,
+`power_menu` and `core::{audio_devices, child_process, disk_usage,
+lpstat_output, night_light, nmcli_output, recording, rfkill_output,
+screen_shader, tailscale_status, torch, tray_items}`; call them, never
+re-implement them).
+
+## 21. P2: ownership
+
+Eight builders work in parallel; every file has exactly one owner; nobody
+edits another owner's file. A builder may add private submodules only inside
+its own files (`mod foo;` in `x.rs`, the file `src/<dir>/x/foo.rs`).
+
+**Final, written by the contract, never edited by builders**: every `mod.rs`
+of P2's trees (`notifications`, `shade`, `shade/tiles`, `osd`,
+`power_menu`, `dialogs`, `panel`), `src/shaders.rs`, `build.rs`,
+`crates/hyper-shell/shaders/*`, this document's sections 20 to 35. A needed
+change is a contract issue. `main.rs`, `core/mod.rs`, `services/mod.rs`,
+`context.rs`, `shell.rs`, `screen_shell.rs` and `ipc.rs` are p2-core's in the
+build phase (the P1 rule that they are final ends: p2-core applies P3's
+requests to them, section 23).
+
+| owner | files |
+|---|---|
+| `p2-core` | `src/main.rs`, `context.rs`, `shell.rs`, `screen_shell.rs`, `ipc.rs`, `core/mod.rs`; `src/services/` (all adapters: `agents`, `audio`, `backlight`, `bluetooth`, `clock`, `desktop_entries`, `hyprland`, `mpris`, `network`, `notifications`, `power`, `toplevels`, `tray`, `mod.rs`, and `battery.rs`: P1's fixes are finished, so it is p2-core's like the other adapters); `src/core/{nm_connections,hotspot,vpn_connections,radios,tailscale_state,pid_file}.rs`; the crate's `Cargo.toml`, the root `Cargo.toml` and `Cargo.lock` (each in one write of the complete file); `examples/fake_polkit_helper.rs` (section 34); `tests/rig_p2_core.rs` (+ `tests/p2_core_support/`) |
+| `p2-notifications` | `src/notifications/{heads_up_screen,notification_card,notification_entry,notification_group,notification_group_header,notification_icons,notification_list,notification_menu,notification_store,notifications,rounded_image,swipe_row}.rs`; `tests/rig_notifications.rs` |
+| `p2-shade` | `src/shade/{shade,shade_screen,shade_toolbar,notifications_area,brightness,media_card,optional_loader,tray_buttons,shade_control}.rs`; `tests/rig_shade.rs` |
+| `p2-quick-settings` | `src/shade/{quick_settings_content,quick_settings_model,qs_tile,qs_tile_grid,qs_pager,qs_page_dots,qs_slider,qs_edit_panel,qs_edit_state,qs_edit_strip,qs_library_entry,tile_details}.rs`; `src/shade/tiles/{qs_details_host,qs_tile_def,tile_registry}.rs`; `tests/rig_quick_settings.rs` |
+| `p2-tiles-network` | `src/shade/tiles/{internet_tile,wifi_tile,hotspot_tile,hotspot_details,vpn_tile,vpn_details,bluetooth_tile,airplane_tile,tailscale_tile,tailscale_details}.rs`; `tests/rig_tiles_network.rs` |
+| `p2-tiles-display` | `src/shade/tiles/{night_light_tile,night_light_details,color_correction_tile,color_correction_details,color_inversion_tile,extra_dim_tile,dark_theme_tile,rotation_tile,flashlight_tile,keep_awake_tile,keep_awake_details,battery_saver_tile,dnd_tile}.rs`; `src/core/{night_light,screen_effects,keep_awake,torch,auto_rotate}.rs`; `tests/rig_tiles_display.rs` |
+| `p2-tiles-tools` | `src/shade/tiles/{audio_output_tile,audio_input_tile,audio_device_details,mic_access_tile,color_picker_tile,color_picker_details,screenshot_tile,screenshot_details,screen_record_tile,screen_record_details,printers_tile,printers_details,disk_usage_tile,disk_usage_details}.rs`; `src/core/{screen_recorder,printers,disk_usage}.rs`; `tests/rig_tiles_tools.rs` |
+| `p2-osd-power-tray-dialogs` | `src/osd/{osd,osd_screen,osd_pill,backlight}.rs`; `src/power_menu/{power_menu,power_menu_screen,power_menu_button}.rs`; `src/panel/panel_tray.rs` and **`src/panel/panel.rs`** (P1's, for the tray and the notification icons); `src/dialogs/{dialogs,dialog_window,dialog_card,password_field,polkit_dialog,secrets_dialog,pairing_dialog}.rs`; `tests/rig_osd_power_tray.rs`, `tests/rig_dialogs.rs` (+ `tests/dialogs_support/`: the fake agents' requesters) |
+
+**P1 files a P2 builder changes**: `src/panel/panel.rs` →
+p2-osd-power-tray-dialogs (section 26); `src/shade/shade_control.rs` →
+p2-shade (only if the shade needs more of it; its public items stay);
+`src/services/clock.rs` → p2-core (the contract added `LocalDate` and
+`SystemClock::date`, implemented). No other P1 file changes in P2: the
+frame already draws `ShadeControl::surface`, the wallpaper and the panel
+already drive `ShadeControl`, `ShellState` already has every function P2
+calls (`open_shade`, `toggle_shade`, `set_shade_panel`, `toggle_power_menu`,
+`close_all`, `hold_raise` (gone with the owner's changes after P3: docs/NEXT-PORT.md 3.1), `request_item_menu`, `focused_screen`,
+`lock_requested`). A P2 builder that finds it needs a change in a P1 file of
+shell-core's or shell-surfaces' (widgets, frame, dock, wallpaper, core) does
+not make it: it is a contract issue in its result. The files of P1's
+(finished) fixes agent (`xtask/`, `tests/rig_compare.rs`, `tests/common/`,
+`core/home_items.rs`, `widgets/icon.rs`, section 19) are final in this
+build phase: nobody edits them (a needed change is a contract issue);
+`services/battery.rs` is p2-core's (above). The P3 builders' files
+(`docs/SHELL-P3.md` section 2: `src/app_drawer/`, `src/home/`,
+`src/recents/`, `src/navigation/`, `core/drag_controller.rs`,
+`core/workspace_rules.rs`, and the P1 files p3-home changes:
+`widgets/folder_panel.rs`, `core/folder_state.rs`, `dock/dock.rs`,
+`wallpaper/wallpaper.rs`) and the two programs' crates
+(`crates/hyper-screenshot/`: app-screenshot, `crates/hyper-dialog/`:
+app-dialog) are never touched by P2 builders. `tests/common/mod.rs` is
+read-only: P2 builders use its public helpers and put anything more in
+their own `tests/<support dir>/`; fixtures go under
+`tests/fixtures/<slug>/` (the owner's slug). `NOTICE` is app-screenshot's
+(docs/SCREENSHOT.md section 2); the other files at the repository's root
+(`LICENSE`, `LICENSES/`, `README.md`, `.cargo/`, `.gitignore`) and `docs/`
+are final in this phase.
+
+**Manifests**: the contract already added every dependency P2 needs
+(`hypertk-dbus`, `hypertk-pipewire`, `hypertk-svc-bluetooth`,
+`hypertk-svc-hardware`, `hypertk-svc-network`, `hypertk-svc-polkit`,
+`futures-lite`, `rustix` (`fs`, `process`), `zbus`; dev: `hypertk-dbus`
+(`testing`), `async-io`), P3's (`docs/SHELL-P3.md` section 12, R5) and
+the screenshot program's (`image`, docs/SCREENSHOT.md section 15: applied
+in the contract review, root entry and `crates/hyper-screenshot/Cargo.toml`).
+Another need of a P2 or P3 builder goes to p2-core's result, not into the
+manifest; p2-core alone writes the root manifest, the lock file and
+`crates/hyper-shell/Cargo.toml`. app-screenshot and app-dialog own their
+crates' manifests (one write of the complete file, only dependencies
+already in the root's `[workspace.dependencies]`; a new root entry is a
+request in their result).
+
+**Build order at run time** (the code compiles against the stubs from the
+start; at run time a `todo!()` panics until its owner has implemented it):
+the frame's panel makes `NotificationIcons` (p2-notifications) and
+`PanelTray` (p2-osd-power-tray-dialogs), which read the store and the tray
+adapter; every shell start therefore needs p2-notifications' store and
+icons and p2-core's `Notifications` and `SystemTray` adapters once
+p2-osd-power-tray-dialogs has wired the panel. p2-osd-power-tray-dialogs
+wires the panel last (after its own unit tests pass), and a builder whose rig
+test fails on another owner's `todo!()` waits and retries (section 18's
+rule). p2-core switches `ShellContext::new` from the adapters' `headless()`
+to their backends (`connect`, `serve`, `register`) as it implements them, and
+adds the `load_module` lines (section 26) once the four modules' `new` no
+longer panic; until a module is implemented, `load_module` keeps returning
+`None` for it (`no module {name}`), so the default module list never starts a
+`todo!()`.
+
+## 22. P2: conventions
+
+Section 3 applies, with these additions:
+
+- **Binding interfaces.** Public items used across owners (the adapters,
+  the Core singletons, `QsTileDef`/`DetailsArgs`/`TileDetailsView`/
+  `DetailsFactory`/`marker_details`, `tiles::constructor`, `TileView`,
+  `QuickSettingsModel`, `QsEditState` with `EditHost`/`EditHit`/`EditDrag`,
+  `QuickSettingsContent`, `QsPager`, `QsEditPanel`, `QsEditStrip`,
+  `TileDetails`, `Brightness`, `MediaCard`, `TrayButtons`,
+  `NotificationStore`, `NotificationEntry`, `NotificationGroup`,
+  `NotificationList`, `NotificationIcons`, `PanelTray`, `Dialogs`, the module
+  types' `new`, the `NAMESPACE` constants, the dev hooks) are binding as
+  written. Public items used only by their owner's own files may be refined
+  by that owner (renamed, retyped, added, removed), reported in its result.
+- **Lazy singletons.** QML makes a singleton when a file first names it. The
+  P2 singletons (`NotificationStore` and the fourteen Core backends but
+  `PidFile`, which is not one) are made on first use through the context's
+  accessors (`shell.night_light()`, ...; `OnceCell`), so a shell without the
+  Shade module starts no wlsunset replacement, no polling and no shader, as
+  the QML. A singleton's `new` takes `&Shell` and must not ask for itself;
+  it may ask for others (Hotspot and VpnConnections ask for NmConnections).
+  The notification store is made at startup by the panel's icons, as in the
+  QML.
+- **Snapshots.** Quickshell's service objects (networks, devices, nodes,
+  players, tray items) become `Clone + PartialEq` snapshots in tracked
+  props; their methods are the adapter's, by the snapshot's `id`/`key`.
+  Objects the QML compares by identity (`NotificationEntry`,
+  `NotificationGroup`, `QsTileDef`) implement `PartialEq` as `ptr::eq`, so
+  `Prop<Vec<Rc<T>>>` changes exactly when the list's objects do.
+- **Headless adapters.** Every adapter has `headless()` (implemented by the
+  contract): plain props a test sets, and the requests a test reads back with
+  `recorded()` (one text line per request, as each method's doc says;
+  taken). Unit tests of modules, tiles and dialogs use them through
+  `ShellContext::headless`; they never need a backend.
+- **Stand-ins and native replacements** (section 25): where PORT-MAP
+  section 3 gives a native replacement, the native path is the default and
+  the QML's `HYPER_SHELL_*` stand-in variable, when set, selects the QML's
+  program path (a mock that prints, as the QML's README describes), so the
+  rig drives both shells the same way; `standIn` of a tile is "that variable
+  is set", as in the QML.
+- **Secrets.** Passwords, PINs, passphrases and VPN secrets are
+  `services::agents::Secret` (= `hypertk_dbus::Secret`: zeroed when dropped,
+  printed as `Secret(..)`, not `Clone`). They go from a text field to the
+  service in one move (`PasswordField::take`, `TextInput`'s text replaced
+  by "" right after), never into a log line, an IPC answer (the dev
+  `dialogs state` says only `filled`), a debug overlay, a panic message, a
+  file or a `recorded()` line. Tests use made-up secrets and assert that
+  they appear in none of the shell's log output.
+- **Dry run.** `HYPER_SHELL_DEV_DRYRUN=1` (`DevHooks::dev_dryrun`) as the
+  QML: tiles and details go through `QsTileDef::run`, the power menu logs.
+- **Equality of floats in props**: as P1 (a prop set to the same value does
+  not notify).
+
+## 23. P2: the shell context
+
+Section 4 holds; P2 adds:
+
+- **DevHooks** fields (section 29): `nmcli`, `rfkill`, `sunset`, `df`,
+  `leds_dir`, `backlight_dir`, `tailscale`, `cups_bin`, `lpstat`,
+  `recorder`, `hyperde`, `rotation_file`, `dms`, `polkit_helper`,
+  `runtime_dir`, `home`, `config_home` (from the environment by
+  `DevHooks::from_lookup`, implemented and tested by the contract).
+- **Services** fields (section 24): `audio`, `bluetooth`, `mpris`,
+  `notifications`, `tray`, `power`, `backlight`, `agents`; `network` gets
+  its backend. `ShellContext::new` creates them after the clock (in that
+  order: network, audio, bluetooth, mpris, notifications, tray, power,
+  backlight, agents); `ShellContext::headless` with their `headless()`.
+- **Lazy singletons** with their accessors (section 22):
+  `notification_store`, `nm_connections`, `hotspot`, `vpn_connections`,
+  `radios`, `tailscale_state`, `night_light`, `screen_effects`,
+  `keep_awake`, `torch`, `auto_rotate`, `screen_recorder`, `printers`,
+  `disk_usage`.
+- **P3.** p2-core applies `docs/SHELL-P3.md` section 12 ("Requests to the
+  shared files") as it stands at build time, and lists what it applied in
+  its result: R1 (`shell.rs`: P3's four `load_module` arms), R2
+  (`context.rs`: `overview_gesture`, `DragController::connect` in
+  `Singletons::new` with the new `screens` parameter), R3
+  (`services/hyprland.rs`: `WorkspaceInfo`, `ClientInfo`, `MonitorPlace`
+  and their props), R4 (`services/toplevels.rs`: `Toplevel::close`,
+  `new_with_close`). R5 (the manifests: `rustix` with `process`) and R6
+  (this document's sections 4, 7 and 14) are applied by the contract. R1 to
+  R4 go in first thing (R2 with or before R1, which names
+  `shell.overview_gesture`): P3's stubs never panic (their modules make no
+  windows, `DragController::connect` returns the inert controller,
+  `OverviewGesture` is complete), so the shell runs as before until the P3
+  builders fill them, and the P3 builders, who may not name a section-12
+  item before it exists, are not kept waiting. This differs from P2's own
+  modules, whose stubs do panic (section 21, "Build order at run time").
+  Where a P3 request and this contract conflict (the same name, the same
+  IPC target), p2-core keeps both working if it can and reports the
+  conflict.
+- **The programs.** docs/SCREENSHOT.md section 15's only request (the root
+  entry `image`) is applied by the contract review; docs/DIALOG.md has
+  none. A later request of app-screenshot or app-dialog (a root
+  `[workspace.dependencies]` entry) reaches p2-core through the fleet's
+  owner, never by editing the root manifest themselves.
+
+## 24. P2: services
+
+The modules read only the adapters (section 5's rule); the Core backends of
+quick settings may use HyperTK's services and hypertk-svc-desktop's
+processes directly where the QML ran programs or files itself (NightLight:
+gamma and CTM; KeepAwake: idle inhibition; Torch: LEDs; Radios: rfkill;
+DiskUsage: statvfs; the program-running backends: processes).
+
+| adapter (file) | replaces | bound to (HyperTK) | without backend |
+|---|---|---|---|
+| `Network` (`network.rs`) | `Networking.devices`, `wifiEnabled`, a device's `type`, `connected`, `networks`, `scannerEnabled`; a network's `name`, `signalStrength`, `connected`, `known`, `stateChanging`, `security`, `connect()`, `connectWithPsk()`, `disconnect()` | hypertk-svc-network (`docs/api/hypertk-svc-network.md`): NetworkManager on `Bus::system()`, its devices, Wi-Fi access points grouped by SSID, `WirelessEnabled`, `RequestScan`, `ActivateConnection`/`AddAndActivateConnection`/`DeactivateConnection`; followed as NetworkManager comes and goes | no devices, Wi-Fi off, `available` false |
+| `Audio` (`audio.rs`) | `Pipewire.defaultAudioSink`, `defaultAudioSource`, `nodes`, a node's `audio.volume`/`muted`, `preferredDefaultAudioSink`/`Source` | hypertk-pipewire (`docs/api/hypertk-pipewire.md`): the session's PipeWire (`PIPEWIRE_RUNTIME_DIR`, `XDG_RUNTIME_DIR`), registry, the `default` metadata, the device nodes' `Props` | no nodes, no defaults |
+| `Bluetooth` (`bluetooth.rs`) | `Bluetooth.defaultAdapter` (`enabled`, `discovering`, `devices`), a device's state and `connect`/`disconnect`/`pair` | hypertk-svc-bluetooth (`docs/api/hypertk-svc-bluetooth.md`): BlueZ on the system bus, the first adapter | no adapter |
+| `Mpris` (`mpris.rs`) | `Mpris.players` and a player's members | hypertk-svc-system's `Mpris` on `Bus::session()` | no players |
+| `Notifications` (`notifications.rs`) | `NotificationServer { onNotification }`, `Notification`'s members, `invoke`, `dismiss`, `expire`, `closed` | hypertk-svc-system's `NotificationServer` (capabilities: NotificationStore.qml's) | not serving; tests emit `arrived` |
+| `SystemTray` (`tray.rs`) | `SystemTray.items`, an item's members and actions, `QsMenuOpener` | hypertk-svc-system's `SystemTray` (watcher when none runs, host) and `DbusMenu` | no items |
+| `Power` (`power.rs`) | `PowerProfiles.profile`, BatterySaverTile's daemon probe; `loginctl poweroff|reboot|suspend` | hypertk-svc-system's `PowerProfiles` and `Logind` (`PowerOff`, `Reboot`, `Suspend`, interactive) | no profiles; actions recorded |
+| `Backlight` (`backlight.rs`) | brightnessctl's `info`/`set` and the watched `actual_brightness` of Osd/Backlight.qml and Shade/Brightness.qml | hypertk-svc-hardware's `Backlight::open_preferred` with `BrightnessWriter::Logind` (logind `SetBrightness`); `HYPER_SHELL_BACKLIGHT_DIR`: that tree, `BrightnessWriter::Sysfs`; the file watched with `EventLoop::watch_path` besides uevents | no device |
+| `Agents` (`agents.rs`) | (new) | hypertk-svc-polkit (`PolkitAgent`, helper from `HYPER_SHELL_POLKIT_HELPER` or its `DEFAULT_HELPER`), hypertk-svc-network's `SecretAgent` (identifier `org.hyperde.shell`), hypertk-svc-bluetooth's agent (`KeyboardDisplay`, default agent); section 30 | nothing registered; tests emit requests |
+| `SystemClock` (`clock.rs`) | + the date (`LocalDate`, `SystemClock::date`) for the shade's toolbar | `localtime_r` | `fixed` |
+
+The four batch-4 HyperTK contracts are written in parallel with this one
+(`docs/api/hypertk-svc-network.md`, `-svc-bluetooth.md`, `-svc-polkit.md`,
+`hypertk-pipewire.md` in HyperTK). The adapters' public interface above is
+the shell's and does not change with them; p2-core binds it to what those
+contracts give. What the shell needs from them, should a contract lack it:
+NetworkManager's devices with type, state, interface, wireless capabilities
+(AP), access points (SSID, strength, flags), `WirelessEnabled`
+(read/write), scans, activation of saved and new profiles (with a PSK),
+deactivation, the connection profiles' id, uuid, type, timestamp and active
+state, adding and updating a profile with secrets (the hotspot), reading a
+profile's secrets (the hotspot's passphrase), the secret agent; PipeWire's
+nodes (props, media class, `Props` volume and mute with change
+notification), the `default` metadata (`default.audio.sink`/`source`, and
+writing `default.configured.audio.*`), setting a node's volume and mute;
+BlueZ's adapters (`Powered`, `Discovering`, start/stop discovery), devices
+(`Alias`, `Address`, `Icon`, `Connected`, `Paired`, `Bonded`, `Trusted`,
+Battery1 `Percentage`; connect, disconnect, pair, trust), the agent; polkit's
+agent with the conversation (prompt with echo, info, error, retry,
+cancel, identities).
+
+Quickshell's semantics the adapters keep: the default sink and source are
+the `default` metadata's `default.audio.sink`/`source` nodes (Quickshell's
+`defaultAudioSink`), their volume is the mean of the channel volumes as
+Quickshell reports it (the cube root of `Props`' linear `channelVolumes`,
+as hypertk-pipewire's `NodeVolume` gives it, the scale pavucontrol and
+`wpctl` show); `isSink` is hypertk-pipewire's `is_sink` (`Audio/Sink`,
+`Audio/Duplex` and playback streams `Stream/Output/Audio`: Quickshell's
+`Sink` flag); `isStream` a class starting `Stream/`; a Wi-Fi
+network is connected when the device's active access point has its SSID;
+`known` when a saved profile's SSID equals it; Bluetooth's default adapter is
+the first one BlueZ lists; tray icons prefer the theme name, else the
+pixmap closest to the size asked; a notification's `lastGeneration` is
+false for every notification of a running server (persistence across shell
+restarts is not kept: Quickshell's comes from its reload, which the Rust
+shell has not).
+
+## 25. P2: native replacements
+
+PORT-MAP section 3, decided. "Stand-in" is the `HYPER_SHELL_*` variable
+that, when set, selects the QML's program path instead of the native one.
+
+| QML program | native (default) | stand-in, fallback |
+|---|---|---|
+| `nmcli` (NmConnections, Hotspot, VpnConnections) | NetworkManager over D-Bus (hypertk-svc-network): profiles and active connections → `nmcli_output::Connection`s; up/down/add/modify/secrets as the QML's nmcli commands do | `HYPER_SHELL_NMCLI`; fallback to `nmcli` when NetworkManager does not answer on the system bus |
+| `rfkill -J`, `rfkill block|unblock all` (Radios) | `/dev/rfkill` (hypertk-svc-hardware `Rfkill`): events instead of polling; `RFKILL_OP_CHANGE_ALL` for all types | `HYPER_SHELL_RFKILL`; fallback to `rfkill` when `/dev/rfkill` cannot be opened |
+| `brightnessctl` (Osd/Backlight, Shade/Brightness) | the `Backlight` adapter | none (`HYPER_SHELL_BACKLIGHT_DIR` is a tree, written directly) |
+| `wlsunset` (NightLight) | gamma ramps (hypertk-svc-wayland `GammaManager`, `GammaRamp::from_temperature(size, kelvin, 1.0)`) per screen; CTM (`Ctm::from_temperature`) on an output whose gamma control failed; while `wanted`: the night temperature inside the schedule (always with "manual"), 6500 K (identity) outside it (wlsunset's day); off: the controls dropped (the compositor restores the ramps); a temperature or schedule change applied 300 ms after the changes stop | `HYPER_SHELL_SUNSET` runs that program as the QML runs wlsunset |
+| `hyprctl eval` of the screen shader, `hyprctl monitors -j`, `getoption` (ScreenEffects) | Hyprland's IPC through `HyprlandState::request` (`j/monitors`, `getoption decoration:screen_shader`, `eval <lua>`), the shader file written with std | `HYPER_SHELL_HYPRCTL` runs the QML's apply script with it |
+| `dms screenshot MODE`, `dms color pick -a --hex --raw -l` (Screenshot, Color picker) | `hyper-screenshot` with the same arguments (docs/SCREENSHOT.md section 3 keeps the command tree) | `HYPER_SHELL_DMS` names the program |
+| `df -P -k -l` (DiskUsage) | `/proc/self/mounts` + `rustix::fs::statvfs` (`core::disk_usage::mounts_of`) | `HYPER_SHELL_DF` |
+| `sh` LED listing and `printf > brightness` (Torch) | hypertk-svc-hardware `list_leds`, `pick_torch`, `Led::set` with `BrightnessWriter::Sysfs` (the file, as the QML's `printf`; the torch is offered only where it is writable) | `HYPER_SHELL_LEDS_DIR` is a tree |
+| `dbus-send`/`busctl` probe (BatterySaverTile) | `Power::profiles_available` | none |
+| `loginctl poweroff|reboot|suspend` (PowerMenu) | logind (`Power::run`) | none; the dry run logs the QML's text |
+| `Quickshell.clipboardText = c` (ColorPickerDetails) | hypertk-svc-wayland `DataControl::set_selection` (`text/plain;charset=utf-8`) | none |
+| `Qt.openUrlExternally(url)` (TailscaleState) | the default application of `x-scheme-handler/<scheme>` (hypertk-svc-desktop mimeapps), launched with the URL | `xdg-open URL` when there is none |
+
+Programs that stay programs, run through hypertk-svc-desktop's processes
+with the QML's arguments and `sh -c` guards: `tailscale`, `lpstat`,
+`cupsenable`, `cupsdisable`, `cancel`, `wf-recorder`, `hyperde rotation`,
+`hyper-screenshot`, the PidFile's reap and write scripts
+(`child_process::reap_command`, `write_command`). `PidFile("wlsunset")`
+stays in NightLight to end a wlsunset an earlier (QML) shell left holding
+the gamma; NightLight takes the gamma only once it is `ready`.
+
+## 26. P2: modules, screens, the panel
+
+- `shell::load_module` (p2-core) gets, once each module's `new` works:
+  `"Notifications" => Notifications::new`, `"Shade" => Shade::new`,
+  `"Osd" => Osd::new`, `"PowerMenu" => PowerMenu::new` (each `as Rc<dyn
+  Module>`), and P3's modules as `docs/SHELL-P3.md` asks. Each module makes
+  its per-screen objects with `hypertk::per_screen` as P1's `Wallpaper` does
+  (an `Instantiator` of a slot that disposes by `close()`; a screen whose
+  windows fail is logged `{screen}: {error}` and skipped), and registers its
+  IPC target in its `new` (section 28).
+- `ShellRoot::new` (p2-core) makes `Dialogs::new(shell)` after the modules,
+  always; `ShellRoot::close` closes it first, then the modules, then the
+  screens.
+- **The panel** (`panel.rs`, p2-osd-power-tray-dialogs): in the start row
+  after the clock, `NotificationIcons::new(shell, profile, icon_size)` (the
+  QML's OptionalLoader always loads it here), with `max_width` bound to
+  `max(0, width · 0.75 − start_inset − clock width − dp(24))` and `color`
+  to the clock's colour; in the end group, before the do-not-disturb icon,
+  `PanelTray::new(shell, icon_size)` with `max_width` = `width · 0.2`,
+  `color` = `Theme.surfaceText`, visible while `!shade_open`. Making the
+  icons makes the store (`shell.notification_store()`), which starts the
+  server's adapter subscription: the notification server is up from the
+  first frame, as in the QML.
+- The Shade module makes one `QuickSettingsModel` (which makes the
+  `TileRegistry` with every tile, the `QsEditState` and the `Brightness`)
+  and a `ShadeScreen` per screen with the model; it refreshes the
+  brightness each time the shade opens.
+- `NotificationsArea` makes `NotificationList::new(shell, profile)`
+  (p2-notifications) unconditionally; its placeholder stays unused.
+- `QuickSettingsContent` makes `TileDetails` for "wifi"/"bluetooth" and
+  `QsDetailsHost` for other details names, only while shown; it makes
+  `MediaCard::new` (p2-shade) and reads `model.brightness` (p2-shade's
+  `Brightness`).
+
+## 27. P2: windows
+
+All P2 layer windows are created with `LayerWindowOptions { output:
+Some(screen name), .. }`, transparent, exclusive zone -1 (QML's
+`ExclusionMode.Ignore`).
+
+| window | file | layer | anchors, size | keyboard | input region | namespace | lives |
+|---|---|---|---|---|---|---|---|
+| HeadsUpScreen | notifications/heads_up_screen.rs | Overlay | all | none | the card's holder (card + 24 dp pad); while the menu shows the whole window and the keyboard's rectangle | `hyper-shell:notifications` | per screen; mapped while `entry` is set |
+| ShadeScreen | shade/shade_screen.rs | Overlay | all, margins = the work area's insets (`ceil`) | exclusive while open, else none | whole window | `hyper-shell:shade` | per screen; made while `shown` |
+| OsdScreen | osd/osd_screen.rs | Overlay | top and the end edge (right; left for right-to-left), margins `place.top`, `place.inset`; size `pillSize` width × `place.height` | none | whole window | `hyper-shell:osd` | per screen; made while wanted or `appear > 0` |
+| PowerMenuScreen | power_menu/power_menu_screen.rs | Overlay | all | exclusive while wanted, else none | whole window | `hyper-shell:power-menu` | per screen; made while wanted or `appear > 0` |
+| KeepAwake surface | core/keep_awake.rs | Bottom | top, left; 1 × 1 | none | empty | `hyper-shell:keep-awake` | while on; `screen_names[0]` |
+| DialogWindow | dialogs/dialog_window.rs | Overlay | all | exclusive while a field is shown, else on demand | whole window | `hyper-shell:dialog` | while a dialog shows; the screen focused when it opened |
+
+Animations as the QML: the shade's expansion `Easing.BezierSpline [0.4, 0,
+0.2, 1]` over `shadeLayout.settleDuration`; the heads-up slide 32 dp; the
+OSD's `appear`; the power menu's `appear` 200 ms in, 140 ms out, OutCubic;
+the dialog's fade and card scale 150 ms (UninstallDialog.qml).
+
+## 28. P2: IPC
+
+Targets register in module order after `shell` and `frame`: with the
+default module list `notifications` (Notifications), `shade` (Shade), P3's
+targets where their modules stand, `osd` (Osd); then `dialogs` (only with
+`HYPER_SHELL_DEV=1`). The QML's PowerMenu has no target. Answers as section
+9 (`ipc::js_json` for JSON).
+
+| target | function | answer |
+|---|---|---|
+| `notifications` | `clear(): void` | `NotificationStore.dismissAll()` |
+| `notifications` | `count(): int` | `NotificationStore.count` |
+| `notifications` | `dnd(): bool` | `Settings.doNotDisturb` |
+| `notifications` | `toggleDnd(): void` | flips `do-not-disturb` |
+| `shade` | `open(panel: string): void`, `openOn(screen: string, panel: string): void`, `toggle(panel: string): void` | `openShade`/`toggleShade` with "quickSettings" or "notifications" (anything else) |
+| `shade` | `details(tile: string): void` | Shade.qml's `details` |
+| `shade` | `close(): void` | `closeAll()` |
+| `shade` | `layout(): string` | `<screen> single|split` per screen, `\n`-joined |
+| `shade` | `qsLayout(): string` | `{"saved", "layout", "shown", "known", "library"}` as JSON (`saved` the parsed `quick-settings` text, `{}` when unset; `library` `[{"category", "keys"}]`) |
+| `shade` | `qsTiles(): string` | per tile `key\ticon\tlabel\tsecondary\tflags` (flags: `on`/`off`, `unavailable`, `action`, `details:<name>`, `library`, space-joined) |
+| `shade` | `page(n: int): string`, `pages(): string` | `<current>/<count>` or `quick settings are not shown` |
+| `shade` | `edit(mode: string): string` | `editing <screen>` or `idle` |
+| `shade` | `qsState(): string` | `editing|idle <page> <selected or -> <drag or ->` |
+| `shade` | `status(): string` | `<screen> <panel> <details or ->` or `closed` |
+| `shade` (dev) | `swipePages(dx: real, ms: int)`, `editPress(x: real, y: real)`, `editMove(x: real, y: real, ms: int)`, `editRelease()`, `editCancel()`, `editTap(x: real, y: real)`, `editKey(name: string)`, `editAdd(tile: string)`, `editRemove(tile: string)`, `editResize(tile: string, size: string)`, `editSelect(tile: string)`, `editReset()`, `dragBegin(screen: string)`, `dragMove(distance: real)`, `dragEnd(speed: real)`, all `: string` | Shade.qml's answers; without `HYPER_SHELL_DEV=1`: `HYPER_SHELL_DEV is not set` |
+| `osd` | `volumeUp(): void`, `volumeDown(): void`, `mute(): void`, `brightnessUp(): void`, `brightnessDown(): void` | Osd.qml's |
+| `dialogs` (dev, new) | `state(): string` | `Dialogs::state_json` (section 30) |
+
+The QML's function signatures (names, argument names and types, return
+types) are the IPC's: `hyper-shell ipc show` lists them as `qs ipc show`
+does.
+
+## 29. P2: dev hooks
+
+Read once at startup into `DevHooks` (context.rs) unless said otherwise.
+
+| variable | read by | effect |
+|---|---|---|
+| `HYPER_SHELL_DEV=1` | shade.rs, dialogs.rs | the shade's dev functions; the `dialogs` target |
+| `HYPER_SHELL_DEV_DRYRUN=1` | qs_tile_def.rs, tile_details.rs, power_menu.rs, screen_recorder.rs | tiles and the power menu only log (section 22) |
+| `HYPER_SHELL_NMCLI` | nm_connections.rs, hotspot.rs, vpn_connections.rs; the tiles' `standIn` | the QML's nmcli path with that program |
+| `HYPER_SHELL_RFKILL` | radios.rs; AirplaneTile's `standIn` | the QML's rfkill path |
+| `HYPER_SHELL_SUNSET` | night_light.rs | the QML's wlsunset path |
+| `HYPER_SHELL_HYPRCTL` (P1) | screen_effects.rs too | the QML's hyprctl path |
+| `HYPER_SHELL_DF` | disk_usage.rs | the QML's df path |
+| `HYPER_SHELL_LEDS_DIR` | torch.rs | the LED tree (default `/sys/class/leds`) |
+| `HYPER_SHELL_BACKLIGHT_DIR` | services/backlight.rs | the backlight tree, written directly (default `/sys/class/backlight` through logind) |
+| `HYPER_SHELL_TAILSCALE` | tailscale_state.rs; TailscaleTile's `standIn` | the program (default `tailscale`) |
+| `HYPER_SHELL_CUPS_BIN`, `HYPER_SHELL_LPSTAT` | printers.rs; PrintersTile's `standIn` | CUPS's programs' directory, lpstat |
+| `HYPER_SHELL_RECORDER` | screen_recorder.rs | the recorder (default `wf-recorder`) |
+| `HYPER_SHELL_HYPERDE` | auto_rotate.rs; RotationTile's `standIn` | HyperDE's program (default `hyperde`) |
+| `HYPER_SHELL_ROTATION_FILE`, else `HYPERDE_ROTATION_FILE` | auto_rotate.rs | HyperDE's rotation state file |
+| `HYPER_SHELL_DMS` | screenshot_tile.rs, color_picker_tile.rs | the program (default `hyper-screenshot`) |
+| `HYPER_SHELL_POLKIT_HELPER` (new) | services/agents.rs | the polkit agent helper (tests: a fake helper) |
+| `XDG_RUNTIME_DIR` | pid_file.rs, screen_effects.rs | `hyper-shell/<name>.pid`, `hyper-shell/screen-<hash>.frag` (`/tmp` without it, as the QML) |
+| `HOME`, `XDG_CONFIG_HOME` | screen_recorder.rs | the videos folder (`user-dirs.dirs`) |
+
+Gone: nothing; `HYPER_SHELL_DMS` keeps its name although its default is now
+`hyper-screenshot`.
+
+## 30. Agents and dialogs
+
+No QML counterpart; written from the agents' D-Bus interface descriptions
+(polkit's `org.freedesktop.PolicyKit1.AuthenticationAgent`,
+NetworkManager's `org.freedesktop.NetworkManager.SecretAgent`, BlueZ's
+`org.bluez.Agent1` in `doc/org.bluez.Agent.rst`), as the HyperTK services
+implement them, and the look of the QML shell's Material 3 dialog
+(`Modules/Home/UninstallDialog.qml`, the same look `docs/DIALOG.md` section 5
+gives hyper-dialog) with the shade's Wi-Fi password field.
+
+**Registration** (p2-core, `Agents::register`, from `ShellContext::new`):
+polkit's agent for this session on the system bus
+(`PolkitAgentOptions::default()`; with `HYPER_SHELL_POLKIT_HELPER` set,
+`helper` = that program and `helper_socket` = `None`, so a test's fake helper
+is used and never polkit's socket); NetworkManager's secret
+agent (identifier `org.hyperde.shell`, re-registered when NetworkManager
+restarts); BlueZ's agent at its default path with capability
+`KeyboardDisplay`, made the default agent (re-registered when BlueZ
+restarts). A failed registration is logged `agents: {polkit|NetworkManager|
+BlueZ} agent is not registered: {error}` (warn) and the shell goes on; the
+`*_registered` props say what is registered. The rig has none of the three
+services: the shell logs the three lines there and goes on.
+
+**Requests** (`services/agents.rs`): `PolkitRequest` (action id, message,
+icon, details, identities; `identity`, `prompt` with echo, `info`, `error`,
+`busy`; `respond`, `select_identity`, `cancel`; `finished` with
+`Authenticated`, `Cancelled`, `Failed`), `SecretsRequest` (connection name
+and uuid, SSID, kind, fields, `request_new`; `respond`, `cancel`;
+`cancelled`), `PairingRequest` (device name, address, icon; `kind`;
+`accept`, `reject`, `respond_pin`, `respond_passkey`; `cancelled`). A
+request nobody answers within the service's own timeout ends as that
+service decides; the shell never answers on its own.
+
+**Dialogs** (`src/dialogs/`, p2-osd-power-tray-dialogs):
+
+- `Dialogs` (made by `ShellRoot`) takes each request; one dialog per kind at
+  a time, others of that kind queued in order (a queued request withdrawn
+  is dropped from the queue); kinds show independently (a polkit dialog and
+  a pairing dialog may both be up, the newer above). A dialog opens on
+  `ShellState::focused_screen()`. While `ShellState.locked`, new dialogs wait
+  and show after the unlock (the session lock covers the overlay layer);
+  a dialog up when the lock comes stays (it shows again after it).
+- `DialogWindow`: section 27; scrim `Theme.scrim` at 32 %; card centred on
+  the work area, above the on-screen keyboard's rectangle when it shows;
+  fade 150 ms and card scale 0.95 → 1 over 150 ms, `OutCubic`
+  (UninstallDialog's);
+  Escape cancels; a press on the scrim cancels unless a field has text.
+- `DialogCard`: UninstallDialog's card (doc comment of `dialog_card.rs`):
+  width `min(560, max(280, min(area − 48, 400)))` dp, radius 28 dp,
+  `surfaceContainerHigh`, padding 24 dp, column spacing 16 dp; icon 24 dp
+  `secondary`; heading 24 dp `surfaceText`; message 14 dp
+  `surfaceVariantText`, line height 20 dp; text buttons (40 dp, `primary`,
+  Medium, state layer 12 % / 8 %), right-aligned, spacing 8 dp, stacked when
+  too wide; keyboard: Tab/Shift+Tab/Left/Right move between buttons, Enter
+  presses the focused button or, with none focused, the default button.
+- `PasswordField`: the shade's Wi-Fi password field (TileDetails.qml): 48 dp
+  (touch-first) or 40 dp, radius 12 dp, `surfaceContainerHighest`, border
+  1 dp `outline`, 2 dp `primary` focused, 2 dp `error` on error, text 15 dp,
+  placeholder `surfaceVariantText`; secret fields echo dots and have the
+  show/hide button (`visibility`/`visibility_off`); it announces itself to
+  the on-screen keyboard (`KeyboardState::focus_shell_field`, purpose
+  "password", id `<kind>-<key>:<screen>`, blurred when it loses the focus or
+  goes) as TileDetails' field does. The first field takes the focus when the
+  dialog shows.
+- Texts (English, as the shell's other texts):
+  - polkit: icon `lock`; heading "Authentication required"; message the
+    action's message; the identity's display name (a row with
+    `arrow_drop_down` that opens the identities in the item menu when there
+    are several); the prompt's text above the field ("Password" placeholder;
+    the field secret unless `prompt.echo`); `info` below in
+    `surfaceVariantText`, `error` in `Theme.error`; buttons "Cancel",
+    "Authenticate" (default; disabled while `busy` or the field is empty);
+    after an error the field is cleared and focused again.
+  - secrets ("Wi-Fi" below is `WifiPsk`, `WifiWep`, and `Enterprise` with a
+    non-empty `ssid`; "VPN" is `Vpn` and `Other("wireguard")`; "other" the
+    rest): icon `wifi_password` (Wi-Fi), `vpn_key` (VPN), else `lock`;
+    heading the SSID, else the connection's name; message "Enter the
+    password for this network" (Wi-Fi), "Enter the secrets for this VPN
+    connection" (VPN), "Enter the secrets for this connection" (other);
+    with `request_new` "The password did not work. Enter it again." in
+    `Theme.error` instead; one field per `SecretField` (its label as the
+    placeholder); buttons "Cancel", "Connect" (default; enabled when every
+    secret field has text).
+  - pairing: icon `bluetooth`; heading "Pair with {device}?"
+    (`AuthorizeService`: "Allow {device} to connect?"); confirm: the passkey
+    as six digits (32 dp, `surfaceText`, `%06u`) and "Make sure it shows
+    this passkey", buttons "Cancel", "Pair"; PIN: a field ("PIN", text, 1 to
+    16 characters) and "Usually 0000 or 1234", "Cancel", "Pair"; passkey: a
+    field (digits, at most 6), "Cancel", "Pair"; display passkey or PIN:
+    "Type {code} on {device}, then press Return or Enter" with the code in
+    large digits (the passkey `%06u`, typed digits shown in `primary`),
+    "Cancel"; authorize: "Cancel", "Pair"; service: "Deny", "Allow".
+- A dialog closes when its request ends (answered, cancelled by the user,
+  withdrawn by the service: `finished`, `cancelled`); the next queued one of
+  its kind shows.
+- `dialogs state()` (dev only): `{"polkit": D, "secrets": D, "pairing": D}`,
+  `D` null or `{"screen", "title", "fields": [{"key", "filled",
+  "secret"}], "buttons": [{"label", "enabled", "x", "y", "width",
+  "height"}], "queued": n}`, rectangles in the window's logical px; never a
+  field's text.
+
+## 31. P2: quick settings and the shade
+
+- **Tiles.** A tile file is `pub fn new(shell: &Shell, key: &str) ->
+  Rc<QsTileDef>`: it makes a `QsTileDef::new(shell, key)`, binds its props as
+  the QML file binds them (`def.label.bind(...)`), sets its toggle
+  (`set_toggle`) and details (`set_details(<details>::factory())`, or
+  `marker_details()` for Internet, Wi-Fi and Bluetooth), keeps its timers and
+  processes (`keep`), and wires `watched` to its backend as the QML's
+  `onWatchedChanged` does. `tiles::constructor(file)` (final) maps the
+  catalogue's files to these functions; `TileRegistry` makes every tile once
+  in catalogue order. Details views are `pub struct <Name>Details { item,
+  args, .. }` with `new(args: &DetailsArgs)`, `impl TileDetailsView` and
+  `factory()`; the audio tiles use `audio_device_details::factory(is_input)`.
+  Functions a details view calls on its tile are free functions of the tile's
+  file (`screenshot_tile::capture`, `color_picker_tile::pick`,
+  `night_light_tile::time_label`, `color_correction_tile::mode_name`).
+- **TileView** is the QML's `legacy(entry)` object; the grid and the pager
+  take `Vec<TileView>`; `TileView::toggle` is `def.activate()`.
+- **Edit mode.** `QsEditState` is made by `QuickSettingsModel::new` (the QML
+  singleton that the model registers in), reached as `model.edit_state`;
+  `ShadeScreen` implements `EditHost` (`locate`, `drag_at`, `slop`) and
+  registers it with `register_host(screen, Rc::downgrade(..))` while its
+  window exists.
+- **Brightness on a screen**: `showBrightness` is `brightness.available &&
+  (/^(eDP|LVDS|DSI)/.test(screen) || screen_names.len() == 1)`.
+- **The toolbar's dates**: `toLocaleDateString(Qt.locale(), "dddd, d MMMM")`
+  and `"ddd, d MMM"`; `shade_toolbar::format_date` with the C locale's
+  English names (Sunday … Saturday, January … December; Sun … Sat, Jan …
+  Dec), which is what Qt prints for `C`/`POSIX`/unset locales and en_*; for
+  other locales Qt prints the locale's names: a builder that adds names for
+  more locales takes them from Qt 6.12's output (observed with `qml`, as
+  section 13 did for the clock) and lists them in its result.
+- **Media card position**: a 1 s timer while playing calls
+  `Mpris::update_position` (the QML's `positionChanged()`).
+- **Menus** in the shade and the heads-up window: `ShellState::request_item_menu`
+  with host "shade" or "headsUp" and the window's `ItemMenu` (P1's widget), as
+  the QML; a tray item's menu rows from `tray_items::menu_rows` over
+  `TrayMenuEntry::to_logic`.
+
+## 32. P2: logging
+
+`log::info!` for the QML's `console.log`, `log::warn!` for `console.warn`,
+with the QML's texts:
+
+| text | level | file |
+|---|---|---|
+| `quick settings: dry run, would {what}` | info | qs_tile_def.rs |
+| `quick settings: dry run, would scan for networks` / `look for Bluetooth devices` | info | tile_details.rs |
+| `quick settings: the tile {key} failed to load: {error}` | warn | tile_registry.rs |
+| `quick settings: the hotspot could not {what}: {error}` | warn | hotspot.rs |
+| `quick settings: the VPN could not {what}: {error}` | warn | vpn_connections.rs |
+| `quick settings: Tailscale could not {what}: {error}`, `quick settings: Tailscale asks for a login at {url}` | warn, info | tailscale_state.rs |
+| `quick settings: printing could not {what}: {error}` | warn | printers.rs |
+| `quick settings: {command} failed: {error}` | warn | radios.rs (the native path: `quick settings: rfkill block all failed: {error}` with the operation as the QML's command line would read) |
+| `quick settings: dry run, would record {audio} audio`, `screen record: saved {path}`, `screen record: {path} was not written`, `screen record: {recorder} quit ({code}): {said}` | info, info, warn, warn | screen_recorder.rs |
+| `screen effects: setting the screen shader failed ({code}): {said}` | warn | screen_effects.rs (native: `{code}` is the IPC error's text) |
+| `night light: {program} quit ({code})`, `night light: {program}: {stderr}` | warn | night_light.rs (stand-in path); native: `night light: {output}: gamma control failed, using the CTM` (info), `night light: {error}` (warn) |
+| `{name}: ended the {program} an earlier shell left running` | info | pid_file.rs |
+| `flashlight: {error}` | warn | torch.rs |
+| `osd: no backlight to change` | info | osd.rs |
+| `power menu: dry run, commands are only logged`, `power menu: dry run, would {describe}` | info | power_menu.rs |
+
+New texts: `agents: {agent} agent is not registered: {error}`,
+`notifications: another notification server is running`, `power menu:
+{action} failed: {error}`, the adapters' connection failures (`{adapter}:
+{error}`), `dialogs: {error}` for a dialog window that cannot be made. No
+log line ever contains a secret.
+
+## 33. P2: file mapping
+
+| QML | Rust | owner |
+|---|---|---|
+| `Modules/Notifications/HeadsUpScreen.qml` … `SwipeRow.qml` (12) | `src/notifications/<snake>.rs` | p2-notifications |
+| `Modules/Notifications/silhouette.frag` | `crates/hyper-shell/shaders/silhouette.frag` (unchanged), `shaders::SILHOUETTE_FRAG` | contract |
+| `Modules/Shade/Shade.qml`, `ShadeScreen.qml`, `ShadeToolbar.qml`, `NotificationsArea.qml`, `Brightness.qml`, `MediaCard.qml`, `OptionalLoader.qml`, `TrayButtons.qml`, `ShadeControl.qml` (P1) | `src/shade/<snake>.rs` | p2-shade |
+| `Modules/Shade/QuickSettingsContent.qml`, `QuickSettingsModel.qml`, `QsTile.qml`, `QsTileGrid.qml`, `QsPager.qml`, `QsPageDots.qml`, `QsSlider.qml`, `QsEditPanel.qml`, `QsEditState.qml`, `QsEditStrip.qml`, `QsLibraryEntry.qml`, `TileDetails.qml` | `src/shade/<snake>.rs` | p2-quick-settings |
+| `Modules/Shade/Tiles/QsDetailsHost.qml`, `QsTileDef.qml`, `TileRegistry.qml` | `src/shade/tiles/<snake>.rs` | p2-quick-settings |
+| `Modules/Shade/Tiles/{Internet,Wifi,Hotspot,Vpn,Bluetooth,Airplane,Tailscale}Tile.qml`, `{Hotspot,Vpn,Tailscale}Details.qml` | `src/shade/tiles/<snake>.rs` | p2-tiles-network |
+| `Modules/Shade/Tiles/{NightLight,ColorCorrection,ColorInversion,ExtraDim,DarkTheme,Rotation,Flashlight,KeepAwake,BatterySaver,Dnd}Tile.qml`, `{NightLight,ColorCorrection,KeepAwake}Details.qml` | `src/shade/tiles/<snake>.rs` | p2-tiles-display |
+| `Modules/Shade/Tiles/{AudioOutput,AudioInput,MicAccess,ColorPicker,Screenshot,ScreenRecord,Printers,DiskUsage}Tile.qml`, `AudioDeviceDetails.qml`, `{ColorPicker,Screenshot,ScreenRecord,Printers,DiskUsage}Details.qml` | `src/shade/tiles/<snake>.rs` | p2-tiles-tools |
+| `Modules/Shade/Tiles/TileCatalog.js` | P0 (`logic::shade::tiles::tile_catalog`); `tiles::constructor` maps its files | contract |
+| `Modules/Panel/PanelTray.qml` | `src/panel/panel_tray.rs` | p2-osd-power-tray-dialogs |
+| `Modules/Panel/Panel.qml` (P1; the tray and icons) | `src/panel/panel.rs` | p2-osd-power-tray-dialogs |
+| `Modules/Osd/Osd.qml`, `OsdScreen.qml`, `OsdPill.qml`, `Backlight.qml` | `src/osd/<snake>.rs` | p2-osd-power-tray-dialogs |
+| `Modules/PowerMenu/PowerMenu.qml`, `PowerMenuScreen.qml`, `PowerMenuButton.qml` | `src/power_menu/<snake>.rs` | p2-osd-power-tray-dialogs |
+| (new) the dialogs | `src/dialogs/*.rs` | p2-osd-power-tray-dialogs |
+| `Core/NmConnections.qml`, `Hotspot.qml`, `VpnConnections.qml`, `Radios.qml`, `TailscaleState.qml`, `PidFile.qml` | `src/core/<snake>.rs` | p2-core |
+| `Core/NightLight.qml`, `ScreenEffects.qml`, `KeepAwake.qml`, `Torch.qml`, `AutoRotate.qml` | `src/core/<snake>.rs` | p2-tiles-display |
+| `Core/ScreenRecorder.qml`, `Printers.qml`, `DiskUsage.qml` | `src/core/<snake>.rs` | p2-tiles-tools |
+| Quickshell services (Networking, Pipewire, Bluetooth, Mpris, NotificationServer, SystemTray, PowerProfiles, brightnessctl) and the agents | `src/services/*.rs` | p2-core |
+
+## 34. P2: tests
+
+Section 17's rules apply (unit tests in `#[cfg(test)] mod tests`, fixtures
+under `crates/hyper-shell/tests/fixtures/`, headless items with
+`hypertk::testing::HeadlessWindow` on `ShellContext::headless`, rig tests
+`#[ignore]` in the owner's `tests/rig_*.rs`, run as `HYPERTK_RIG_HYPRLAND=<the
+Hyprland binary> cargo xtask rig run --instance <slug> -- cargo test
+--offline -p hyper-shell -- --ignored --test-threads=1`, the Hyprland path on
+the command line only). Expected values from the QML's code and constants,
+hyper-shell-logic, the interface descriptions, AOSP, observed Qt behaviour,
+never from running the code under test. The rig's fixtures: private session
+and system buses (the shell's `DBUS_SYSTEM_BUS_ADDRESS` = a private daemon),
+`notify-send` on the rig's session bus, a private PipeWire (below), fake
+D-Bus services and fixture programs (`nmcli`, `rfkill`, `tailscale`,
+`lpstat`, `wf-recorder`, `hyper-screenshot` stand-ins) on the shell's `PATH`
+or named by the stand-in variables, fixture trees for the backlight and LEDs
+under `CARGO_TARGET_TMPDIR`. Never the user's session, buses, PipeWire,
+NetworkManager, BlueZ, polkit or logind; never the real helper.
+
+**Private PipeWire** (p2-core's `tests/p2_core_support/pipewire.rs` and
+the adapter's unit tests; p2-osd-power-tray-dialogs keeps its own copy of
+the start code in its support directory, since files are not shared): the
+installed `pipewire` binary started exactly as HyperTK's
+`docs/api/hypertk-pipewire.md` section 7 says, with that section's
+configuration (verified against PipeWire 1.6.12: `module-access` with both
+sockets `unrestricted`, or clients wait for permissions; the adapter's
+`adapter.auto-port-config`; the `default` metadata object; the nodes
+`test-sink` (`Audio/Sink`, "Test Sink"), `test-source` (`Audio/Source`,
+"Test Source") and, where a test needs a recorder, `test-recorder`), no
+device monitors, no session manager; `XDG_RUNTIME_DIR` and
+`PIPEWIRE_RUNTIME_DIR` a `ShortTempDir`, `PIPEWIRE_CONFIG_DIR` under
+`CARGO_TARGET_TMPDIR`, `env_clear`; the test sets the `default` metadata
+(`default.audio.sink`/`source`) itself (hypertk-pipewire or `pw-metadata`
+with `PIPEWIRE_REMOTE`); stopped by its PID. The code under test gets
+`PIPEWIRE_REMOTE=<dir>/pipewire-0` (an absolute path: hypertk-pipewire then
+tries only that socket, never `/run/pipewire`). Without `pipewire` in
+`PATH` such a test prints "skipped" and passes, as HyperTK's do. Expected
+volumes and metadata values come from `pw-dump`/`pw-metadata` of the same
+daemon and hypertk-pipewire's cubic rule (its contract), never from the
+adapter.
+
+**The rig's buses.** `tests/common`'s `spawn_command` gives the shell
+`DBUS_SYSTEM_BUS_ADDRESS` = the rig's private session bus: the fake
+system services of a rig test (NetworkManager, BlueZ, polkit Authority,
+logind, power-profiles-daemon) own their names on that bus
+(`DBUS_SESSION_BUS_ADDRESS` of the test process). A rig test that wants
+PipeWire passes `PIPEWIRE_REMOTE` of its private daemon in `extra_env`;
+without it the shell's `Audio` finds no socket (the rig's runtime directory
+has none) and stays unavailable.
+
+**The fake polkit helper** (p2-core's `examples/fake_polkit_helper.rs`, a
+Cargo example: `cargo test` builds every example of the package, and
+tests find it at `<CARGO_TARGET_TMPDIR>/../debug/examples/fake_polkit_helper`
+(`env!("CARGO_TARGET_TMPDIR")` is `<target>/tmp`; `debug` is `cargo
+test`'s profile; with the system toolchain's build-directory layout test
+binaries are not in `debug/deps/`, so their own path does not lead there);
+a missing file fails the test with that path): speaks the helper protocol as hypertk-svc-polkit's
+contract (section 3 and its fake helper) restates it: exactly one argument
+(the user name), the cookie line first on stdin, then `PAM_TEXT_INFO
+Welcome`, `PAM_PROMPT_ECHO_OFF Password: `, reads one line, `SUCCESS` when
+it is `right-password`, else `PAM_ERROR_MSG Authentication failure` and
+`FAILURE`; it never writes the answer anywhere. Tests name it with
+`HYPER_SHELL_POLKIT_HELPER` (so `helper_socket` is `None` and polkit's real
+helper and socket are never used); every test that serves a fake Authority
+sets that variable. Expected events and texts come from that protocol and
+section 30.
+
+**p2-core**
+- adapters against fakes on `testing::PrivateBus` (NetworkManager, BlueZ,
+  power-profiles-daemon, logind, polkit Authority, written from the interface
+  descriptions; zbus blocking servers on threads): `Network` devices,
+  networks (grouped SSIDs, strongest AP, `known`, `connected`), Wi-Fi on/off
+  writes `WirelessEnabled`, scans while enabled, connect/psk/disconnect reach
+  the fake with the right calls (and the PSK only in the settings call);
+  `Bluetooth` adapter and devices, enabled/discovering, connect/pair;
+  `Mpris`, `Notifications` (Notify → `arrived`, replace keeps the source,
+  close reasons), `SystemTray` (an item registered by a fake, its menu);
+  `Power` (profile read/write, `PowerOff` etc. called on the fake logind,
+  interactive true); `Backlight` on a fixture tree (level, write, a change
+  of the file followed); `Audio` against the private PipeWire (default sink,
+  volume and mute both ways, `set_default_sink` writes the metadata);
+  `Agents`: registration with the fake Authority, NetworkManager AgentManager
+  and BlueZ AgentManager, a `BeginAuthentication` from the fake becomes a
+  `PolkitRequest` whose prompt comes from the fake helper (a test binary
+  speaking the helper protocol, `HYPER_SHELL_POLKIT_HELPER`), a wrong then a
+  right answer (error then `Authenticated`), cancel both ways; `GetSecrets`
+  → `SecretsRequest` → answer with the fields, `CancelGetSecrets`; each
+  pairing method → `PairingRequest` → its reply, BlueZ's `Cancel`.
+- `nm_connections`, `hotspot`, `vpn_connections` against the fake
+  NetworkManager (profiles listed as `nmcli_output::Connection`s equal to
+  what the QML's nmcli listing of the same profiles gives: the P0 tests'
+  data), and on the nmcli fallback with a fixture `nmcli` (the QML's
+  commands, the passphrase on stdin); the VPN toggle rules (DMS's), the
+  hotspot's default name and passphrase rules, restart on reconfigure.
+- `radios` on a fake `/dev/rfkill` (`Rfkill::from_fd` over a socketpair)
+  and on the fixture `rfkill`; `tailscale_state` with a fixture `tailscale`
+  (status JSON from P0's tests, login URL heard once); `pid_file` with a
+  fixture program (an earlier pid file ended, its `extra` given back, the
+  file written and removed).
+- `context`: `DevHooks` (done), the accessors make each singleton once;
+  `ipc` and P3's requests as applied.
+- `tests/rig_p2_core.rs`: the shell with the default modules starts in the
+  rig and logs the three agents' registration failures (no polkit,
+  NetworkManager or BlueZ on the rig's bus; the texts of section 30) and
+  keeps running;
+  `hyper-shell ipc show` lists `shell`, `frame`, `notifications`, `shade`,
+  P3's targets, `osd` in that order with section 28's signatures.
+
+**p2-notifications**
+- store (headless adapter, fixture desktop entries): newest first, groups
+  and sections (`notification_model`'s tests' data), unread counts and
+  `markAllSeen` when the shade opens, re-alert after 10 s only, transient
+  entries expired after 30 s, the per-app limit (50), dismiss/expire/
+  dismissGroup reach the sources (`recorded`), `invokeDefault` with and
+  without a default action (the window activated: headless toplevels).
+- heads-up manager: `offer` rules (`heads_up`'s tests), the queue and
+  hand-off timing (500/1000 ms), hover holds, swipe up snoozes the app for
+  60 s, DND and the shade on the same screen clear the pop-ups, lock clears;
+  the `notifications` IPC through `IpcServer::bind_at` (`count`, `dnd`,
+  `toggleDnd`, `clear`).
+- items (headless window): `NotificationIcons` fit and overflow dot
+  (`maxWidth` 0, 50, 100 at icon 16), `SwipeRow` dismiss by distance and by
+  velocity (`swipe`'s thresholds), collapse, swipe up only with
+  `swipeUpEnabled`; `NotificationCard` texts (age "now", "5m", …), actions
+  shown only expanded or heads-up, `openMenu` asks `request_item_menu` with
+  host "shade"/"headsUp" and Open/Dismiss/Dismiss all; `NotificationList`
+  rows (`buildRows`), "Clear all", "No notifications".
+- `tests/rig_notifications.rs`: `notify-send -a RigApp "Title" "Body"` on the
+  rig's session bus → a `hyper-shell:notifications` layer on the focused
+  output, the card at `heads_up::layout`'s rectangle, gone after 5 s; a
+  critical one stays; with the shade open (`ipc shade open notifications`) it
+  is in the list; a swipe with `hypertk-pointer` (a touch-like drag is not
+  available: a mouse drag past `FAR_FRACTION`) dismisses it (count 0);
+  `ipc notifications count` and `toggleDnd` (no pop-up with DND on).
+- As built (p2-notifications): the rig cannot swipe: SwipeRow.qml's
+  `DragHandler` takes only touch screens and styluses (a mouse dismisses with
+  the button that shows while the pointer rests on the row), and
+  `hypertk-pointer` is a mouse; so the rig test rests the pointer on the
+  critical pop-up and clicks its dismiss button (count 0, and the sender gets
+  `NotificationClosed(id, 2)`, read with `dbus-monitor`), and the swipes are
+  tested headless with synthetic touch events (distance, fling, spring back,
+  swipe up). Opening the shade on the pop-up's output (`ipc shade openOn`)
+  is checked by the pop-up going and the count staying (the list's place in
+  the shade is p2-shade's layout); the list's rows are tested headless. The
+  rig test also checks an action (`notify-send -A reply=Reply`: the button
+  found by its outline's pixels, clicked, `reply` printed by the sender), the
+  app icon and the picture by pixels (`-n` and the `image-path` hint), a
+  replacement under the id (`-r`, count 1), low urgency (kept, no pop-up)
+  and a transient one (a pop-up, not kept). The hand-off's 500 ms
+  (`HANDOFF_HIGHER_MS`) cannot occur: the only priorities are 1 and 2, and
+  a critical one (2) takes the place at once; the tests check 1000 ms (with
+  the 2000 ms minimum) and 0 ms. `Date.now()` of the store, the pop-ups and
+  the swipe's speed is `notification_store::clock()`, which unit tests set
+  (a virtual clock), so the 10 s, 30 s, 60 s and hand-off rules are tested
+  without waiting.
+
+**p2-shade**
+- `ShadeScreen` (headless): expansion for a drag (`expansionForDrag`), the
+  settle rules (`settlesOpen`), the surface alpha published to
+  `ShadeControl`, `holdRaise` while shown, single vs split by size, the work
+  area margins, Escape's order, the `EditHost` answers on a fixed layout.
+- `Brightness` (headless `Backlight`: throttle 50 ms, 1 % minimum, refresh on
+  open), `MediaCard` (playing first, art, position timer calls
+  `update_position`), `TrayButtons` (split, press actions per button,
+  overflow list), `ShadeToolbar::format_date` (English names, both patterns,
+  hand-computed dates), the `shade` IPC (every function's answer, the dev
+  gate).
+- `tests/rig_shade.rs`: the shade pulled down with `hypertk-pointer` from the
+  panel (press in the panel, move down by more than the span, release) maps
+  `hyper-shell:shade` with exclusive keyboard and `ipc shade status` says
+  `<output> notifications -`; `ipc shade open quickSettings` shows all tiles;
+  `ipc shade pages`/`page 2`; a click on the Bluetooth tile's body opens its
+  details (`status` ends in `bluetooth`); Escape closes the details, then the
+  shade; `ipc shade layout` gives `single`/`split` per the rig's outputs
+  (`shade_layout::mode` of their dp sizes).
+- As built (p2-shade): the pull is played through the dev IPC (`dragBegin`,
+  `dragMove`, `dragEnd`): the QML takes a pull of the shade from a finger or
+  a pen only and `hypertk-pointer` is a mouse; a click on the panel opens
+  the shade (`<output> notifications -`). Quick settings are
+  `quick_settings_pages_and_the_bluetooth_details`: the rig has no
+  bluetoothd, so the test owns `org.bluez` on the rig's bus with the fake of
+  `tests/tiles_network_support/fake_service.rs` (a powered adapter and a
+  connected device), which offers the Bluetooth tile. "Shows all tiles" is
+  `qsLayout`'s `shown` = `tile_catalog::DEFAULT_ORDER`'s tiles that `qsTiles`
+  offers, each found on a page by the edit mode's `editTap`. A second page
+  needs more tiles than the rig's default layout has, so the library's tiles
+  are added and every tile is made large first (dev IPC). The click on the
+  Bluetooth tile's body, Escape (details) and Escape (shade) follow, as
+  planned. `tests/rig_quick_settings.rs` also opens details by a click, on
+  the Internet tile (`wifi`), and closes them with `ipc shade details ""`.
+
+**p2-quick-settings**
+- `QsTileDef` (activate gating, dry run log, `run`), `TileRegistry` (every
+  catalogue tile made, `set_watched`), `QuickSettingsModel` (layout saved or
+  default, shown entries without unavailable tiles, `saveTiles` keeps hidden
+  entries in place — `tile_catalog`'s tests' data —, `detailsName`,
+  `watchedKeys` with the shade open, details and editing), `QsEditState`
+  (add/remove/move/resize/keyboard moves write `quick-settings`; drags with a
+  fake `EditHost`; the press router: tap selects, long press 375 ms lifts,
+  mouse past the slop lifts; reset needs two presses within 3 s; done on
+  shade close, panel collapse, lock), `QsPager` (pages from
+  `qs_pages::paginate`, swipe settle targets, wheel and touchpad paging),
+  `QsTileGrid` placement and hit tests, `QsSlider` value at x, `TileDetails`
+  (sorting, status texts, the password field hands a `Secret` to
+  `connect_network_with_psk` and clears; scans only while shown; dry run).
+- `tests/rig_quick_settings.rs`: the edit mode through the dev IPC
+  (`edit on`, `editTap` on a tile, `editKey shift+right`, `qsLayout`
+  reflects the move, `editAdd`, `editRemove`, `editReset` twice); a tile's
+  details opened by a click (`hypertk-pointer`) on a large tile's body.
+
+**p2-tiles-network / -display / -tools** (each its tiles and Core files)
+- every tile's label, secondary, icon, active, available, shown for the
+  states of its backend (headless adapters and singletons), the toggle's
+  effect (`recorded` of the adapter, or the stand-in program's log), the dry
+  run (only logged), `standIn` from the variables; details views' rows and
+  actions through `run`.
+- display Core: `night_light` (normalised settings, schedule window, gamma
+  ramps sent to a fake gamma manager — svc-wayland's test fakes' pattern,
+  HyperWM's server core on a thread — at night and 6500 K by day, CTM when
+  gamma fails, 300 ms debounce, the stand-in path's command line =
+  `night_light::sunset_command`), `screen_effects` (the shader text =
+  `screen_shader::source` for the sRGB outputs of a `j/monitors` reply
+  fixture; requests through a headless `HyprlandState`: `getoption`, then
+  `eval` with `lua_set_shader`; the `previous` file; nothing applied at
+  start without effects), `keep_awake` (timed end, the window only while
+  on), `torch` (fixture LED trees as svc-hardware's tests build them),
+  `auto_rotate` (fixture rotation files, `hyperde rotation on|off` through a
+  fixture program).
+- tools Core: `screen_recorder` (countdown 3-2-1, the shade closed, 550 ms,
+  the command line of `recording::command` with a fixture recorder; SIGINT
+  stop; saved/not written; dry run without audio), `printers` (fixture
+  `lpstat` output from P0's tests; actions' commands), `disk_usage`
+  (`mounts_of` with a fixture mount table and fixed `FsStats`: df's numbers
+  for the same values, computed by hand; pseudo filesystems left out).
+- rig (`tests/rig_tiles_*.rs`): the shade open on quick settings, each
+  shown tile's state in `ipc shade qsTiles` equals the backend's fixture
+  state; a tap (dev `editTap` is edit-only: use `hypertk-pointer`) on Dark
+  theme flips `dark-mode` (`dconf` read through `tests/common`); with
+  `HYPER_SHELL_NMCLI`/`_RFKILL`/`_TAILSCALE` fixture programs the network
+  tiles show and toggle; Night Light in the rig: the tile is active and the
+  log shows which path section 25 took on the nested outputs (gamma, or
+  `night light: {output}: gamma control failed, using the CTM`); which one
+  Hyprland nested in labwc allows is observed in the rig (`hyprctl` and the
+  log), not assumed.
+
+**p2-osd-power-tray-dialogs**
+- `Osd` (headless `Audio` and `Backlight`): no pill at start-up, a volume or
+  mute change shows it on the focused screen for 3 s (`osd_model::observe`),
+  not while the shade is in sight, steps of 5 % from the requested volume
+  within 400 ms, mute toggles; brightness steps keep the 1 % minimum; the
+  `osd` IPC; `OsdScreen` placement (`osd_model::placement`), `OsdPill` level
+  at y.
+- `PowerMenu`: grid and sizes from `power_menu_model`, the two-tap confirm
+  within 3 s, keys around the grid, `run` calls `Power::run`/the dispatch/
+  `lock_requested`, suspend waits for the lock (700 ms) or 3 s, the dry run
+  logs `power menu: dry run, would run loginctl poweroff`.
+- `PanelTray` (headless `SystemTray`): passive items hidden, split and "+N";
+  `panel.rs`: the icons and the tray placed and bound as section 26 says
+  (the P1 panel tests keep passing).
+- dialogs (headless `Agents`, emitted requests; expected texts, sizes and
+  orders from section 30 and UninstallDialog.qml, the dialogs having no QML
+  counterpart): one per kind, queueing,
+  withdrawal, lock waiting; each kind's texts, fields, buttons and default
+  button; Enter/Escape/scrim; the field hands a `Secret` (the request's
+  `recorded` says `respond`, never the value; a made-up password appears in
+  no log line); `state_json` never contains a field's text.
+- `tests/rig_osd_power_tray.rs`: a volume change on the test's own private
+  PipeWire (above; the shell started with its `PIPEWIRE_REMOTE`; `pw-cli`/the
+  test's own client setting the sink's volume, or `ipc osd volumeUp`) maps `hyper-shell:osd` on the focused output at
+  `osd_model::placement`'s rectangle, gone after 3 s; with
+  `HYPER_SHELL_BACKLIGHT_DIR` a fixture tree whose `actual_brightness` the
+  test changes shows the brightness pill; `ipc shell power` maps
+  `hyper-shell:power-menu` with exclusive keyboard, a click on Lock (with
+  `HYPER_SHELL_DEV_DRYRUN=1`) closes it and logs; a fake tray item
+  registered on the rig's session bus shows its icon in the panel.
+- `tests/rig_dialogs.rs`: with fake Authority, NetworkManager and BlueZ on
+  the rig's bus that the shell uses as its system bus (`tests/dialogs_support/`,
+  written from the same interface descriptions as the HyperTK fakes), the
+  fake helper (`HYPER_SHELL_POLKIT_HELPER` = p2-core's example) and
+  `XDG_SESSION_ID` in `extra_env` (the rig has no logind; hypertk-svc-polkit
+  takes the session from that variable first): a `BeginAuthentication` opens
+  `hyper-shell:dialog` with exclusive keyboard on the focused output; the
+  password typed with `hypertk-keyboard` and Enter reaches the fake helper,
+  which reports success; the fake authority gets the reply; a wrong one first
+  shows the error; `GetSecrets` for a Wi-Fi profile opens the secrets dialog,
+  the typed passphrase comes back in the reply's `802-11-wireless-security`
+  `psk`; a `RequestConfirmation` opens the pairing dialog with the passkey,
+  "Pair" (clicked with `hypertk-pointer` at `dialogs state`'s button
+  rectangle) answers it; each cancel path (Escape, the service's cancel).
+
+**Per file** (U unit, H headless items, R rig; the owner's lists above give
+the cases; every file has at least these):
+
+| file | tests |
+|---|---|
+| services/network.rs, audio.rs, bluetooth.rs, mpris.rs, notifications.rs, tray.rs, power.rs, backlight.rs, agents.rs | U against fakes (private buses, private PipeWire, fixture trees, fake helper); headless `recorded()` lines |
+| services/clock.rs | U `local_date` (done by the contract) |
+| core/nm_connections.rs, hotspot.rs, vpn_connections.rs | U fake NetworkManager and fixture `nmcli` |
+| core/radios.rs, tailscale_state.rs, pid_file.rs | U fake rfkill fd / fixture programs |
+| core/night_light.rs, screen_effects.rs, keep_awake.rs, torch.rs, auto_rotate.rs | U fake gamma/CTM, headless Hyprland, fixture trees and files |
+| core/screen_recorder.rs, printers.rs, disk_usage.rs | U fixture programs, `mounts_of` |
+| notifications/notification_store.rs, notification_entry.rs, notification_group.rs | U (headless adapter, fixture desktop entries) |
+| notifications/notifications.rs | U manager rules, IPC through `bind_at`; R heads-up |
+| notifications/heads_up_screen.rs | H card place, input region with and without the menu; R |
+| notifications/notification_card.rs, notification_group_header.rs, swipe_row.rs, rounded_image.rs | H texts, swipes, menu request; `aspect` of a fixture PNG |
+| notifications/notification_icons.rs, notification_list.rs, notification_menu.rs | H fit/overflow, rows, Clear all; U `actions_for` |
+| shade/shade.rs | U IPC answers and dev gate; R |
+| shade/shade_screen.rs | H expansion, settle, surface, Escape, `EditHost`; R pull |
+| shade/shade_toolbar.rs, tray_buttons.rs, media_card.rs, brightness.rs, notifications_area.rs, optional_loader.rs | U `format_date`, split and press actions, throttle; H layout |
+| shade/quick_settings_model.rs, qs_edit_state.rs | U layout, save, watched keys; edit operations and press router |
+| shade/quick_settings_content.rs, qs_pager.rs, qs_tile_grid.rs, qs_tile.rs, qs_page_dots.rs, qs_slider.rs | H pages, rows from room, hits, tile colours and radii, dots geometry, slider value |
+| shade/qs_edit_panel.rs, qs_edit_strip.rs, qs_library_entry.rs | H library groups sorted by label, trash hit, lifted entry |
+| shade/tile_details.rs, tiles/qs_details_host.rs, tiles/qs_tile_def.rs, tiles/tile_registry.rs | U run/dry run, registry; H details host title row and switch; password `Secret` |
+| shade/tiles/*_tile.rs | U each tile's state table and toggle; R `qsTiles` |
+| shade/tiles/*_details.rs | H rows and actions through `run` |
+| osd/osd.rs, osd_screen.rs, osd_pill.rs, backlight.rs | U observe/steps/IPC; H placement, level at y; R |
+| power_menu/power_menu.rs, power_menu_screen.rs, power_menu_button.rs | U run, confirm, keys; H grid; R |
+| panel/panel_tray.rs, panel/panel.rs | H tray split and "+N", the icons' and tray's bindings; R fake tray item |
+| dialogs/dialogs.rs, dialog_window.rs, dialog_card.rs, password_field.rs, polkit_dialog.rs, secrets_dialog.rs, pairing_dialog.rs | U queueing and `state_json`; H texts, buttons, keys, `take`; R each kind answered |
+
+## 35. P2: done
+
+A P2 builder is done when section 18 holds for its files (no `todo!()`,
+the stub's `#![allow(unused_variables, dead_code)]` removed, build, tests,
+clippy `-D warnings`, the glibc check, `cargo check --offline --workspace
+--all-targets`, its rig tests in the rig, `cargo xtask license-check` and
+`check-glibc`), and its result lists what passes with numbers, every native
+path and stand-in it implemented, every refinement of an own-only public
+item (section 22) and every contract issue. p2-core is done when, in
+addition, every adapter has its backend in `ShellContext::new`, the four
+modules and P3's are wired, `Dialogs` is made and closed, and P3's requests
+are applied (listed). The last builder to finish runs clippy `-D warnings`
+on the whole crate.

@@ -1,0 +1,8 @@
+connection.id:Cafe
+connection.uuid:0f8c1b2a-1111-4222-8333-000000000004
+802-11-wireless.mode:infrastructure
+802-11-wireless.ssid:Cafe
+connection.id:Hotspot
+connection.uuid:0f8c1b2a-1111-4222-8333-000000000005
+802-11-wireless.mode:ap
+802-11-wireless.ssid:Hotspot_1234

@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hyper-dialog",
+    "crates/hyper-screenshot",
+    "crates/hyper-settings",
+    "crates/hyper-shell",
+    "crates/hyper-shell-logic",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.99"
+
+[workspace.dependencies]
+hyper-shell-logic = { path = "crates/hyper-shell-logic" }
+# HyperTK, from the sibling repository: the toolkit (it re-exports hypertk-core, -dconf, -gvariant, -image, -input,
+# -scene, -text and the others as `hypertk::core`, ...), the colour schemes, the shader tables and the services.
+hypertk = { path = "../hypertk/crates/hypertk" }
+hypertk-color = { path = "../hypertk/crates/color" }
+hypertk-dbus = { path = "../hypertk/crates/dbus" }
+hypertk-pipewire = { path = "../hypertk/crates/pipewire" }
+hypertk-shaders = { path = "../hypertk/crates/shaders" }
+hypertk-svc-bluetooth = { path = "../hypertk/crates/svc-bluetooth" }
+hypertk-svc-desktop = { path = "../hypertk/crates/svc-desktop" }
+hypertk-svc-hardware = { path = "../hypertk/crates/svc-hardware" }
+hypertk-svc-hyprland = { path = "../hypertk/crates/svc-hyprland" }
+hypertk-svc-network = { path = "../hypertk/crates/svc-network" }
+hypertk-svc-polkit = { path = "../hypertk/crates/svc-polkit" }
+hypertk-svc-system = { path = "../hypertk/crates/svc-system" }
+hypertk-svc-wayland = { path = "../hypertk/crates/svc-wayland" }
+hypertk-video = { path = "../hypertk/crates/video" }
+hypertk-svc-pam = { path = "../hypertk/crates/svc-pam" }
+hypertk-gestures = { path = "../hypertk/crates/gestures" }
+hypertk-a11y = { path = "../hypertk/crates/a11y" }
+# HyperTK's workspace tasks (license gate, glibc check, the test rig), from the sibling repository
+hypertk-xtask = { path = "../hypertk/xtask" }
+# Third party: permissive only, checked by `cargo xtask license-check`.
+# The fake D-Bus services of the adapters' tests run on async-io, as HyperTK's service tests do.
+async-io = "2"
+futures-lite = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# JPEG encoding for hyper-screenshot (docs/SCREENSHOT.md section 15).
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+libc = "0.2"
+log = "0.4"
+png = "0.18"
+# mpvbackground's config.ron, read once by the screensaver's migration (docs/SHELL-P5.md section 6).
+ron = { version = "0.12", default-features = false, features = ["std"] }
+# statvfs for the disk usage (in place of df); signals and process ids (the pid files, the uninstaller's user).
+rustix = { version = "1.1", features = ["fs", "process"] }
+# HyperTK's D-Bus stack: the same zbus as HyperTK's services (default features off, on async-io).
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+# `cargo xtask compare` measures dozens of full-size screenshots: its own loops and the PNG codec optimised in the
+# development profile (they compile in seconds; nothing else changes).
+[profile.dev.package.xtask]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3

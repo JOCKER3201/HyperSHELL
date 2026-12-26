@@ -1,0 +1,29 @@
+[package]
+name = "hyper-dialog"
+description = "hyper-dialog, HyperDE's dialog for the compositor's questions (in place of hyprland-dialog), on HyperTK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "hyper-dialog"
+path = "src/main.rs"
+
+[dependencies]
+# The density model (Core/js/density.js) and the baseline colour roles (Core/js/baseline.js).
+hyper-shell-logic.workspace = true
+# The window, its items, the App's dconf client and fonts; HyperTK's layer-B crates re-exported.
+hypertk.workspace = true
+# The theme's colour roles, computed as hyper-shell computes them.
+hypertk-color.workspace = true
+# Hyprland's focused monitor (the screen the dialog opens on).
+hypertk-svc-hyprland.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+# Headless windows for the item tests (`hypertk::testing::HeadlessWindow`).
+hypertk = { workspace = true, features = ["testing"] }
+# The rig tests find the rig's programs (`rig::find_program`).
+hypertk-xtask.workspace = true

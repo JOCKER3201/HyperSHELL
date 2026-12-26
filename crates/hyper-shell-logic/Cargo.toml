@@ -1,0 +1,14 @@
+[package]
+name = "hyper-shell-logic"
+description = "hyper-shell's logic (the JS modules of the QML shell), ported to Rust with its tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+# preserve_order: JSON objects keep their insertion order, as a JS object does (the models rely on it)
+serde_json = { workspace = true, features = ["preserve_order"] }
+# the local time of a recording's file name (`localtime_r`)
+libc.workspace = true

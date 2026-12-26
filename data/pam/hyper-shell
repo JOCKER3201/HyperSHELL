@@ -1,0 +1,9 @@
+#%PAM-1.0
+# Ported from hyper-shell (Apache-2.0):
+#   Modules/Lock/pam/hyper-shell
+# See LICENSES/Apache-2.0.txt.
+#
+# hyper-shell's lock screen: the user's own password, checked by pam_unix (through its unix_chkpwd helper, as the
+# shell does not run as root). Only the auth phase is used. An administrator can replace this with a service of the
+# same name in /etc/pam.d, for example to add a fingerprint reader or pam_faillock.
+auth    required    pam_unix.so

@@ -1,0 +1,81 @@
+hyper-shell (Rust)
+Copyright 2026 The hyper-shell authors
+
+Licensed under the Apache License, Version 2.0 (LICENSE, LICENSES/Apache-2.0.txt).
+
+This is a port of hyper-shell (QML and JS on dux-qt-runtime, Apache License, Version 2.0) to Rust. Every ported file
+names the file it comes from at its top.
+
+hyper-shell follows and ports parts of the Android Open Source Project (AOSP): its system interface's layout rules,
+sizes, thresholds and behaviour (frameworks/base SystemUI and WMShell, packages/apps/Launcher3). Copyright The Android
+Open Source Project, Apache License, Version 2.0.
+
+The on-screen keyboard (hyper-shell-logic's keyboard module) ports LatinIME, AOSP's keyboard
+(packages/inputmethods/LatinIME): its layouts, key styles, dimensions, timings and keyboard state machine. LatinIME's
+NOTICE: Copyright (c) 2008, The Android Open Source Project, Apache License, Version 2.0.
+
+The frame (the profile module's frame metrics) and the dock (hyper-shell-logic's dock module) follow
+DankMaterialShell: copyright (c) 2025 Avenge Media LLC, MIT license (LICENSES/MIT-DankMaterialShell.txt).
+
+Quick settings (hyper-shell-logic's shade module and shade::tiles, and their backends in the core module) follow
+DankMaterialShell's control center: the edit mode (shade::qs_edit, after CcDockedEditPanel, CcEditActions and
+CcWidgetBubble), the pages (shade::qs_pages, after CcPager and CcPageDots) and the tiles and details of its services
+(core::rfkill_output with the airplane mode, core::nmcli_output with DMSNetworkService's VPN toggling,
+core::tailscale_status with TailscaleService's login, core::lpstat_output with CupsWidget, core::audio_devices with
+AudioDeviceTile and its output and input details, core::night_light with NightModeService, core::disk_usage with
+DiskUsageTile): copyright (c) 2025 Avenge Media LLC, MIT license (LICENSES/MIT-DankMaterialShell.txt). Their AOSP parts
+(the tiles, their labels and states, the edit mode's resizing and Reset, the paginated grid) are SystemUI's, as above;
+the screen effects (core::screen_shader) port Android's colour transforms (ColorDisplayService's MATRIX_INVERT_COLOR and
+MATRIX_GRAYSCALE, SurfaceFlinger's Daltonizer in frameworks/native), Copyright The Android Open Source Project, Apache
+License, Version 2.0.
+
+The system tray's model (core::tray_items) follows DankMaterialShell's SystemTrayBar and TrayMenuContent: copyright (c)
+2025 Avenge Media LLC, MIT license (LICENSES/MIT-DankMaterialShell.txt).
+
+core::baseline holds the colours of Material 3's baseline scheme as made by Material Color Utilities (copyright Google
+LLC, Apache License, Version 2.0).
+
+hyper-shell-logic's nfd_table.rs is generated from the Unicode Character Database, version 16.0.0 (UnicodeData.txt):
+Copyright Unicode, Inc., Unicode License v3 (LICENSES/Unicode-3.0.txt).
+
+The shell's shaders (crates/hyper-shell/shaders, the QML shell's Shaders/ unchanged): frame.frag is taken from
+DankMaterialShell (Shaders/frag/connected_arc.frag), copyright (c) 2025 Avenge Media LLC, MIT license
+(LICENSES/MIT-DankMaterialShell.txt); wallpaper.frag and silhouette.frag (Modules/Notifications) are hyper-shell's
+own.
+
+Fonts in data/fonts, each with its licence, unchanged from the QML shell's assets/fonts:
+- Google Sans Flex, SIL Open Font License 1.1 (data/fonts/google-sans-flex/OFL.txt, LICENSES/OFL-1.1.txt)
+- Material Symbols Rounded, copyright Google LLC, Apache License, Version 2.0 (data/fonts/material-symbols/LICENSE,
+  LICENSES/Apache-2.0.txt)
+
+The theme's colour roles are made with HyperTK's hypertk-color, a port of Material Color Utilities (copyright Google
+LLC, Apache License, Version 2.0); HyperTK's NOTICE covers it.
+
+hyper-screenshot (crates/hyper-screenshot) is a port of DankMaterialShell's screenshot tool and colour picker (`dms
+screenshot`, `dms color pick`: core/cmd/dms/commands_screenshot.go, commands_colorpicker.go, the parts of
+commands_clipboard.go and commands_notify.go they call, core/internal/screenshot, core/internal/colorpicker, and the
+helpers of core/internal/clipboard, core/internal/notify, core/internal/utils and core/internal/wayland/shm they use),
+as HyperDE's tree of DankMaterialShell has them: copyright (c) 2025 Avenge Media LLC, MIT license
+(LICENSES/MIT-DankMaterialShell.txt). Its frame stitcher (stitch.rs) is a port of
+DankMaterialShell's stitch.go, written from that MIT file alone; the Go file
+says it follows the column-sampling design of the mark-shot project
+(https://github.com/jswysnemc/mark-shot, src/scroll/stitcher_algorithm.cpp)
+and takes its tuning constants from it. No source of mark-shot is included or
+was read for this port, and its licence has not been checked (the source is
+not available offline), so nothing of it is claimed here beyond that
+attribution. Every ported file names its Go files at its top.
+
+The video wallpaper and the screensaver (src/wallpaper/video, src/screensaver) port mpvbackground (MIT license,
+LICENSES/MIT-mpvbackground.txt): its activity state machine, idle and dismissal rules, fullscreen hold-back, notices,
+probe rules, settings and commands. The idle policy (src/idle) follows DankMaterialShell's IdleService, fade overlays
+and org.freedesktop.ScreenSaver listener (LICENSES/MIT-DankMaterialShell.txt).
+
+hyper-dialog (crates/hyper-dialog) is hyper-shell's own: the command line and the answer channel of Hyprland's
+hyprland-dialog are written from Hyprland's callers (Hyprland, BSD-3-Clause, read for the interface only); its look is
+the QML shell's dialogs.
+
+hyper-settings (crates/hyper-settings) is hyper-shell's own: no upstream code is ported. It reads the compiled GSettings
+schemas of hyper-shell and of HyperWM (BSD-3-Clause) at run time and shows their summaries and descriptions (HyperWM's
+come from Hyprland 0.57.2's option descriptions, BSD-3-Clause) without copying them into its sources; its pages follow
+Material 3's published specifications and the list-detail layout of Android's and GNOME's settings (observed
+behaviour); its look and theme are the QML shell's, as hyper-dialog draws them.

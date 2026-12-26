@@ -1,0 +1,1 @@
+{"Version": "1.104.4", "BackendState": "Stopped", "Self": {"ID": "n1", "HostName": "laptop", "TailscaleIPs": ["100.64.0.1"], "OS": "linux", "Online": false}, "CurrentTailnet": {"Name": "example.org"}, "Peer": null}

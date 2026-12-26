@@ -1,0 +1,66 @@
+{
+"mice": [
+    {
+        "address": "0x5612a0b0c0d0",
+        "name": "virtual-pointer",
+        "defaultSpeed": 0.00000,
+        "scrollFactor": -1.00
+    },
+    {
+        "address": "0x5612a0b0c2f0",
+        "name": "ydotoold-virtual-device",
+        "defaultSpeed": 0.00000,
+        "scrollFactor": -1.00
+    }
+],
+"keyboards": [
+    {
+        "address": "0x5612a0b0c510",
+        "name": "virtual-keyboard",
+        "rules": "",
+        "model": "",
+        "layout": "us",
+        "variant": "",
+        "options": "",
+        "active_layout_index": 0,
+        "active_keymap": "English (US)",
+        "capsLock": false,
+        "numLock": false,
+        "main": false
+    },
+    {
+        "address": "0x5612a0b0c730",
+        "name": "sleep-button",
+        "rules": "",
+        "model": "",
+        "layout": "us",
+        "variant": "",
+        "options": "",
+        "active_layout_index": 0,
+        "active_keymap": "English (US)",
+        "capsLock": false,
+        "numLock": false,
+        "main": false
+    },
+    {
+        "address": "0x5612a0b0c950",
+        "name": "hp-wmi-hotkeys",
+        "rules": "",
+        "model": "",
+        "layout": "us",
+        "variant": "",
+        "options": "",
+        "active_layout_index": 0,
+        "active_keymap": "English (US)",
+        "capsLock": false,
+        "numLock": false,
+        "main": false
+    }
+],
+"tablets": [
+],
+"touch": [
+],
+"switches": [
+]
+}

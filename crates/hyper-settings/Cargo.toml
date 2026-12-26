@@ -1,0 +1,32 @@
+[package]
+name = "hyper-settings"
+description = "hyper-settings, HyperDE's settings application (the shell's and the compositor's settings), on HyperTK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "hyper-settings"
+path = "src/main.rs"
+
+[dependencies]
+# The density model (Core/js/density.js), the baseline colour roles (Core/js/baseline.js) and the search's text
+# normalisation (js::normalize_text).
+hyper-shell-logic.workspace = true
+# The window, its items, the App's dconf client, fonts, IPC; HyperTK's layer-B crates re-exported (dconf, gvariant).
+hypertk.workspace = true
+# The theme's colour roles, computed as hyper-shell computes them.
+hypertk-color.workspace = true
+# Hyprland's monitors (the screen the window opens on, the outputs the display pages list).
+hypertk-svc-hyprland.workspace = true
+log.workspace = true
+# The development layout report over IPC (docs/SETTINGS.md section 10).
+serde_json.workspace = true
+
+[dev-dependencies]
+# Headless windows for the item tests (`hypertk::testing::HeadlessWindow`).
+hypertk = { workspace = true, features = ["testing"] }
+# The rig tests find the rig's programs (`rig::find_program`).
+hypertk-xtask.workspace = true

@@ -1,0 +1,45 @@
+[package]
+name = "hyper-screenshot"
+description = "hyper-screenshot, HyperDE's screenshot application and colour picker, on HyperTK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "hyper-screenshot"
+path = "src/main.rs"
+
+[dependencies]
+# The baseline colour roles (Core/js/baseline.js) for the overlay style.
+hyper-shell-logic.workspace = true
+# Windows (LayerWindow, CaptureView), screens, the App's event loop, dconf, IPC; HyperTK's layer-B crates re-exported.
+hypertk.workspace = true
+# The overlay style's colour roles, computed as hyper-shell computes its theme.
+hypertk-color.workspace = true
+# The notification (a client of org.freedesktop.Notifications) and its action listener.
+hypertk-dbus.workspace = true
+# Detached children (the clipboard server, the notification listener) and opening files with the default application.
+hypertk-svc-desktop.workspace = true
+# Hyprland's IPC: monitors, the active window, clients, dispatch and eval (in place of hyprctl).
+hypertk-svc-hyprland.workspace = true
+# Screenshots, output colour descriptions and the clipboard (data control).
+hypertk-svc-wayland.workspace = true
+# getuid (the overlay lock) and localtime_r (file names).
+libc.workspace = true
+log.workspace = true
+# PNG encoding with a cICP chunk.
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# JPEG encoding (`image::codecs::jpeg::JpegEncoder`).
+image.workspace = true
+
+[dev-dependencies]
+# Headless windows for the item tests (`hypertk::testing::HeadlessWindow`).
+hypertk = { workspace = true, features = ["testing"] }
+# A private dbus-daemon for the notification tests.
+hypertk-dbus = { workspace = true, features = ["testing"] }
+# The rig tests start the nested compositor.
+hypertk-xtask.workspace = true

@@ -1,0 +1,2 @@
+Lab-Color-42            alice             1048576   Mon 21 Dec 2026 10:01:00 AM UTC
+Office_Laser-7          bob                  2048   Mon 21 Dec 2026 10:02:00 AM UTC

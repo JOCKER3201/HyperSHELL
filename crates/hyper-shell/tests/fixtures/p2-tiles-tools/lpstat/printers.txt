@@ -1,0 +1,4 @@
+printer Office_Laser is idle.  enabled since Mon 21 Dec 2026 10:00:00 AM UTC
+printer Lab-Color now printing Lab-Color-42.  enabled since Mon 21 Dec 2026 10:00:00 AM UTC
+printer Old disabled since Mon 21 Dec 2026 10:00:00 AM UTC -
+	Paused
