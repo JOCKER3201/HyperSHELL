@@ -912,7 +912,7 @@ Every point of sections 3–10 implemented (no `todo!()` left), the tests of
 section 13 pass (rig tests in the rig), `cargo clippy -D warnings` and the
 glibc check pass for the crate (rustup's musl toolchain, as the task says),
 and `cargo check --offline --workspace --all-targets` passes in
-hyper-shell-rust. Report the numbers of tests passed, ignored and failed.
+hyper-shell. Report the numbers of tests passed, ignored and failed.
 
 ## 15. Requests to the shared files
 

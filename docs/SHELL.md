@@ -285,7 +285,7 @@ section 4):
   object whose socket is taken after that check fails its `StartFn` with
   `AddrInUse`, logged. Settings files that cannot be located are not fatal (section 11);
   a screen whose windows cannot be made is logged and the other screens go on.
-- **Install layout.** `/usr/lib/hyper-shell-rust/bin/hyper-shell`, data in
+- **Install layout.** `/usr/lib/hyper-shell/bin/hyper-shell`, data in
   `<executable's directory>/../share/hyper-shell`, no entry in `/usr/bin`.
 
 ## 7. Screens and modules

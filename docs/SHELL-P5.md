@@ -1010,5 +1010,5 @@ Build the rig's helpers in your own target directory (`cargo build --offline
   unit, headless and rig tests pass (GPU tests on a GPU with Vulkan Video
   decoding, `HYPERTK_TEST_REAL_GPU=1`), with exact counts reported.
 - `cargo check --offline --workspace --all-targets` passes in
-  hyper-shell-rust; the glibc check passes for the crate.
+  hyper-shell; the glibc check passes for the crate.
 - shell-core has applied R1 to R8; the IPC targets answer in the rig.

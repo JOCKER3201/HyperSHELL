@@ -1695,7 +1695,7 @@ No shell has to run: without one the Desktop pages work and the pickers of shell
 section 9).
 
 Packaging: the fonts are found only when the application's real executable sits next to the shell's data directory (the
-install layout puts the binaries in `/usr/lib/hyper-shell-rust/bin`; if the package links `hyper-settings` into
+install layout puts the binaries in `/usr/lib/hyper-shell/bin`; if the package links `hyper-settings` into
 `/usr/bin`, the link must resolve to that real executable) or `HYPER_SHELL_DATA_DIR` is set (docs/SHELL-P7.md section
 12.3). The desktop entry `data/hyper-settings.desktop` (Exec=hyper-settings,
 Icon=preferences-system) stays; its comment says "HyperDE's settings".

@@ -384,4 +384,4 @@ names (also an unreadable one), and with `wallpaper` the seed decides while
 Sections 4–7 implemented (no `todo!()` left), the tests of section 10 pass
 (rig tests in the rig), clippy `-D warnings` and the glibc check for the
 crate, and `cargo check --offline --workspace --all-targets` in
-hyper-shell-rust. Report the numbers of tests passed, ignored and failed.
+hyper-shell. Report the numbers of tests passed, ignored and failed.

@@ -1,4 +1,4 @@
-//! hyper-settings, no QML counterpart: the dispatcher actions the shell registers with the compositor (hyper-shell-rust
+//! hyper-settings, no QML counterpart: the dispatcher actions the shell registers with the compositor (hyper-shell
 //! docs/SHELL-P7.md section 9).
 //!
 //! [`SHELL_ACTIONS`] is the list itself: the shell registers it with HyperWM (its `embedded::DISPATCHERS` is this

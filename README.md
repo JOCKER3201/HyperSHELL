@@ -18,7 +18,7 @@ HyperTK's embedded backend; it has no Wayland client connection of its own.
 - `crates/hyper-shell-logic`: the JS modules with their tests (phase P0).
 - `crates/hyper-shell`: the shell (library) and the `hyper-shell` binary,
   HyperWM with the shell inside. HyperDE starts it with `start-hyperwm --path
-  hyper-shell`; it is installed at `/usr/lib/hyper-shell-rust/bin/hyper-shell`
+  hyper-shell`; it is installed at `/usr/lib/hyper-shell/bin/hyper-shell`
   with its data in `<executable's directory>/../share/hyper-shell`, and has no
   entry in `/usr/bin`. Its command line is the compositor's, plus `hyper-shell
   ipc TARGET FUNCTION [ARGS]` for the shell's IPC.

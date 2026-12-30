@@ -1,6 +1,6 @@
 # Phase P7: the shell embedded in HyperWM (fleet 4, made the only shell in fleet 5)
 
-The contract of fleet 4 for hyper-shell-rust, as amended by fleet 5: the shell runs only inside HyperWM, the way a
+The contract of fleet 4 for hyper-shell, as amended by fleet 5: the shell runs only inside HyperWM, the way a
 desktop shell runs inside its compositor. The embedded variant is the only shell; the standalone Wayland client
 variant (its IPC compositor backend, its layer-shell windows, its own home driver) is removed, and so is the
 `Variant` switch. Where this document says "the shell", it means the embedded shell. Units cite sections as
@@ -38,7 +38,7 @@ in-process services, fake host, Vulkan move) is HyperTK's `docs/EMBEDDED.md` (`E
   three: `cargo tree -p hyper-settings -p hyper-screenshot -p hyper-dialog` lists no `hyperwm-compositor`).
 - Build: `cargo build -p hyper-shell -p hyper-settings -p hyper-screenshot`. The workspace builds with
   `panic = "unwind"` in every profile: the embed contract restarts a panicking shell (§10).
-- Install layout: the binary at `/usr/lib/hyper-shell-rust/bin/hyper-shell`, its data in `<executable's
+- Install layout: the binary at `/usr/lib/hyper-shell/bin/hyper-shell`, its data in `<executable's
   directory>/../share/hyper-shell` (`HYPER_SHELL_DATA_DIR` overrides), no entry in `/usr/bin`. HyperDE starts it with
   `start-hyperwm --path hyper-shell` (see §12.3 for how that name is resolved).
 
@@ -730,8 +730,8 @@ for the rig's `hyperctl output create` to time out.
 ### 12.3 Packaging questions (outside this repository)
 
 - `start-hyperwm --path hyper-shell` resolves the name through `PATH` (`Command::new`, `../hyperwm/crates/start/src/core/instance.rs`),
-  and `/usr/lib/hyper-shell-rust/bin/hyper-shell` has no `/usr/bin` entry. HyperDE must start the shell by absolute
+  and `/usr/lib/hyper-shell/bin/hyper-shell` has no `/usr/bin` entry. HyperDE must start the shell by absolute
   path or extend `PATH`.
 - `hyper-settings` finds the shared fonts only when its real executable sits next to the shell's data directory
-  (`/usr/lib/hyper-shell-rust/bin` with a `/usr/bin` symlink to it) or `HYPER_SHELL_DATA_DIR` is set
+  (`/usr/lib/hyper-shell/bin` with a `/usr/bin` symlink to it) or `HYPER_SHELL_DATA_DIR` is set
   (`crates/hyper-settings/src/app/fonts.rs`; data directory convention `<executable's directory>/../share/hyper-shell`).
