@@ -1,8 +1,8 @@
 // hyper-shell, no QML counterpart: hyper-screenshot against a real compositor in HyperTK's test rig (labwc headless
-// with Hyprland nested in it, private buses and runtime directory). The expected pixels and geometry come from the
-// system's own tools (`grim`, `hyprctl`); input goes through HyperTK's `hypertk-pointer` and `hypertk-keyboard`.
+// with HyperWM nested in it, private buses and runtime directory). The expected pixels and geometry come from the
+// system's own tools (`grim`, `hyperctl`); input goes through HyperTK's `hypertk-pointer` and `hypertk-keyboard`.
 //
-// Run: HYPERTK_RIG_HYPRLAND=<Hyprland> cargo xtask rig run --instance app-screenshot -- cargo test --offline \
+// Run: HYPERTK_RIG_HYPERWM=<HyperWM binary> cargo xtask rig run --instance app-screenshot -- cargo test --offline \
 //      -p hyper-screenshot -- --ignored --test-threads=1
 // The helper programs come from `$HYPERTK_POINTER`, `$HYPERTK_KEYBOARD`, `$HYPERTK_TOPLEVEL`, else from the target
 // directory of this test (`cargo build -p hypertk-demo --bins` in HyperTK with the same CARGO_TARGET_DIR), else from
@@ -44,7 +44,7 @@ fn passed_env() -> Vec<(OsString, OsString)> {
         "PATH",
         "WAYLAND_DISPLAY",
         "XDG_RUNTIME_DIR",
-        "HYPRLAND_INSTANCE_SIGNATURE",
+        "HYPERWM_INSTANCE_SIGNATURE",
         "DBUS_SESSION_BUS_ADDRESS",
         "XDG_DATA_DIRS",
         "LD_LIBRARY_PATH",
@@ -121,7 +121,22 @@ impl Drop for Spawned {
     }
 }
 
-/// `hyper-screenshot ARGS` in the rig with a private home and cache, tagged with `tag`.
+/// The test's own settings directories under `dir` (made when missing): `HYPERDE_CONFIG_DIR`, `HYPERDE_STATE_DIR` and
+/// `HYPERDE_DEFAULTS_DIR`, so that the program reads no settings file of the machine (without files the shell's
+/// built-in values apply).
+fn settings_env(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let env = vec![
+        ("HYPERDE_CONFIG_DIR", dir.join("settings/config")),
+        ("HYPERDE_STATE_DIR", dir.join("settings/state")),
+        ("HYPERDE_DEFAULTS_DIR", dir.join("settings/defaults")),
+    ];
+    for (_, path) in &env {
+        std::fs::create_dir_all(path).expect("a settings directory");
+    }
+    env
+}
+
+/// `hyper-screenshot ARGS` in the rig with a private home, cache and settings directories, tagged with `tag`.
 fn start_screenshot(dir: &Path, tag: &str, args: &[&str]) -> Spawned {
     std::fs::create_dir_all(dir.join("home")).expect("home");
     let child = Command::new(env!("CARGO_BIN_EXE_hyper-screenshot"))
@@ -130,6 +145,7 @@ fn start_screenshot(dir: &Path, tag: &str, args: &[&str]) -> Spawned {
         .envs(passed_env())
         .env("HOME", dir.join("home"))
         .env("XDG_CONFIG_HOME", dir.join("config"))
+        .envs(settings_env(dir))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("HYPERTK_LOG", "info")
         .env(TAG_VARIABLE, tag)
@@ -177,20 +193,20 @@ fn tagged_processes_end(tag: &str, timeout: Duration) -> bool {
     }
 }
 
-/// `hyprctl ARGS` parsed as JSON.
-fn hyprctl_json(args: &[&str]) -> Value {
-    let output = Command::new(program("hyprctl", "HYPERTK_RIG_HYPRCTL"))
+/// `hyperctl ARGS` parsed as JSON.
+fn hyperctl_json(args: &[&str]) -> Value {
+    let output = Command::new(program("hyperctl", "HYPERTK_RIG_HYPERCTL"))
         .args(args)
         .env_clear()
         .envs(passed_env())
         .stdin(Stdio::null())
         .output()
-        .expect("hyprctl runs");
+        .expect("hyperctl runs");
     serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
 }
 
 fn monitors() -> Vec<Value> {
-    hyprctl_json(&["monitors", "-j"])
+    hyperctl_json(&["monitors", "-j"])
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -233,7 +249,7 @@ fn unscaled_monitor() -> (String, i32, i32, i32, i32) {
 
 /// The outputs that show a layer surface of `namespace`.
 fn layer_outputs(namespace: &str) -> Vec<String> {
-    let json = hyprctl_json(&["layers", "-j"]);
+    let json = hyperctl_json(&["layers", "-j"]);
     let mut outputs = Vec::new();
     for (output, monitor) in json.as_object().into_iter().flatten() {
         let levels = monitor.get("levels").and_then(Value::as_object);
@@ -377,7 +393,7 @@ impl Toplevel {
         let child = Spawned { child };
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let clients = hyprctl_json(&["clients", "-j"]);
+            let clients = hyperctl_json(&["clients", "-j"]);
             let found = clients.as_array().into_iter().flatten().find(|client| {
                 client.get("class").and_then(Value::as_str) == Some(app_id)
                     && client.get("mapped").and_then(Value::as_bool) == Some(true)
@@ -398,7 +414,7 @@ impl Toplevel {
                 if size.0 > 0 && size.1 > 0 {
                     // Let the first frame and the layout settle.
                     std::thread::sleep(Duration::from_millis(700));
-                    let clients = hyprctl_json(&["clients", "-j"]);
+                    let clients = hyperctl_json(&["clients", "-j"]);
                     let client = clients
                         .as_array()
                         .into_iter()
@@ -432,6 +448,12 @@ impl Toplevel {
 
 /// The drag of the region tests: (100, 100) to (299, 199) on the unscaled output, then Return.
 fn drag_region_and_confirm(output: &str, extent: (i32, i32)) {
+    drag_region(output, extent);
+    keyboard(&["key", "Return"]);
+}
+
+/// Drags the region (100, 100) 200x100 on `output` with the pointer.
+fn drag_region(output: &str, extent: (i32, i32)) {
     pointer(
         output,
         extent,
@@ -443,7 +465,6 @@ fn drag_region_and_confirm(output: &str, extent: (i32, i32)) {
             "wait", "100",
         ],
     );
-    keyboard(&["key", "Return"]);
 }
 
 #[test]
@@ -492,7 +513,7 @@ fn region_equals_grims_crop() {
     assert_eq!(state["last_region"]["width"], 200);
     assert_eq!(state["last_region"]["output"], name.as_str());
     // `last` replays it: its geometry, and its capture equals grim's crop too. A live capture: the pointer, left at
-    // the region's corner by the drag, goes elsewhere first (Hyprland showed two pixels of it in the region there).
+    // the region's corner by the drag, goes elsewhere first (the compositor showed two pixels of it in the region there).
     pointer(&name, (w, h), &["move", "10", "10", "wait", "200"]);
     let (code, stdout) =
         start_screenshot(&dir, &tag, &["last", "-g"]).finish(Duration::from_secs(30));
@@ -543,7 +564,7 @@ fn geometry_prints_the_drag() {
 fn window_equals_grims_crop_of_the_active_window() {
     let dir = test_dir("window");
     let _window = Toplevel::start("c04080", "org.example.ScreenshotWindow");
-    let active = hyprctl_json(&["activewindow", "-j"]);
+    let active = hyperctl_json(&["activewindow", "-j"]);
     let pair = |name: &str| {
         let values = active[name].as_array().cloned().unwrap_or_default();
         (
@@ -639,7 +660,7 @@ fn output_screenshot_equals_grim() {
         assert_eq!(code, Some(0));
         assert_same_image(&format!("{name} on stdout"), &decode_png(&bytes), &expected);
     }
-    // `all` with `--json`: one composite at the largest scale (captureAllScreens' layout of hyprctl's monitors).
+    // `all` with `--json`: one composite at the largest scale (captureAllScreens' layout of hyperctl's monitors).
     let monitors = monitors();
     let max_scale = monitors
         .iter()
@@ -933,7 +954,7 @@ fn colour_picker_reads_the_pixel() {
 
 #[test]
 #[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-screenshot -- --ignored --test-threads=1"]
-fn list_matches_hyprctl() {
+fn list_matches_hyperctl() {
     let dir = test_dir("list");
     let tag = format!("list-{}", std::process::id());
     let child = start_screenshot(&dir, &tag, &["list"]);
@@ -1075,34 +1096,112 @@ fn the_notification_reaches_a_server_on_the_rigs_bus() {
     );
 }
 
-/// Whether Hyprland has the scroll phase's temporary binds: Return and Escape without modifiers running a command
-/// (Hyprland 0.57 lists a Lua bind's dispatcher as `HL.Dispatcher(exec_cmd)` without its command; the rig's
-/// configuration binds neither key).
-fn scroll_binds_present() -> bool {
-    let binds = hyprctl_json(&["binds", "-j"]);
-    let keys: Vec<String> = binds
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|bind| {
-            bind["modmask"] == 0
-                && bind["dispatcher"]
-                    .as_str()
-                    .is_some_and(|d| d.contains("exec_cmd"))
-        })
-        .filter_map(|bind| bind["key"].as_str().map(str::to_owned))
-        .collect();
-    keys.iter().any(|k| k == "Return") && keys.iter().any(|k| k == "Escape")
+/// The line hyper-screenshot logs (info) when its scroll phase starts (src/scroll.rs `PHASE_STARTED_LOG`).
+const SCROLL_PHASE_LOG: &str = "scroll phase started";
+
+/// Waits until the scroll phase has started (its log line is in `stderr.log`).
+fn wait_for_scroll_phase(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default();
+        if log.contains(SCROLL_PHASE_LOG) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the scroll phase did not start: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
+/// The binds of the scroll phase in `hyperctl -j binds`: Return or Escape with empty modifiers running `exec`, as
+/// `(key, arg)`.
+fn scroll_binds() -> Vec<(String, String)> {
+    hyperctl_json(&["binds", "-j"])
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|bind| {
+            bind.get("modmask").and_then(Value::as_u64) == Some(0)
+                && bind.get("dispatcher").and_then(Value::as_str) == Some("exec")
+                && matches!(
+                    bind.get("key").and_then(Value::as_str),
+                    Some("Return" | "Escape")
+                )
+        })
+        .map(|bind| {
+            (
+                bind["key"].as_str().unwrap_or_default().to_owned(),
+                bind["arg"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The binds a scroll capture with `pid` sets: Return runs `<program> scroll-confirm <pid>`, Escape
+/// `<program> scroll-cancel <pid>`, the program being hyper-screenshot's own path (`/proc/self/exe`).
+fn expected_scroll_binds(pid: u32) -> Vec<(String, String)> {
+    let program = std::fs::canonicalize(env!("CARGO_BIN_EXE_hyper-screenshot"))
+        .expect("the program's path")
+        .to_str()
+        .expect("a UTF-8 path")
+        .to_owned();
+    vec![
+        (
+            "Return".to_owned(),
+            format!("{program} scroll-confirm {pid}"),
+        ),
+        (
+            "Escape".to_owned(),
+            format!("{program} scroll-cancel {pid}"),
+        ),
+    ]
+}
+
+/// Waits until `hyperctl -j binds` shows exactly the scroll binds of the capture `pid` (set through `keyword` when
+/// the phase starts).
+fn wait_for_scroll_binds(pid: u32, dir: &Path) {
+    let expected = expected_scroll_binds(pid);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let binds = scroll_binds();
+        if binds == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the scroll binds {expected:?} are not in hyperctl -j binds: {binds:?}; {}",
+            std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Asserts that `hyperctl -j binds` has no scroll bind left (the phase reset them when it ended).
+fn assert_no_scroll_binds(what: &str) {
+    let binds = scroll_binds();
+    assert!(binds.is_empty(), "{what}: scroll binds left: {binds:?}");
+}
+
+/// Sends `signal` (`-USR1`, `-TERM`, ...) to the started hyper-screenshot by pid.
+fn signal_screenshot(child: &Spawned, signal: &str) {
+    let pid = child.child.id().to_string();
+    let status = Command::new("kill")
+        .args([signal, &pid])
+        .status()
+        .expect("kill runs");
+    assert!(status.success(), "kill {signal} {pid}");
+}
+
+// The scroll phase binds Return and Escape globally through `keyword` while it captures (they show in
+// `hyperctl -j binds` with empty modifiers) and resets them when it ends; SIGUSR1 (finish) and SIGUSR2 (cancel), the
+// signals those binds send, end it.
 #[test]
 #[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-screenshot -- --ignored --test-threads=1"]
-fn scroll_captures_the_hole_and_removes_its_binds() {
+fn scroll_captures_the_hole_and_ends_on_its_signals() {
     let dir = test_dir("scroll");
-    assert!(
-        !scroll_binds_present(),
-        "Return and Escape are not bound before the test"
-    );
     let _window = Toplevel::start("e9c46a", "org.example.ScreenshotScroll");
     let (name, x, y, w, h) = unscaled_monitor();
     let expected = grim(
@@ -1129,14 +1228,11 @@ fn scroll_captures_the_hole_and_removes_its_binds() {
     wait_for_layers("hyper-screenshot", &dir);
     // The selection, then Return enters the scroll phase (the overlay still has the keyboard).
     drag_region_and_confirm(&name, (w, h));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !scroll_binds_present() {
-        assert!(Instant::now() < deadline, "the scroll phase bound no keys");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // A few still frames; then Return, now a global bind of Hyprland, finishes through SIGUSR1.
+    wait_for_scroll_phase(&dir);
+    wait_for_scroll_binds(child.child.id(), &dir);
+    // A few still frames; then SIGUSR1 finishes.
     std::thread::sleep(Duration::from_millis(800));
-    keyboard(&["key", "Return"]);
+    signal_screenshot(&child, "-USR1");
     let (code, stdout) = child.finish(Duration::from_secs(30));
     assert_eq!(
         code,
@@ -1144,14 +1240,14 @@ fn scroll_captures_the_hole_and_removes_its_binds() {
         "{}",
         std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default()
     );
+    assert_no_scroll_binds("finished");
     let path = out.join("s.png");
     assert_eq!(stdout.trim(), path.to_str().unwrap());
     // Still content: one frame of the hole, the frozen region's pixels.
     let got = decode_png(&std::fs::read(&path).expect("the stitched image"));
     assert_same_image("scroll", &got, &expected);
-    assert!(!scroll_binds_present(), "the temporary binds were removed");
 
-    // Escape cancels the same way (SIGUSR2): nothing written, exit 0, binds removed.
+    // SIGUSR2 cancels: nothing written, exit 0.
     let child = start_screenshot(
         &dir,
         &tag,
@@ -1167,17 +1263,139 @@ fn scroll_captures_the_hole_and_removes_its_binds() {
     );
     wait_for_layers("hyper-screenshot", &dir);
     drag_region_and_confirm(&name, (w, h));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !scroll_binds_present() {
-        assert!(Instant::now() < deadline, "the scroll phase bound no keys");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    keyboard(&["key", "Escape"]);
+    wait_for_scroll_phase(&dir);
+    wait_for_scroll_binds(child.child.id(), &dir);
+    signal_screenshot(&child, "-USR2");
     let (code, stdout) = child.finish(Duration::from_secs(30));
     assert_eq!(code, Some(0));
     assert!(stdout.is_empty());
     assert!(!out.join("c.png").exists());
-    assert!(!scroll_binds_present());
+    assert_no_scroll_binds("cancelled");
+    assert!(tagged_processes_end(&tag, Duration::from_secs(5)));
+}
+
+/// Starts a scroll capture writing `<out>/<file>` and waits until its phase runs with its global binds set. The
+/// selection is confirmed with Return, or with `no_confirm` by the drag's release alone (`--no-confirm`).
+fn start_scroll_phase(
+    dir: &Path,
+    tag: &str,
+    out: &Path,
+    file: &str,
+    monitor: (&str, i32, i32),
+    no_confirm: bool,
+) -> Spawned {
+    let mut args = vec![
+        "scroll",
+        "--no-notify",
+        "--no-clipboard",
+        "-d",
+        out.to_str().unwrap(),
+        "--filename",
+        file,
+    ];
+    if no_confirm {
+        args.push("--no-confirm");
+    }
+    let child = start_screenshot(dir, tag, &args);
+    wait_for_layers("hyper-screenshot", dir);
+    if no_confirm {
+        drag_region(monitor.0, (monitor.1, monitor.2));
+    } else {
+        drag_region_and_confirm(monitor.0, (monitor.1, monitor.2));
+    }
+    wait_for_scroll_phase(dir);
+    wait_for_scroll_binds(child.child.id(), dir);
+    child
+}
+
+// The global binds work: with the application under the hole focused (not a capture window), Return finishes the
+// phase and Escape cancels it, through HyperWM running `hyper-screenshot scroll-confirm|scroll-cancel PID`.
+#[test]
+#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-screenshot -- --ignored --test-threads=1"]
+fn return_and_escape_end_the_scroll_phase_through_the_global_binds() {
+    let dir = test_dir("scroll-keys");
+    let _window = Toplevel::start("e76f51", "org.example.ScreenshotScrollKeys");
+    let (name, _, _, w, h) = unscaled_monitor();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let tag = format!("scroll-keys-{}", std::process::id());
+
+    let child = start_scroll_phase(&dir, &tag, &out, "k.png", (&name, w, h), false);
+    std::thread::sleep(Duration::from_millis(800));
+    let focused = hyperctl_json(&["activewindow", "-j"]);
+    keyboard(&["key", "Return"]);
+    let (code, stdout) = child.finish(Duration::from_secs(30));
+    assert_eq!(
+        code,
+        Some(0),
+        "Return finishes (focused: {}): {}",
+        focused
+            .get("class")
+            .and_then(Value::as_str)
+            .unwrap_or("none"),
+        std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default()
+    );
+    assert_eq!(stdout.trim(), out.join("k.png").to_str().unwrap());
+    assert_no_scroll_binds("finished with Return");
+
+    let child = start_scroll_phase(&dir, &tag, &out, "e.png", (&name, w, h), false);
+    keyboard(&["key", "Escape"]);
+    let (code, stdout) = child.finish(Duration::from_secs(30));
+    assert_eq!((code, stdout.as_str()), (Some(0), ""), "Escape cancels");
+    assert!(!out.join("e.png").exists());
+    assert_no_scroll_binds("cancelled with Escape");
+    assert!(tagged_processes_end(&tag, Duration::from_secs(5)));
+}
+
+// A capture killed outright (SIGKILL: no clean-up can run) leaves its binds behind; the first press of one of them
+// runs `scroll-cancel` with a pid that is no hyper-screenshot any more, which signals nothing and drops the stale
+// binds; a new capture then binds the keys afresh.
+#[test]
+#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-screenshot -- --ignored --test-threads=1"]
+fn binds_left_by_a_killed_capture_drop_themselves() {
+    let dir = test_dir("scroll-killed");
+    let _window = Toplevel::start("264653", "org.example.ScreenshotScrollKilled");
+    let (name, _, _, w, h) = unscaled_monitor();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let tag = format!("scroll-killed-{}", std::process::id());
+
+    let child = start_scroll_phase(&dir, &tag, &out, "x.png", (&name, w, h), false);
+    let pid = child.child.id();
+    signal_screenshot(&child, "-KILL");
+    let (code, _) = child.finish(Duration::from_secs(10));
+    assert_eq!(code, None, "killed by a signal");
+    assert_eq!(
+        scroll_binds(),
+        expected_scroll_binds(pid),
+        "a killed capture cannot reset its binds"
+    );
+    keyboard(&["key", "Escape"]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !scroll_binds().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the stale binds stayed after Escape: {:?}",
+            scroll_binds()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // A capture after a killed one that left binds behind: its batch resets them before binding, so exactly its own
+    // two binds are listed, and they go when it is cancelled.
+    let child = start_scroll_phase(&dir, &tag, &out, "y.png", (&name, w, h), false);
+    let pid = child.child.id();
+    signal_screenshot(&child, "-KILL");
+    let _ = child.finish(Duration::from_secs(10));
+    assert_eq!(scroll_binds(), expected_scroll_binds(pid));
+    // Confirmed by the release, not by Return: a Return press now would run the stale bind (which drops itself)
+    // instead of reaching the overlay.
+    let child = start_scroll_phase(&dir, &tag, &out, "z.png", (&name, w, h), true);
+    assert_ne!(child.child.id(), pid);
+    signal_screenshot(&child, "-USR2");
+    let (code, _) = child.finish(Duration::from_secs(30));
+    assert_eq!(code, Some(0));
+    assert_no_scroll_binds("cancelled after a killed capture");
     assert!(tagged_processes_end(&tag, Duration::from_secs(5)));
 }
 
@@ -1186,7 +1404,7 @@ fn scroll_captures_the_hole_and_removes_its_binds() {
 fn the_overlay_shows_the_dimmed_frame() {
     let dir = test_dir("overlay");
     let _window = Toplevel::start("f4a261", "org.example.ScreenshotOverlay");
-    // Hyprland's software cursor shows in the rig's captures (also without the cursor asked for): the pointer goes
+    // HyperWM's software cursor shows in the rig's captures (also without the cursor asked for): the pointer goes
     // to the unscaled output's top-left corner (the rig's outputs lie side by side from there) and a 64 px box
     // there is not compared.
     let (pointer_output, _, _, pw, ph) = unscaled_monitor();
@@ -1236,28 +1454,15 @@ fn the_overlay_shows_the_dimmed_frame() {
     assert!(tagged_processes_end(&tag, Duration::from_secs(5)));
 }
 
-/// Removes the scroll phase's binds when a test left them behind (so the next tests start clean).
-fn remove_scroll_binds() {
-    let _ = Command::new(program("hyprctl", "HYPERTK_RIG_HYPRCTL"))
-        .args(["eval", "hl.unbind(\"Return\"); hl.unbind(\"Escape\")"])
-        .env_clear()
-        .envs(passed_env())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status();
-}
-
 #[test]
 #[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-screenshot -- --ignored --test-threads=1"]
-fn a_terminated_scroll_phase_removes_its_binds() {
-    // SIGTERM, SIGINT and SIGHUP (a closing terminal or session) while Return and Escape are bound globally must
-    // not leave them bound: they would run `kill -USR1 <pid>` for every Return the user types, long after this
-    // process has gone.
+fn a_terminated_scroll_phase_ends_as_an_error() {
+    // SIGTERM, SIGINT and SIGHUP (a closing terminal or session) during the scroll phase end the run through its
+    // clean-up: an error, exit 1, nothing written, the global binds reset. The signals end the phase as
+    // Outcome::Error, the same exit the loop's other errors take (repeated screencopy failures, an output that
+    // changes size) and so the same bind reset; this test stands in for those, no error is injected into the
+    // production code.
     let dir = test_dir("scroll-sigterm");
-    assert!(
-        !scroll_binds_present(),
-        "Return and Escape are not bound before the test"
-    );
     let _window = Toplevel::start("2a9d8f", "org.example.ScreenshotScrollTerm");
     let (name, _, _, w, h) = unscaled_monitor();
     let out = dir.join("out");
@@ -1279,32 +1484,17 @@ fn a_terminated_scroll_phase_removes_its_binds() {
         );
         wait_for_layers("hyper-screenshot", &dir);
         drag_region_and_confirm(&name, (w, h));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !scroll_binds_present() {
-            assert!(Instant::now() < deadline, "the scroll phase bound no keys");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let pid = child.child.id().to_string();
-        let status = Command::new("kill")
-            .args([signal, &pid])
-            .status()
-            .expect("kill runs");
-        assert!(status.success());
+        wait_for_scroll_phase(&dir);
+        wait_for_scroll_binds(child.child.id(), &dir);
+        signal_screenshot(&child, signal);
         let (code, stdout) = child.finish(Duration::from_secs(30));
-        let left_bound = scroll_binds_present();
-        if left_bound {
-            remove_scroll_binds();
-        }
-        assert!(
-            !left_bound,
-            "{signal}: the temporary binds were left behind (exit {code:?}): {}",
-            std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default()
-        );
         assert_eq!(
             code,
             Some(1),
-            "{signal}: an interrupted capture is an error"
+            "{signal}: an interrupted capture is an error: {}",
+            std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default()
         );
+        assert_no_scroll_binds(&format!("{signal}: ended as an error"));
         assert!(stdout.is_empty(), "{signal}: nothing on stdout: {stdout:?}");
         assert!(!out.join("t.png").exists(), "{signal}: nothing written");
     }

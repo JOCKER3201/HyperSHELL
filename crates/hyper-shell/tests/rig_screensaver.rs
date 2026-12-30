@@ -3,14 +3,14 @@
 // video it shows mpvbackground's notice (B0B0B0 and 787878 text on black at one of the nine places, the cursor hidden
 // over it); the IPC target's
 // answers; manual control ignores input; an output that appears while it is shown gets a surface and one that goes
-// loses it (headless outputs made with `hyprctl output create headless`); on a GPU with Vulkan Video decoding
+// loses it (headless outputs made with `hyperctl output create headless`); on a GPU with Vulkan Video decoding
 // (`HYPERTK_TEST_REAL_GPU=1`) an H.264 video made with the system's ffmpeg plays, its colours those of ffmpeg's own
-// decoding, and an HDR10 one takes the HDR path on an output the rig's Hyprland runs in its HDR preset (`cm = "hdr"`,
+// decoding, and an HDR10 one takes the HDR path on an output the rig's HyperWM runs in its HDR preset (`cm = "hdr"`,
 // support forced on: the rig has no HDR display).
 //
-// Run in the rig (its own instance): HYPERTK_RIG_HYPRLAND=<Hyprland> cargo xtask rig run --instance p5-screensaver --
-// cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1, with the helper program as
-// `HYPERTK_POINTER`.
+// Run: cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1, with
+// HYPERTK_RIG_HYPERCTL set (every shell start is a rig of its own, tests/common); the
+// helper program as `HYPERTK_POINTER`.
 //
 // Owner: p5-screensaver.
 
@@ -50,7 +50,7 @@ fn key(name: &str, value: Variant) -> (String, Variant) {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance p5-screensaver -- cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_idle_policy_starts_it_and_input_dismisses_it() {
     let shell = start("Wallpaper,Idle,Screensaver", &quiet_idle(2));
     let outputs = monitor_names();
@@ -92,7 +92,7 @@ fn the_idle_policy_starts_it_and_input_dismisses_it() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance p5-screensaver -- cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_notice_shows_without_a_video() {
     let shell = start("Screensaver", &[]);
     assert_eq!(call("run"), "ok");
@@ -112,16 +112,37 @@ fn the_notice_shows_without_a_video() {
     // Taken while the virtual pointer is still on the seat.
     let (width, height, rgba) = common::screenshot(&output);
     let _ = pointer.wait();
+    // Kept for a failure's reader.
+    let shot_file = common::test_dir("rig-screensaver-notice").join("notice.ppm");
+    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for pixel in rgba.as_chunks::<4>().0 {
+        ppm.extend_from_slice(&pixel[..3]);
+    }
+    std::fs::write(&shot_file, ppm).expect("the screenshot is written");
     // Black but for grey text: every pixel grey and no brighter than the title; both colours present.
     let mut lit = Vec::new();
     let (mut title, mut detail) = (0, 0);
     for y in 0..height {
         for x in 0..width {
             let [r, g, b] = pixel(width, &rgba, x, y);
-            assert!(
-                r.abs_diff(g) <= 3 && g.abs_diff(b) <= 3 && r <= TITLE[0] + 3,
-                "a pixel that is not the notice's at ({x}, {y}): {r:02x}{g:02x}{b:02x}"
-            );
+            if !(r.abs_diff(g) <= 3 && g.abs_diff(b) <= 3 && r <= TITLE[0] + 3) {
+                // The pointer's last position (pointer_moves: one move to the right of the middle).
+                let (cursor_x, cursor_y) = (width / 2 + 100, height / 2);
+                let likely = if x.abs_diff(cursor_x) <= 24 && y.abs_diff(cursor_y) <= 24 {
+                    format!(
+                        "; it lies within 24 px of the pointer's last position ({cursor_x}, {cursor_y}): \
+                         likely the cursor is not hidden over the screensaver window"
+                    )
+                } else {
+                    String::new()
+                };
+                panic!(
+                    "a pixel that is not the notice's at ({x}, {y}): {r:02x}{g:02x}{b:02x}{likely} \
+                     (the screenshot: {})\n{}",
+                    shot_file.display(),
+                    shell.log_text()
+                );
+            }
             if r > 8 {
                 lit.push((x, y));
             }
@@ -162,7 +183,7 @@ fn the_notice_shows_without_a_video() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance p5-screensaver -- cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn commands_through_ipc() {
     let shell = start("Idle,Screensaver", &quiet_idle(0));
     let outputs = monitor_names();
@@ -209,7 +230,7 @@ fn commands_through_ipc() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance p5-screensaver -- cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn manual_control_ignores_input() {
     let shell = start(
         "Idle,Screensaver",
@@ -241,7 +262,7 @@ fn manual_control_ignores_input() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance p5-screensaver -- cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_video_plays_on_the_real_gpu() {
     if std::env::var_os("HYPERTK_TEST_REAL_GPU").is_none_or(|value| value != "1") {
         println!("skipped: needs HYPERTK_TEST_REAL_GPU=1");
@@ -266,6 +287,8 @@ fn the_video_plays_on_the_real_gpu() {
         == Some(path.as_str())));
     assert_eq!(call("run"), "ok");
     let (output, _, _) = first_monitor();
+    sleep(Duration::from_secs(1));
+    assert_external_image(&shell);
     assert!(wait_for(Duration::from_secs(5), || screensaver_layers()
         .contains(&output)));
     assert!(
@@ -280,12 +303,9 @@ fn the_video_plays_on_the_real_gpu() {
     let (width, height, first) = common::screenshot(&output);
     sleep(Duration::from_millis(500));
     let (_, _, second) = common::screenshot(&output);
-    assert_ne!(
-        first,
-        second,
-        "the video does not move:\n{}",
-        shell.log_text()
-    );
+    if first == second {
+        not_shown(&output, "the picture does not move", &shell);
+    }
     // The colours are among those of ffmpeg's own decoding of the file (the frame fills the 16:9 output). The places
     // are inside testsrc2's bars, away from their edges, where the scaling filter blends neighbours: the centre
     // itself is the edge between two bars.
@@ -322,42 +342,123 @@ fn the_video_plays_on_the_real_gpu() {
     assert_eq!(call("kill"), "ok");
 }
 
-/// `hyprctl ARGS` in the rig (its program from `HYPERTK_RIG_HYPRCTL`, else `PATH`), with only the rig's variables.
-fn hyprctl(args: &[&str]) -> String {
-    let program = std::env::var_os("HYPERTK_RIG_HYPRCTL")
+/// The lines of the embedded video path that mean the screensaver's video is not shown: a player that could not be
+/// made or a host that takes no external images.
+const NOT_PLAYED: [&str; 2] = [": no player: ", "; the screen shows black"];
+
+/// HyperTK's line when the embedded shell draws on the compositor's device (hypertk::embedded).
+const DEVICE_LINE: &str = "drawing on the compositor's device";
+/// The shell's reason for no player while the compositor's device has not come yet (wallpaper/video/embedded.rs):
+/// no failure once the device came (the screensaver makes the player then).
+const DEVICE_WAITING: &str = "the compositor's device has not come yet";
+/// The reason a test gives when the shell kept handing the video's frames to HyperWM (its first and its 30th frame are
+/// logged) and the screen still does not show them: the frames reached HyperWM, which does not show them (or does not
+/// recomposite for them); a pending HyperWM fix covers set_external_image.
+const NOT_SHOWN: &str = "the shell kept handing the frames to HyperWM (first and 30th frame logged) but they are not \
+                         shown: HyperWM's set_external_image or its recomposition (pending HyperWM fix: \
+                         set_external_image)";
+/// The reason a test gives when the shell handed over the first frame but not 30: the player stalled on the shell's
+/// side.
+const STALLED: &str = "the shell handed HyperWM the first frame but not 30: the player stalled after its first frame (shell side)";
+
+/// The video went to the compositor as an external image: the device was there for it and no failure line of the
+/// embedded path (the test fails with the shell's own reason instead of a black screen).
+fn assert_external_image(shell: &common::RunningShell) {
+    let log = shell.log_text();
+    let device = log.contains(DEVICE_LINE);
+    assert!(
+        device || !log.contains("the host cannot take images yet"),
+        "the compositor's device never came (HyperTK: \"the host cannot take images yet\"):\n{log}"
+    );
+    for line in log.lines() {
+        // A player asked for before a device that came later is made again when it comes.
+        if device && line.contains(DEVICE_WAITING) {
+            continue;
+        }
+        if let Some(failure) = NOT_PLAYED.iter().find(|failure| line.contains(*failure)) {
+            panic!("the screensaver's video is not shown ({failure:?}: {line}):\n{log}");
+        }
+    }
+}
+
+/// Whether the shell handed the screensaver's video to HyperWM on `output` as an external image (the line the
+/// embedded backend writes when `set_external_image` took the first frame).
+fn external_image_handed_over(log: &str, output: &str) -> bool {
+    let shown_on = format!(" shown on {output} (screensaver video)");
+    log.lines()
+        .any(|line| line.contains("video: external image ") && line.contains(&shown_on))
+}
+
+/// Whether the shell logged that the screensaver's player on `output` handed over its 30th frame
+/// (wallpaper/video/embedded.rs `STEADY_FRAMES`): it kept playing after its first frame.
+fn steady_frames_handed_over(log: &str, output: &str) -> bool {
+    let handed = format!("video: 30 external images handed over on {output} (screensaver video)");
+    log.lines().any(|line| line.contains(&handed))
+}
+
+/// The picture on `output` is not the video (`what` says what was seen): the failure says from the shell's log whether
+/// the player kept handing frames to HyperWM (HyperWM does not show them), stalled after its first frame (shell side)
+/// or handed none.
+fn not_shown(output: &str, what: &str, shell: &common::RunningShell) -> ! {
+    let log = shell.log_text();
+    if steady_frames_handed_over(&log, output) {
+        panic!("{output}: {NOT_SHOWN}: {what}\n{log}");
+    }
+    if external_image_handed_over(&log, output) {
+        panic!("{output}: {STALLED}: {what}\n{log}");
+    }
+    panic!("{output}: {what}; the shell handed no external image to HyperWM\n{log}");
+}
+
+/// `hyperctl ARGS` in the rig (its program from `HYPERTK_RIG_HYPERCTL`, else `PATH`), with only the rig's variables:
+/// its stdout, or a failure naming the program, its exit status, stderr and stdout.
+fn try_hyperctl(args: &[&str]) -> Result<String, String> {
+    let program = std::env::var_os("HYPERTK_RIG_HYPERCTL")
         .filter(|program| !program.is_empty())
-        .map_or_else(|| PathBuf::from("hyprctl"), PathBuf::from);
-    let output = Command::new(program)
+        .map_or_else(|| PathBuf::from("hyperctl"), PathBuf::from);
+    let output = Command::new(&program)
         .args(args)
         .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| {
+        .envs(crate::common::passed_env().into_iter().filter(|(name, _)| {
             matches!(
                 name.to_str(),
-                Some(
-                    "PATH" | "XDG_RUNTIME_DIR" | "HYPRLAND_INSTANCE_SIGNATURE" | "WAYLAND_DISPLAY"
-                )
+                Some("PATH" | "XDG_RUNTIME_DIR" | "HYPERWM_INSTANCE_SIGNATURE" | "WAYLAND_DISPLAY")
             )
         }))
         .stdin(Stdio::null())
         .output()
-        .expect("hyprctl runs");
-    String::from_utf8_lossy(&output.stdout).into_owned()
+        .map_err(|error| format!("{} {args:?} does not run: {error}", program.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} {args:?} failed ({}): stderr {:?}, stdout {:?}",
+            program.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// A headless output of the rig's Hyprland for the length of a test (removed when dropped, also when the test fails).
+/// [`try_hyperctl`], failing the test when hyperctl fails.
+fn hyperctl(args: &[&str]) -> String {
+    try_hyperctl(args).unwrap_or_else(|failure| panic!("{failure}"))
+}
+
+/// A headless output of the rig's HyperWM for the length of a test (removed when dropped, also when the test fails).
 struct ExtraOutput {
     name: &'static str,
 }
 
 impl ExtraOutput {
     fn create(name: &'static str) -> ExtraOutput {
-        let answer = hyprctl(&["output", "create", "headless", name]);
+        let answer = hyperctl(&["output", "create", "headless", name]);
         let output = ExtraOutput { name };
         assert!(
             wait_for(Duration::from_secs(5), || monitor_names()
                 .iter()
                 .any(|monitor| monitor == name)),
-            "hyprctl output create headless {name}: {answer}"
+            "hyperctl output create headless {name}: {answer}"
         );
         output
     }
@@ -365,7 +466,15 @@ impl ExtraOutput {
 
 impl Drop for ExtraOutput {
     fn drop(&mut self) {
-        hyprctl(&["output", "remove", self.name]);
+        // A stopped shell's rig is gone with its outputs.
+        if !common::shell_runs() {
+            return;
+        }
+        // Never a panic here: the drop may run while a failed test unwinds.
+        if let Err(failure) = try_hyperctl(&["output", "remove", self.name]) {
+            eprintln!("{failure}");
+            return;
+        }
         let name = self.name;
         wait_for(Duration::from_secs(5), || {
             !monitor_names().iter().any(|monitor| monitor == name)
@@ -388,7 +497,7 @@ fn shown_on() -> Vec<String> {
 /// docs/SHELL-P5.md section 9 and mpvbackground's DESIGN.md ("Overlay surfaces": outputs that appear while Shown get
 /// a surface; surfaces of outputs that go away are destroyed).
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance p5-screensaver -- cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn outputs_that_come_and_go_while_shown() {
     const EXTRA: &str = "HTK-SAVER-EXTRA";
     let shell = start("Idle,Screensaver", &quiet_idle(0));
@@ -438,13 +547,11 @@ fn outputs_that_come_and_go_while_shown() {
     drop(extra);
 }
 
-/// An output of the rig's Hyprland in its HDR preset for the length of a test (Hyprland 0.57.2's `hl.monitor` with
-/// `cm = "hdr"`, 10 bits and `supports_wide_color`/`supports_hdr` forced on: the rig's headless outputs have no EDID);
-/// its own rule again when dropped.
+/// An output of the rig's HyperWM in its HDR preset for the length of a test (a monitor rule with `cm` "hdr", 10 bits
+/// and `supports_wide_color`/`supports_hdr` forced on: the rig's headless outputs have no EDID); the monitor rules as
+/// they were when dropped.
 struct HdrOutput {
-    name: String,
-    /// `mode`, `position` and `scale` of its rule now.
-    place: String,
+    _rule: common::MonitorRule,
 }
 
 impl HdrOutput {
@@ -453,28 +560,12 @@ impl HdrOutput {
             .into_iter()
             .find(|monitor| monitor["name"].as_str() == Some(name))
             .unwrap_or_else(|| panic!("no monitor {name}"));
-        let number = |key: &str| monitor[key].as_f64().unwrap_or(0.0);
-        let place = format!(
-            "mode = \"{}x{}@60\", position = \"{}x{}\", scale = {}",
-            number("width"),
-            number("height"),
-            number("x"),
-            number("y"),
-            number("scale")
-        );
-        let output = HdrOutput {
-            name: name.to_owned(),
-            place,
-        };
-        let rule = format!(
-            "hl.monitor({{ output = \"{name}\", {}, cm = \"hdr\", bitdepth = 10, supports_wide_color = 1, \
-             supports_hdr = 1 }})",
-            output.place
-        );
-        assert_eq!(
-            hyprctl(&["eval", &rule]).trim(),
-            "ok",
-            "hyprctl eval {rule}"
+        let rule = common::MonitorRule::set(
+            name,
+            &format!(
+                "{}, cm = \"hdr\", bitdepth = 10, supports_wide_color = 1, supports_hdr = 1",
+                common::monitor_place(&monitor)
+            ),
         );
         assert!(
             wait_for(Duration::from_secs(5), || common::monitors().iter().any(
@@ -486,27 +577,16 @@ impl HdrOutput {
             "{name} is not in the HDR preset: {:?}",
             common::monitors()
         );
-        output
-    }
-}
-
-impl Drop for HdrOutput {
-    fn drop(&mut self) {
-        let rule = format!(
-            "hl.monitor({{ output = \"{}\", {}, cm = \"srgb\", bitdepth = 8, supports_wide_color = 0, \
-             supports_hdr = 0 }})",
-            self.name, self.place
-        );
-        hyprctl(&["eval", &rule]);
+        HdrOutput { _rule: rule }
     }
 }
 
 /// docs/SHELL-P5.md section 7 and mpvbackground's `new_screen` line (`{name}: screensaver playing {path} (HDR path)`):
 /// on an output whose description says PQ an HDR10 video in passthrough mode takes the HDR path, the line says so
-/// when the surface is made, and the player's subsurface passes the frames through; the SDR output beside it takes the
-/// SDR path.
+/// when the surface is made, and the frames go to the compositor as an external image; the SDR output beside it takes
+/// the SDR path.
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance p5-screensaver -- cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_screensaver -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn an_hdr_video_takes_the_hdr_path_on_an_hdr_output() {
     if std::env::var_os("HYPERTK_TEST_REAL_GPU").is_none_or(|value| value != "1") {
         println!("skipped: needs HYPERTK_TEST_REAL_GPU=1");
@@ -537,10 +617,6 @@ fn an_hdr_video_takes_the_hdr_path_on_an_hdr_output() {
         println!("skipped: the system's ffmpeg cannot make an HDR10 H.265 video");
         return;
     }
-    let names = monitor_names();
-    assert!(names.len() >= 2, "the rig has two outputs: {names:?}");
-    let (hdr_name, sdr_name) = (names[0].clone(), names[1].clone());
-    let hdr_output = HdrOutput::new(&hdr_name);
     let shell = start(
         "Screensaver",
         &[key(
@@ -548,6 +624,12 @@ fn an_hdr_video_takes_the_hdr_path_on_an_hdr_output() {
             video.display().to_string().to_variant(),
         )],
     );
+    // The HDR preset goes on after the start (the monitor rule needs the running rig) and before `run`: the
+    // screensaver's surfaces are made at `run`, so they see the HDR output's colour description.
+    let names = monitor_names();
+    assert!(names.len() >= 2, "the rig has two outputs: {names:?}");
+    let (hdr_name, sdr_name) = (names[0].clone(), names[1].clone());
+    let hdr_output = HdrOutput::new(&hdr_name);
     let path = video.display().to_string();
     assert!(wait_for(Duration::from_secs(5), || status()["video"]
         .as_str()
@@ -562,23 +644,37 @@ fn an_hdr_video_takes_the_hdr_path_on_an_hdr_output() {
     assert_eq!(call("run"), "ok");
     let hdr_line = format!("screensaver: {hdr_name}: playing {path} (HDR path)");
     let sdr_line = format!("screensaver: {sdr_name}: playing {path} (SDR path)");
-    let passthrough = format!("video: {hdr_name}: the HDR path is in use (passthrough)");
     assert!(
         wait_for(Duration::from_secs(15), || {
+            assert_external_image(&shell);
             let log = shell.log_text();
-            log.contains(&hdr_line) && log.contains(&sdr_line) && log.contains(&passthrough)
+            log.contains(&hdr_line) && log.contains(&sdr_line)
         }),
-        "{hdr_line:?}, {sdr_line:?} and {passthrough:?}: {}\n{}",
+        "{hdr_line:?} and {sdr_line:?}: {}\n{}",
         status(),
         shell.log_text()
     );
-    assert!(
-        !shell
-            .log_text()
-            .contains(&format!("video: {sdr_name}: the HDR path is in use")),
-        "the SDR output stays tone mapped: {}",
-        shell.log_text()
-    );
+    // The frames are the screensaver window's own content (its external image), not black.
+    let lit_share = |output: &str| {
+        let (width, height, rgba) = common::screenshot(output);
+        let lit = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0].max(pixel[1]).max(pixel[2]) > 24)
+            .count();
+        lit as f64 / (f64::from(width) * f64::from(height))
+    };
+    if !wait_for(Duration::from_secs(10), || lit_share(&hdr_name) > 0.25) {
+        not_shown(
+            &hdr_name,
+            &format!(
+                "the output is black: {:.3} of its pixels are lit",
+                lit_share(&hdr_name)
+            ),
+            &shell,
+        );
+    }
     assert_eq!(call("kill"), "ok");
     assert!(wait_for(Duration::from_secs(3), || screensaver_layers().is_empty()));
     drop(shell);

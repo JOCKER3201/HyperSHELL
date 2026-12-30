@@ -181,7 +181,9 @@ impl DialogCard {
         }
         {
             let profile = profile.clone();
-            background.radius.bind(move || profile.dp(28.0) as f32);
+            background
+                .radius
+                .bind(move || profile.surface_radius(28.0) as f32);
         }
         {
             let theme = theme.clone();
@@ -467,8 +469,9 @@ impl DialogCard {
                 face.implicit_height.bind(move || profile.dp(40.0) as f32);
             }
             {
-                let height = face.height.clone();
-                face.radius.bind(move || height.get() / 2.0);
+                let (height, profile) = (face.height.clone(), self.profile.clone());
+                face.radius
+                    .bind(move || profile.pill(f64::from(height.get())) as f32);
             }
             let hover = HoverHandler::new(&face);
             // Mouse and touchpad (PointerDevice.Mouse | PointerDevice.TouchPad).

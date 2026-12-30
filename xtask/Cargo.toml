@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "hyper-shell workspace tasks: license gate, glibc check, the comparison of both shells in the rig"
+description = "hyper-shell workspace tasks: license gate, glibc check, the shell in the rig"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,10 +10,3 @@ publish = false
 [dependencies]
 # The tasks themselves (license gate, glibc check, the rig) are HyperTK's, run on this workspace's root.
 hypertk-xtask.workspace = true
-# The comparison's measurements: the screenshots (PNG), the shells' JSON answers and hyprctl's.
-png.workspace = true
-serde_json.workspace = true
-# Stopping the comparison's helpers by their PID.
-rustix.workspace = true
-# The tray scene's fixture StatusNotifierItem on the rig's bus.
-zbus.workspace = true

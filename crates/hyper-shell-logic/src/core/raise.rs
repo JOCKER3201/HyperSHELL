@@ -66,11 +66,9 @@ impl FrameLayer {
     }
 }
 
-// The frame's layer: "overlay" while the shell is up, "bottom" while a fullscreen window covers the screen, else "top"
-// (over the windows). Hyprland hides the Top layer under a window in its fullscreen mode and sends what it hides no
-// frame events, and a Qt window waiting for them commits no change of layer: under a fullscreen window the frame waits
-// in the Bottom layer, which keeps getting them (as the Background layer does), so that it comes up into the overlay
-// layer at once when all apps or the shade open over the window, with its surface for them.
+// The frame's layer: "overlay" while the shell is up (the window is also raised, over every window), "bottom" (HyperWM's
+// Desktop scene layer, under the fullscreen window) while a fullscreen window covers the screen, else "top" (the Panel
+// scene layer, over the windows).
 pub fn frame_layer(up: bool, covered: bool) -> FrameLayer {
     if up {
         return FrameLayer::Overlay;
@@ -82,7 +80,7 @@ pub fn frame_layer(up: bool, covered: bool) -> FrameLayer {
     }
 }
 
-/// A window as `covered` reads it: `{ workspace (its id), fullscreen (Hyprland's internal mode: 0 none, 1 maximized,
+/// A window as `covered` reads it: `{ workspace (its id), fullscreen (HyperWM's internal mode: 0 none, 1 maximized,
 /// 2 fullscreen) }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CoverWindow {
@@ -90,7 +88,7 @@ pub struct CoverWindow {
     pub fullscreen: u8,
 }
 
-// Whether a fullscreen window covers a workspace: windows: [{ workspace (its id), fullscreen (Hyprland's internal mode:
+// Whether a fullscreen window covers a workspace: windows: [{ workspace (its id), fullscreen (HyperWM's internal mode:
 // 0 none, 1 maximized, 2 fullscreen) }]. A maximized window leaves the Top layer shown.
 pub fn covered(windows: &[CoverWindow], workspace_id: i64) -> bool {
     windows
@@ -180,7 +178,7 @@ mod tests {
         assert_eq!(raise::frame_layer(false, false), FrameLayer::Top);
     }
 
-    // Only Hyprland's fullscreen mode on that workspace covers it; a maximized window or one elsewhere does not.
+    // Only HyperWM's fullscreen mode on that workspace covers it; a maximized window or one elsewhere does not.
     #[test]
     fn only_fullscreen_mode_covers() {
         let window = |workspace, fullscreen| CoverWindow {

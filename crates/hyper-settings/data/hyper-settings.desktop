@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Settings
-Comment=The shell's and the compositor's settings
+Comment=HyperDE's settings
 Exec=hyper-settings
 Icon=preferences-system
 Terminal=false
 Categories=Settings;DesktopSettings;
-Keywords=preferences;settings;configuration;dconf;hyprland;
+Keywords=preferences;settings;configuration;network;bluetooth;sound;display;
 StartupNotify=true

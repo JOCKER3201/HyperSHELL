@@ -6,8 +6,10 @@
 // See LICENSES/Apache-2.0.txt.
 //
 // PORT: DMS reads surface, on_surface and primary from its matugen JSON and the light/dark choice from gsettings; here
-// they are the shell's own roles (`surface`, `onSurface`, `primary`), computed from the shell's dconf settings
-// (org.hyperde.shell, read only) as hyper-shell computes its theme.
+// they are the shell's own roles (`surface`, `onSurface`, `primary`), computed from the shell's settings as hyper-shell
+// computes its theme: hyper-shell.lua (its modules, the packaged defaults; `$HYPER_SHELL_CONFIG` names another main
+// file) and the shell's state file, read once and read only with hypertk-luaconf (`data::evaluate`,
+// `StateFile::load`).
 //
 // Owner: app-screenshot.
 
@@ -15,8 +17,19 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use hypertk::gvariant::Variant;
+use std::path::Path;
+
+use hyper_shell_logic::catalogue::{self, PROGRAM};
+use hyper_shell_logic::core::theme_source::image_of;
+use hypertk::settings::main_override_from_env;
 use hypertk_color::{OnContainerTones, ScoreOptions, SpecVersion};
+use hypertk_luaconf::catalogue::Storage;
+use hypertk_luaconf::data::{self, DataApi};
+use hypertk_luaconf::lua::Limits;
+use hypertk_luaconf::paths::Locations;
+use hypertk_luaconf::plan::Plan;
+use hypertk_luaconf::state::StateFile;
+use hypertk_luaconf::value::{KeyPath, Value};
 
 /// The overlay's colours (`OverlayStyle`), straight RGB(A) bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -33,61 +46,103 @@ pub const DEFAULT_OVERLAY_STYLE: OverlayStyle = OverlayStyle {
     accent: [100, 180, 255],
 };
 
-/// The dconf directory of the shell's settings.
-const SETTINGS_DIR: &str = "/org/hyperde/shell/";
+/// The name of the shell's state file in `$STATE` (`hyper-shell-state.lua`).
+const STATE_NAME: &str = "hyper-shell-state";
 
-/// The shell settings the style depends on (keys of `/org/hyperde/shell/`).
+/// The shell settings the style depends on (`theme_wallpaper` is a key of the state file, the others of
+/// hyper-shell.lua).
 #[derive(Clone, PartialEq, Debug)]
 pub struct ThemeSettings {
-    /// `dark-mode`, default true.
+    /// `dark_mode`, default true.
     pub dark_mode: bool,
-    /// `wallpaper`, default empty.
-    pub wallpaper: String,
-    /// `seed-color`, default `#6750A4`.
+    /// `theme_source`, default `wallpaper` (the other choice is `accent`).
+    pub theme_source: String,
+    /// `theme_wallpaper`, default empty: the image the colours were last taken from (the shell keeps it; this program
+    /// only reads it).
+    pub theme_wallpaper: String,
+    /// `seed_color`, default `#6750A4`.
     pub seed_color: String,
-    /// `color-scheme`, default `scheme-tonal-spot`.
+    /// `color_scheme`, default `scheme-tonal-spot`.
     pub color_scheme: String,
 }
 
 impl Default for ThemeSettings {
-    /// The schema's defaults (data/org.hyperde.shell.gschema.xml).
+    /// The built-in defaults of the shell's catalogue (a test checks them).
     fn default() -> ThemeSettings {
         ThemeSettings {
             dark_mode: true,
-            wallpaper: String::new(),
+            theme_source: "wallpaper".to_owned(),
+            theme_wallpaper: String::new(),
             seed_color: "#6750A4".to_owned(),
             color_scheme: "scheme-tonal-spot".to_owned(),
         }
     }
 }
 
+/// The effective values of the shell's settings at `locations` (with `main_override` as the user's main file), read
+/// once: a setting from hyper-shell.lua's generation, a state key from the state file, both falling back to the
+/// built-in default; `None` for a key the catalogue does not know. Errors of the files are logged at debug (the shell
+/// reports them).
+pub fn lookup_at(
+    locations: &Locations,
+    main_override: Option<&Path>,
+) -> impl Fn(&str) -> Option<Value> + use<> {
+    let api = DataApi {
+        program: PROGRAM,
+        catalogue: catalogue::catalogue(),
+        lists: catalogue::list_specs(),
+    };
+    let plan = Plan::build(PROGRAM, locations, main_override);
+    let snapshot = data::evaluate(&api, &plan, None, &Limits::DATA);
+    for error in snapshot.errors() {
+        log::debug!("{}: {error}", PROGRAM.file_name());
+    }
+    let (state, error) = StateFile::load(locations, STATE_NAME, api.catalogue.clone());
+    if let Some(error) = error {
+        log::debug!("{}: {error}", state.path().display());
+    }
+    let catalogue = api.catalogue;
+    move |key| {
+        let path = KeyPath::parse_dotted(key);
+        let desc = catalogue.get(&path)?;
+        let value = match desc.storage {
+            Storage::State => state.get(&path),
+            Storage::Setting => snapshot.get(&path),
+        };
+        Some(value.cloned().unwrap_or_else(|| desc.default.clone()))
+    }
+}
+
 impl ThemeSettings {
-    /// From a dconf lookup of full key paths (`/org/hyperde/shell/dark-mode`, ...); missing or mistyped values take
-    /// the defaults.
-    pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<Variant>) -> ThemeSettings {
+    /// From a lookup of dotted keys (`dark_mode`, `seed_color`, ...); missing or mistyped values take the defaults.
+    pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<Value>) -> ThemeSettings {
         let defaults = ThemeSettings::default();
-        let key = |name: &str| lookup(&format!("{SETTINGS_DIR}{name}"));
-        let string = |name: &str, default: String| {
-            key(name)
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or(default)
+        let string = |name: &str, default: String| match lookup(name) {
+            Some(Value::Str(text)) => text,
+            _ => default,
         };
         ThemeSettings {
-            dark_mode: key("dark-mode")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(defaults.dark_mode),
-            wallpaper: string("wallpaper", defaults.wallpaper),
-            seed_color: string("seed-color", defaults.seed_color),
-            color_scheme: string("color-scheme", defaults.color_scheme),
+            dark_mode: match lookup("dark_mode") {
+                Some(Value::Bool(flag)) => flag,
+                _ => defaults.dark_mode,
+            },
+            theme_source: string("theme_source", defaults.theme_source),
+            theme_wallpaper: string("theme_wallpaper", defaults.theme_wallpaper),
+            seed_color: string("seed_color", defaults.seed_color),
+            color_scheme: string("color_scheme", defaults.color_scheme),
         }
     }
 
-    /// From the user's dconf (a `hypertk::dconf::Client` with default options), the defaults without one.
+    /// From the files the environment names (`HYPERDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HYPERDE_STATE_DIR`,
+    /// `HYPERDE_SAFE_MODE`, `$HYPER_SHELL_CONFIG`, ...); the defaults when they cannot be located.
     pub fn read() -> ThemeSettings {
-        match hypertk::dconf::Client::new(hypertk::dconf::ClientOptions::default()) {
-            Ok(client) => ThemeSettings::from_lookup(&|key| client.read(key)),
+        match Locations::from_env() {
+            Ok(locations) => {
+                let main_override = main_override_from_env(PROGRAM);
+                ThemeSettings::from_lookup(&lookup_at(&locations, main_override.as_deref()))
+            }
             Err(error) => {
-                log::debug!("no dconf for the overlay colours: {error}");
+                log::debug!("no settings files for the overlay colours: {error}");
                 ThemeSettings::default()
             }
         }
@@ -129,13 +184,14 @@ fn source_of_image(path: &str) -> Result<u32, String> {
 }
 
 /// The style of the settings: `surface` (alpha 220), `onSurface`, `primary` in the settings' mode, computed as
-/// hyper-shell's theme does (wallpaper image source colour, else the seed; baseline for missing roles). Blocking
-/// (it may decode the wallpaper).
+/// hyper-shell's theme does (the colour source's image, `theme-wallpaper` with `theme-source` "wallpaper", else the
+/// seed; baseline for missing roles). Blocking (it may decode the image).
 pub fn style_for(settings: &ThemeSettings) -> OverlayStyle {
-    let source = if settings.wallpaper.is_empty() {
+    let image = image_of(&settings.theme_source, settings.theme_wallpaper.clone());
+    let source = if image.is_empty() {
         source_of_seed(&settings.seed_color)
     } else {
-        source_of_image(&settings.wallpaper)
+        source_of_image(&image)
             .inspect_err(|error| log::debug!("overlay colours: {error}"))
             .ok()
     };
@@ -249,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_without_dconf() {
+    fn defaults_without_settings() {
         assert_eq!(
             ThemeSettings::from_lookup(&|_| None),
             ThemeSettings::default()
@@ -258,23 +314,43 @@ mod tests {
         assert!(defaults.dark_mode);
         assert_eq!(defaults.seed_color, "#6750A4");
         assert_eq!(defaults.color_scheme, "scheme-tonal-spot");
-        assert!(defaults.wallpaper.is_empty());
+        assert_eq!(defaults.theme_source, "wallpaper");
+        assert!(defaults.theme_wallpaper.is_empty());
     }
 
     #[test]
-    fn settings_from_dconf_keys() {
-        let values: HashMap<&str, Variant> = [
-            ("/org/hyperde/shell/dark-mode", Variant::Boolean(false)),
-            (
-                "/org/hyperde/shell/seed-color",
-                Variant::String("#E53935".into()),
-            ),
-            (
-                "/org/hyperde/shell/color-scheme",
-                Variant::String("scheme-vibrant".into()),
-            ),
+    fn the_defaults_are_the_catalogues() {
+        let catalogue = catalogue::catalogue();
+        let built_in = |name: &str| {
+            catalogue
+                .get(&KeyPath::parse_dotted(name))
+                .map(|desc| desc.default.clone())
+        };
+        assert_eq!(
+            ThemeSettings::from_lookup(&built_in),
+            ThemeSettings::default()
+        );
+        assert_eq!(
+            catalogue
+                .get(&KeyPath::parse_dotted("theme_wallpaper"))
+                .unwrap()
+                .storage,
+            Storage::State
+        );
+    }
+
+    #[test]
+    fn settings_from_lua_keys() {
+        let text = |value: &str| Value::Str(value.to_owned());
+        let values: HashMap<&str, Value> = [
+            ("dark_mode", Value::Bool(false)),
+            ("seed_color", text("#E53935")),
+            ("color_scheme", text("scheme-vibrant")),
+            ("theme_source", text("accent")),
             // Mistyped: the default.
-            ("/org/hyperde/shell/wallpaper", Variant::Int32(3)),
+            ("theme_wallpaper", Value::Int(3)),
+            // Not read: the shell keeps `theme_wallpaper` from it.
+            ("wallpaper", text("/some/image.png")),
         ]
         .into_iter()
         .collect();
@@ -283,7 +359,8 @@ mod tests {
             settings,
             ThemeSettings {
                 dark_mode: false,
-                wallpaper: String::new(),
+                theme_source: "accent".into(),
+                theme_wallpaper: String::new(),
                 seed_color: "#E53935".into(),
                 color_scheme: "scheme-vibrant".into(),
             }
@@ -323,7 +400,7 @@ mod tests {
         });
         assert_eq!(bad_seed.accent, hex(baseline_hex("primary", true).unwrap()));
         let missing = style_for(&ThemeSettings {
-            wallpaper: crate::test_support::tmp_dir()
+            theme_wallpaper: crate::test_support::tmp_dir()
                 .join("no-such-wallpaper.png")
                 .to_string_lossy()
                 .into_owned(),
@@ -341,5 +418,109 @@ mod tests {
             variant_of("nonsense"),
             hypertk_color::dynamiccolor::Variant::TonalSpot
         );
+    }
+
+    /// A one-colour wallpaper image (`#4285f4`, as hyper-dialog's fixture): the first scored source colour of a
+    /// one-colour image is that colour, so its style is the style of the seed `#4285F4`.
+    fn blue_wallpaper(name: &str) -> String {
+        let path = crate::test_support::tmp_dir().join(name);
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#4285f4"/></svg>"##,
+        )
+        .expect("the wallpaper file");
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn the_wallpaper_source_takes_the_theme_image() {
+        let image = blue_wallpaper("theme-test-wallpaper-source.svg");
+        let blue_seed = ThemeSettings {
+            seed_color: "#4285F4".into(),
+            ..ThemeSettings::default()
+        };
+        let red_seed = ThemeSettings {
+            seed_color: "#E53935".into(),
+            ..ThemeSettings::default()
+        };
+        // With `wallpaper` the image decides, not the seed.
+        let from_image = style_for(&ThemeSettings {
+            theme_wallpaper: image,
+            ..red_seed.clone()
+        });
+        assert_eq!(from_image, style_for(&blue_seed));
+        assert_ne!(from_image, style_for(&red_seed));
+        // While `theme-wallpaper` is empty the seed decides.
+        assert_ne!(style_for(&red_seed), style_for(&blue_seed));
+    }
+
+    #[test]
+    fn the_accent_source_takes_the_seed_and_ignores_the_theme_image() {
+        let image = blue_wallpaper("theme-test-accent-source.svg");
+        let red_seed = ThemeSettings {
+            seed_color: "#E53935".into(),
+            ..ThemeSettings::default()
+        };
+        let accent = ThemeSettings {
+            theme_source: "accent".into(),
+            theme_wallpaper: image,
+            ..red_seed.clone()
+        };
+        assert_eq!(style_for(&accent), style_for(&red_seed));
+        // Not even an image that cannot be read matters.
+        let missing = ThemeSettings {
+            theme_wallpaper: crate::test_support::tmp_dir()
+                .join("no-such-wallpaper.png")
+                .to_string_lossy()
+                .into_owned(),
+            ..accent
+        };
+        assert_eq!(style_for(&missing), style_for(&red_seed));
+    }
+
+    #[test]
+    fn the_settings_file_and_the_state_file_are_read() {
+        let dir = crate::test_support::tmp_dir().join(format!("theme-lua-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["config/hyper-shell.lua.d", "state", "defaults"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(
+            dir.join("config/hyper-shell.lua"),
+            "hypershell.config{ dark_mode = false, seed_color = \"#E53935\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config/hyper-shell.lua.d/10-x.lua"),
+            "hypershell.config{ seed_color = \"#000000\", color_scheme = \"scheme-vibrant\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("state/hyper-shell-state.lua"),
+            "return { version = 1, values = { theme_wallpaper = \"/pictures/a.png\" } }\n",
+        )
+        .unwrap();
+        let vars = [
+            ("HYPERDE_CONFIG_DIR", dir.join("config")),
+            ("HYPERDE_STATE_DIR", dir.join("state")),
+            ("HYPERDE_DEFAULTS_DIR", dir.join("defaults")),
+        ];
+        let locations = Locations::from_vars(&|name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, path)| path.clone().into_os_string())
+        })
+        .unwrap();
+        assert_eq!(
+            ThemeSettings::from_lookup(&lookup_at(&locations, None)),
+            ThemeSettings {
+                dark_mode: false,
+                theme_source: "wallpaper".into(),
+                theme_wallpaper: "/pictures/a.png".into(),
+                seed_color: "#E53935".into(),
+                color_scheme: "scheme-vibrant".into(),
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

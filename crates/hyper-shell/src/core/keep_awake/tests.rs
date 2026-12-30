@@ -1,6 +1,6 @@
 // hyper-shell, no QML counterpart: the tests of KeepAwake: on until turned off or for a time (KeepAwake.qml's
-// `enable`, `disable`, `toggle`), a timed one ending at its time and saved as off, the surface wanted only while on and
-// on the first screen. The surface itself and its inhibitor are shown in the rig (tests/rig_tiles_display.rs).
+// `enable`, `disable`, `toggle`), a timed one ending at its time and saved as off, and the compositor's idle inhibitor
+// held only while on.
 
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ fn on_until_turned_off_or_for_a_time() {
     let keep = KeepAwake::new(&shell);
     assert!(!keep.on.get());
     assert!(!keep.timed.get());
-    assert_eq!(keep.surface_wanted(), None);
+    assert_eq!(keep.held(), None, "headless: nothing is held");
 
     // Until turned off (0, as the tile's tap).
     keep.toggle(0.0);
@@ -21,11 +21,10 @@ fn on_until_turned_off_or_for_a_time() {
     assert!(shell.settings.keep_awake.get());
     assert_eq!(shell.settings.keep_awake_until.get(), 0);
     assert!(!keep.timed.get());
-    assert_eq!(keep.surface_wanted(), Some("HEADLESS-1".to_owned()));
+    assert_eq!(keep.held(), None, "headless: nothing is held");
     keep.toggle(0.0);
     assert!(!keep.on.get());
     assert!(!shell.settings.keep_awake.get());
-    assert_eq!(keep.surface_wanted(), None);
 
     // For 30 minutes: until = now + 30 · 60000 (Date.now(), within the test's run).
     let before = crate::core::now_ms();
@@ -60,7 +59,6 @@ fn a_time_that_passed_turns_it_off_and_saves_it_so() {
     run_until(&event_loop, "the end", || !shell.settings.keep_awake.get());
     assert!(!keep.on.get());
     assert_eq!(shell.settings.keep_awake_until.get(), 0);
-    assert_eq!(keep.surface_wanted(), None);
 
     // A time that passed while the shell was not running: off at once, saved off once the change is through.
     let shell = headless("keep-awake-passed");
@@ -78,4 +76,48 @@ fn a_time_that_passed_turns_it_off_and_saves_it_so() {
     run_until(&event_loop, "saved off", || {
         !shell.settings.keep_awake.get()
     });
+}
+
+#[test]
+fn embedded_it_holds_one_inhibitor_of_the_compositor_while_on() {
+    use crate::idle::recording_host::{Call, RecordingHost};
+
+    let shell = headless("keep-awake-embedded");
+    let host = RecordingHost::new();
+    let keep = KeepAwake::with_compositor(&shell, Some(host.compositor()));
+    assert!(host.calls().is_empty());
+    assert_eq!(keep.held(), None);
+
+    keep.enable(0.0);
+    assert_eq!(host.calls(), [Call::InhibitIdle("Keep awake".to_owned())]);
+    assert!(keep.held().is_some());
+    assert_eq!(host.shell_inhibitors(), ["Keep awake"]);
+    // The same switch again (a timed one over an untimed one) does not take a second inhibitor.
+    keep.enable(30.0);
+    assert_eq!(host.shell_inhibitors().len(), 1);
+
+    keep.disable();
+    assert_eq!(keep.held(), None);
+    assert!(host.shell_inhibitors().is_empty());
+    assert!(matches!(host.calls().last(), Some(Call::UninhibitIdle(_))));
+
+    // Dropped while on: given back.
+    keep.enable(0.0);
+    assert_eq!(host.shell_inhibitors().len(), 1);
+    drop(keep);
+    assert!(host.shell_inhibitors().is_empty());
+}
+
+#[test]
+fn embedded_a_compositor_without_inhibitors_leaves_it_on_in_the_settings() {
+    use crate::idle::recording_host::RecordingHost;
+
+    let shell = headless("keep-awake-embedded-unsupported");
+    let host = RecordingHost::new();
+    host.make_unsupported("inhibit_idle");
+    let keep = KeepAwake::with_compositor(&shell, Some(host.compositor()));
+    keep.enable(0.0);
+    // The setting is the user's; the compositor's answer is logged (once by the service).
+    assert!(keep.on.get());
+    assert_eq!(keep.held(), None);
 }

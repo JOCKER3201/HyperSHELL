@@ -1,5 +1,5 @@
 // hyper-shell, no QML counterpart: rig tests of the on-screen keyboard's controller and windows (Modules/Keyboard:
-// Keyboard.qml, KeyboardWindow.qml, RuntimeBridge.qml) against the rig's Hyprland with the fixture text client of
+// Keyboard.qml, KeyboardWindow.qml, RuntimeBridge.qml) against the rig's HyperWM with the fixture text client of
 // `p4_keyboard_support` (docs/SHELL-P4.md, "Tests", p4-keyboard-core): the keyboard shows for a focused text field and
 // types into it through the input method, docks in the frame's bottom band (the work area moves above it) or floats,
 // hides when the field loses the focus, and stays out while all apps types into its search.
@@ -17,7 +17,7 @@ mod p4_keyboard_support;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use hypertk::gvariant::{FromVariant, Variant};
@@ -49,7 +49,8 @@ struct PlainWindow(Child);
 impl PlainWindow {
     fn open(app_id: &str) -> PlainWindow {
         let program: PathBuf = common::hypertk_program("hypertk-toplevel", "HYPERTK_TOPLEVEL");
-        let child = Command::new(program)
+        // In the running shell's rig (its client environment: the test process has no display of its own).
+        let child = common::rig_command(program)
             .args(["--app-id", app_id, "--seconds", "120"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -67,17 +68,16 @@ impl Drop for PlainWindow {
     }
 }
 
-/// `keyboard-modes` and `keyboard-positions` in the shell's dconf database.
+/// `keyboard_modes` and `keyboard_positions` in the shell's state file.
 fn modes(shell: &common::RunningShell) -> BTreeMap<String, String> {
-    common::dconf_client(&shell.dir)
-        .read("/org/hyperde/shell/keyboard-modes")
+    common::shell_setting(&shell.dir, "/org/hyperde/shell/keyboard-modes")
         .and_then(|value| BTreeMap::<String, String>::from_variant(&value))
         .unwrap_or_default()
 }
 
 fn positions(shell: &common::RunningShell) -> BTreeMap<String, (f64, f64)> {
     let Some(Variant::Array(_, entries)) =
-        common::dconf_client(&shell.dir).read("/org/hyperde/shell/keyboard-positions")
+        common::shell_setting(&shell.dir, "/org/hyperde/shell/keyboard-positions")
     else {
         return BTreeMap::new();
     };
@@ -97,7 +97,7 @@ fn positions(shell: &common::RunningShell) -> BTreeMap<String, (f64, f64)> {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_phone_keyboard_comes_for_a_focused_field_docks_and_types_into_it() {
     let _shell = start_shell("Keyboard");
     let before = common::reserved(PHONE)[3];
@@ -160,7 +160,7 @@ fn the_phone_keyboard_comes_for_a_focused_field_docks_and_types_into_it() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_keyboard_hides_when_the_field_loses_the_focus_and_after_its_hide() {
     let _shell = start_shell("Keyboard");
     let client = TextClient::open(
@@ -209,7 +209,7 @@ fn the_keyboard_hides_when_the_field_loses_the_focus_and_after_its_hide() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_desktop_keyboard_docks_and_floats_by_its_dock_key() {
     let shell = start_shell("Keyboard");
     let client = TextClient::open("hyper-shell-rig-text-laptop", 0, PURPOSE_NORMAL, "");
@@ -252,7 +252,7 @@ fn the_desktop_keyboard_docks_and_floats_by_its_dock_key() {
     assert!(
         client.wait_for(WAIT, || positions(&shell).contains_key(LAPTOP)),
         "keyboard-positions: {:?}",
-        common::dconf_client(&shell.dir).read("/org/hyperde/shell/keyboard-positions")
+        common::shell_setting(&shell.dir, "/org/hyperde/shell/keyboard-positions")
     );
     // Docked again.
     assert_eq!(keyboard(&["tap", "dock"]), "ok");
@@ -271,7 +271,7 @@ fn the_desktop_keyboard_docks_and_floats_by_its_dock_key() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_keyboard_stays_out_while_all_apps_types_into_its_search() {
     let _shell = start_shell("AppDrawer,Keyboard");
     let client = TextClient::open("hyper-shell-rig-text-drawer", 0, PURPOSE_NORMAL, "");

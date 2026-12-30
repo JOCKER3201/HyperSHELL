@@ -241,19 +241,24 @@ impl Notifications {
         } else {
             entry.desktop_entry.clone()
         };
-        let pops = heads_up::should_pop_up(&PopUpInput {
-            urgency: entry.urgency.get_untracked(),
-            do_not_disturb: shell.settings.do_not_disturb.get_untracked(),
-            shade_open: shell
-                .shell_state
-                .shade_screen
-                .with(|shade| *shade == screen),
-            restored: entry.restored,
-            snoozed_until: self
-                .snoozed
-                .with(|snoozed| snoozed.get(&app_key).copied().unwrap_or(0.0)),
-            now,
-        });
+        // GNOME's banner switches, the global one and the application's (a notification kept quietly in the shade, as with
+        // do not disturb).
+        let gnome = shell.gnome_settings();
+        let banner_allowed = gnome.banner_allowed(&entry.policy(&gnome));
+        let pops = banner_allowed
+            && heads_up::should_pop_up(&PopUpInput {
+                urgency: entry.urgency.get_untracked(),
+                do_not_disturb: shell.settings.do_not_disturb.get_untracked(),
+                shade_open: shell
+                    .shell_state
+                    .shade_screen
+                    .with(|shade| *shade == screen),
+                restored: entry.restored,
+                snoozed_until: self
+                    .snoozed
+                    .with(|snoozed| snoozed.get(&app_key).copied().unwrap_or(0.0)),
+                now,
+            });
         if !pops {
             // Nobody shows a transient notification that does not pop up.
             self.store.expire(entry);
@@ -517,7 +522,7 @@ mod tests {
         arrive(&shell, &quiet);
         assert_eq!(current_id(&manager), None);
         assert_eq!(quiet.recorded(), ["expire"]);
-        // Normal: shown on the focused screen (the first screen without Hyprland), for 5 s.
+        // Normal: shown on the focused screen (the first screen without HyperWM), for 5 s.
         arrive(&shell, &source(2, "Mail", 1));
         assert_eq!(current_id(&manager), Some(2));
         assert_eq!(manager.current_screen.get(), "HEADLESS-1");

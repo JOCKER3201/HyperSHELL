@@ -143,8 +143,10 @@ impl OsdPill {
         item.add_child(&background);
         background.anchors().fill(Some(&item));
         {
-            let width = background.width.clone();
-            background.radius.bind(move || width.get() / 2.0);
+            let (width, profile) = (background.width.clone(), profile.clone());
+            background
+                .radius
+                .bind(move || profile.pill(f64::from(width.get())) as f32);
         }
         {
             let theme = theme.clone();
@@ -196,8 +198,10 @@ impl OsdPill {
         slider.add_child(&track);
         track.anchors().fill(Some(&slider));
         {
-            let width = track.width.clone();
-            track.radius.bind(move || width.get() / 2.0);
+            let (width, profile) = (track.width.clone(), profile.clone());
+            track
+                .radius
+                .bind(move || profile.pill(f64::from(width.get())) as f32);
         }
         {
             let theme = theme.clone();
@@ -210,8 +214,9 @@ impl OsdPill {
         clip.anchors().fill(Some(&slider));
         clip.color.set(Color::TRANSPARENT);
         {
-            let width = clip.width.clone();
-            clip.radius.bind(move || width.get() / 2.0);
+            let (width, profile) = (clip.width.clone(), profile.clone());
+            clip.radius
+                .bind(move || profile.pill(f64::from(width.get())) as f32);
         }
 
         let fill = Rectangle::new();
@@ -266,8 +271,10 @@ impl OsdPill {
             handle.y.bind(move || fill_y.get() + profile.dp(8.0) as f32);
         }
         {
-            let height = handle.height.clone();
-            handle.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (handle.height.clone(), profile.clone());
+            handle
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let (theme, muted) = (theme.clone(), muted.clone());

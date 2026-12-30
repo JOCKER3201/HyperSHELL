@@ -11,9 +11,8 @@
 //
 // Expected values come from the QML files (labels, icons, texts), the fixtures, Quickshell's cubic volume rule as
 // hypertk-pipewire's contract states it (a linear 0.125 is a volume of 0.5) and `pw-dump`, never from the code under
-// test. The rig's Hyprland gets HyperDE's layer rules for the shell first (tests/common applies them), so that the
-// frame does not cover the shade. The test runs once more in a child process that starts with SIGINT ignored, so that
-// the recorder's SIGINT stop does not depend on how the test run was started.
+// test. The shell is the compositor of a rig of its own (tests/common). The test runs once more in a child process that
+// starts with SIGINT ignored, so that the recorder's SIGINT stop does not depend on how the test run was started.
 //
 // Owner: p2-tiles-tools.
 
@@ -335,7 +334,7 @@ impl Rig {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn tools_tiles_states_and_details() {
     let Some(mut rig) = Rig::start() else {
         return;
@@ -397,25 +396,14 @@ fn tools_tiles_states_and_details() {
 
 /// [`tools_tiles_states_and_details`] run again by the test binary in a child process that starts with SIGINT ignored
 /// (as a background job of a non-interactive shell does): the shell under test and the stand-in recorder still get
-/// SIGINT's default action, so Stop still ends the recording. The child gets the rig's environment (the variables the
-/// tests read) and nothing else.
+/// SIGINT's default action, so Stop still ends the recording. The child starts a rig of its own (tests/common), so it
+/// gets only what a shell start passes on from the caller (the program path, the library path, backtraces, the data
+/// directories, the Vulkan, Mesa, GL and HyperTK variables) and nothing else.
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn tools_tiles_pass_when_sigint_was_ignored_at_start() {
     use std::os::unix::process::CommandExt;
-    const NAMES: &[&str] = &[
-        "PATH",
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "HYPRLAND_INSTANCE_SIGNATURE",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "XDG_DATA_DIRS",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "LD_LIBRARY_PATH",
-        "RUST_BACKTRACE",
-    ];
+    const NAMES: &[&str] = &["PATH", "LD_LIBRARY_PATH", "RUST_BACKTRACE", "XDG_DATA_DIRS"];
     let mut command = std::process::Command::new(std::env::current_exe().expect("the test binary"));
     command
         .args([

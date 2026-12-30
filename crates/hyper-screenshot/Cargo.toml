@@ -22,9 +22,11 @@ hypertk-color.workspace = true
 hypertk-dbus.workspace = true
 # Detached children (the clipboard server, the notification listener) and opening files with the default application.
 hypertk-svc-desktop.workspace = true
-# Hyprland's IPC: monitors, the active window, clients, dispatch and eval (in place of hyprctl).
-hypertk-svc-hyprland.workspace = true
-# Screenshots, output colour descriptions and the clipboard (data control).
+# HyperWM's IPC: monitors, the active window, clients and dispatch (in place of hyperctl).
+hypertk-svc-hyperwm.workspace = true
+# hyper-shell.lua and the state file, read once at start.
+hypertk-luaconf.workspace = true
+# Screenshots and the clipboard (data control).
 hypertk-svc-wayland.workspace = true
 # getuid (the overlay lock) and localtime_r (file names).
 libc.workspace = true

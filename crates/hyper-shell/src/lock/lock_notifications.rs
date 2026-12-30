@@ -208,7 +208,8 @@ impl LockNotifications {
             }
             {
                 let profile = profile.clone();
-                rect.radius.bind(move || profile.dp(20.0) as f32);
+                rect.radius
+                    .bind(move || profile.surface_radius(20.0) as f32);
             }
             {
                 let theme = theme.clone();
@@ -336,8 +337,10 @@ impl LockNotifications {
             shelf.height.bind(move || shelf_height.get() as f32);
         }
         {
-            let height = shelf.height.clone();
-            shelf.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (shelf.height.clone(), profile.clone());
+            shelf
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let theme = theme.clone();

@@ -1,6 +1,6 @@
 [package]
 name = "hyper-dialog"
-description = "hyper-dialog, HyperDE's dialog for the compositor's questions (in place of hyprland-dialog), on HyperTK"
+description = "hyper-dialog, HyperDE's dialog for the compositor's questions (run as hyperwm-dialog), on HyperTK"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,8 +18,10 @@ hyper-shell-logic.workspace = true
 hypertk.workspace = true
 # The theme's colour roles, computed as hyper-shell computes them.
 hypertk-color.workspace = true
-# Hyprland's focused monitor (the screen the dialog opens on).
-hypertk-svc-hyprland.workspace = true
+# HyperWM's focused monitor (the screen the dialog opens on).
+hypertk-svc-hyperwm.workspace = true
+# hyper-shell.lua and the state file, read once at start.
+hypertk-luaconf.workspace = true
 log.workspace = true
 
 [dev-dependencies]

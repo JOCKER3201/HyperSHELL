@@ -4,79 +4,54 @@
 //
 // The screen effects of quick settings: Color inversion, Color correction and Extra dim (SystemUI's
 // ColorInversionTile, ColorCorrectionTile, ReduceBrightColorsTile), which Android applies as colour matrices on the
-// whole display. Here Hyprland draws them: the effects are composed into one fragment shader (screen_shader.js),
-// written to $XDG_RUNTIME_DIR/hyper-shell/screen-<hash>.frag and set as the compositor's decoration:screen_shader; with
-// no effect on, the shader is cleared. Hyprland has one screen shader: a shader set elsewhere is replaced while an
-// effect is on (and left alone while none has been on). The shell applies the saved effects when it starts and after
-// Hyprland reloads its configuration, and leaves the shader as it is when it quits, so a restart does not flash the
-// screen. The effects act only on the compositor the shell runs in, so the dry run does not hold them back.
+// whole display. The QML has the compositor draw them: the effects are composed into one fragment shader
+// (screen_shader.js) that it writes to $XDG_RUNTIME_DIR/hyper-shell/screen-<hash>.frag and sets at run time as the
+// compositor's decoration:screen_shader (again after each configuration reload). The matrices are for sRGB: the shader
+// acts only on the monitors in sRGB mode (`j/monitors`, colorManagementPreset "srgb", read again when monitors come,
+// go or the configuration reloads) and passes the others (HDR, wide gamut) through untouched; with no monitor in sRGB
+// mode the tiles are not offered.
 //
-// The matrices are for sRGB, and Hyprland runs the screen shader after its colour management to each monitor's mode:
-// the shader acts only on the monitors in sRGB mode (`j/monitors`, colorManagementPreset "srgb", read again when
-// monitors come, go or the configuration reloads) and passes the others (HDR, wide gamut) through untouched; with no
-// monitor in sRGB mode the tiles are not offered.
-//
-// PORT: native (PORT-MAP section 3: `hyprctl eval` of the screen shader → the IPC): the shader is still Hyprland's
-// `decoration:screen_shader` (composed by `screen_shader::source` for the sRGB outputs), written as the QML writes it
-// (`$XDG_RUNTIME_DIR/hyper-shell/screen-<hash>.frag`, replaced whole, `previous` kept for the user's own shader, older
-// files dropped) with std's file functions, and set through `HyprlandState::request` with `getoption
-// decoration:screen_shader` and `eval <screen_shader::lua_set_shader(path)>` (the Lua the QML gave `hyprctl eval`);
-// `hyprctl monitors -j` is the `j/monitors` request. A reply is judged as the QML judges hyprctl's: a failure when it
-// says "error" (hyprctl's exit status 7 for a reply starting with "error:", else 0), or when the request itself failed
-// (its error's text in place of the exit status). With `HYPER_SHELL_HYPRCTL` set, the QML's path: the apply script
-// through `sh` with that program. `hyprctlFound` becomes "Hyprland's IPC answers" (`HyprlandState::connected`; the
-// stand-in: the program exists). The settings are the split keys (`invert-colors`, `color-correction`,
+// PORT: the shell runs inside HyperWM (docs/SHELL-P7.md section 7.6), and the effects are one 3x3 colour matrix per
+// output through `Compositor::set_ctm`, on the outputs in sRGB mode (`OutputInfo::color`) that take a matrix
+// (`ctm_supported`); the others get the identity, as the shader passes them through untouched. The outputs come from
+// the compositor's output events, not from `j/monitors`. The matrix (`ctm_plan`) is the shader's linear stage
+// (`screen_shader::linear_matrix`: the correction, then extra dim, on linear light, which is what the CTM acts on). Two
+// things a CTM cannot do are left out and reported in `limits` ([`NO_MATRIX`]): colour inversion (an affine map on the
+// encoded colour: it needs an offset a 3x3 matrix has not) and a correction whose matrix has a negative component (the
+// compositor refuses those, as HyperWM's CTM protocol does, protocols/ctm_control.rs). The embed contract (1.6) offers
+// `set_ctm` and `set_gamma` only, so nothing else draws them. Nothing is faked: the tiles stay as the settings say,
+// `limits` names what is not drawn, and the host's `NotSupported` makes the effects unavailable. Headless (no
+// compositor) the effects are not offered. The settings are the split keys (`invert-colors`, `color-correction`,
 // `last-color-correction`, `extra-dim`, `extra-dim-intensity`).
 //
-// Owner: p2-tiles-display.
+// Owner: p2-tiles-display; the embedded backend: shell-lock.
 
-use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 
 use hyper_shell_logic::core::screen_shader::{
     self as shader, CORRECTIONS, Correction, Effects, SrgbOutputs,
 };
-use hypertk::core::EventLoop;
+use hypertk::embedded::contract::color::{Chromaticities, Ctm, Primaries, TransferFunction};
+use hypertk::embedded::contract::{Event, HostError, OutputId};
+use hypertk::embedded::services::{Change, Compositor};
 use hypertk::{Memo, Prop, Subscription, batch};
-use hypertk_svc_desktop::ProcessBuilder;
 use serde_json::{Value, json};
 
 use crate::context::Shell;
 use crate::core::settings::Settings;
-use crate::services::hyprland::HyprlandState;
 
-/// The apply script of the QML (`applyScript`): $1 the directory, $2 the file ("" to clear), $3 its text, $4 hyprctl,
-/// $5 the Lua with @PATH@ for the path. The first effect keeps the shader set before it (the user's own, from
-/// Hyprland's configuration) in $1/previous, which lives as long as the session, and clearing sets that one back. The
-/// file is replaced whole, and the files of earlier shaders are dropped.
-const APPLY_SCRIPT: &str = concat!(
-    "mkdir -p \"$1\" || exit 1\n",
-    "if [ -n \"$2\" ]; then\n",
-    "    if [ ! -e \"$1/previous\" ]; then\n",
-    "        prev=$(\"$4\" getoption decoration:screen_shader | sed -n \"s/^str: //p\")\n",
-    "        case $prev in \"$1\"/* | \"[[EMPTY]]\") prev= ;; esac\n",
-    "        printf \"%s\" \"$prev\" > \"$1/previous\"\n",
-    "    fi\n",
-    "    printf \"%s\" \"$3\" > \"$2.tmp\" && mv -f \"$2.tmp\" \"$2\" || exit 1\n",
-    "    target=$2\n",
-    "else\n",
-    "    target=$(cat \"$1/previous\" 2> /dev/null)\n",
-    "    rm -f \"$1/previous\"\n",
-    "fi\n",
-    "for f in \"$1\"/screen-*.frag; do [ \"$f\" = \"$2\" ] || rm -f \"$f\"; done\n",
-    "escaped=$(printf \"%s\" \"$target\" | sed 's/[\\\\\"]/\\\\&/g')\n",
-    "exec \"$4\" eval \"${5%%@PATH@*}$escaped${5#*@PATH@}\""
-);
+/// Why an effect of `limits` is not drawn (logged once per effect).
+pub const NO_MATRIX: &str = "the embed contract's colour matrix (Host::set_ctm) has no offset and takes no negative \
+     component, and the contract has no other call to draw it";
 
-/// The screen effects of quick settings: Color inversion, Color correction and Extra dim, drawn by Hyprland's screen
-/// shader on the outputs in sRGB mode.
+/// The screen effects of quick settings: Color inversion, Color correction and Extra dim, on the outputs in sRGB mode,
+/// drawn by HyperWM's colour matrix (what it cannot draw is in `limits`, [`NO_MATRIX`]).
 pub struct ScreenEffects {
-    /// `inHyprland`: the IPC answers (or the stand-in exists) and `HYPRLAND_INSTANCE_SIGNATURE` is set.
-    pub in_hyprland: Memo<bool>,
-    /// `outputs`: the monitors in sRGB mode, `None` until read.
+    /// `outputs`: the outputs in sRGB mode that take a matrix; `None` without a compositor.
     pub outputs: Prop<Option<SrgbOutputs>>,
-    /// `available`: in Hyprland with a monitor in sRGB mode.
+    /// `available`: an output in sRGB mode takes a matrix, and the host did not answer `NotSupported`.
     pub available: Memo<bool>,
     /// `effects`: `screenShader.normalize` of the keys.
     pub effects: Memo<Effects>,
@@ -88,21 +63,174 @@ pub struct ScreenEffects {
     pub extra_dim: Memo<bool>,
     /// `wanted`: the shader text the effects need, "" for none.
     pub wanted: Memo<String>,
-    /// `applied`: the text last given to Hyprland (`None`: nothing yet).
+    /// `applied`: the effects last given to the compositor as their shader text (`None`: nothing yet).
     pub applied: Prop<Option<String>>,
+    /// The effects that are on and that the colour matrix cannot draw ("invert", "correction"), for [`NO_MATRIX`].
+    pub limits: Memo<Vec<&'static str>>,
+    /// The compositor and what was sent; `None` headless.
+    embedded: Option<Embedded>,
     keys: Rc<Settings>,
-    hyprland: Rc<HyprlandState>,
-    /// `HYPER_SHELL_HYPRCTL`: the QML's program path.
-    stand_in: Option<String>,
-    /// `directory`.
-    directory: PathBuf,
-    /// `monitorReader.running`, `monitorReader.again`.
-    reading: Cell<bool>,
-    again: Cell<bool>,
-    /// `applier.running`.
-    applying: Cell<bool>,
     subscriptions: RefCell<Vec<Subscription>>,
     this: Weak<ScreenEffects>,
+}
+
+/// The colour matrix of the effects and what it cannot draw (docs/SHELL-P7.md section 7.6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtmPlan {
+    /// The matrix, row-major, for linear light: `screen_shader::linear_matrix` (the correction, then extra dim), or
+    /// extra dim alone when the correction's matrix has a negative component.
+    pub matrix: [f64; 9],
+    /// The effects left out: "correction" (negative components) and "invert" (an offset).
+    pub dropped: Vec<&'static str>,
+}
+
+impl CtmPlan {
+    /// Whether the matrix changes nothing.
+    pub fn is_identity(&self) -> bool {
+        self.matrix == shader::IDENTITY
+    }
+}
+
+/// A matrix the compositor takes: every component finite and not negative.
+fn takes_matrix(matrix: &[f64; 9]) -> bool {
+    matrix
+        .iter()
+        .all(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// The colour matrix of `effects` for one output in sRGB mode.
+pub fn ctm_plan(effects: &Effects) -> CtmPlan {
+    let saved = effects_json(effects);
+    let mut dropped = Vec::new();
+    let mut matrix = shader::linear_matrix(Some(&saved));
+    if !takes_matrix(&matrix) {
+        // Extra dim alone: the same effects without the correction.
+        let mut without = *effects;
+        without.correction = Correction::None;
+        matrix = shader::linear_matrix(Some(&effects_json(&without)));
+        dropped.push("correction");
+    }
+    if effects.invert {
+        dropped.push("invert");
+    }
+    CtmPlan { matrix, dropped }
+}
+
+/// The sRGB chromaticities (BT.709 primaries, D65 white).
+const SRGB_CHROMATICITIES: Chromaticities = Chromaticities {
+    red: (0.64, 0.33),
+    green: (0.30, 0.60),
+    blue: (0.15, 0.06),
+    white: (0.3127, 0.3290),
+};
+
+/// How far explicit chromaticities may be from sRGB's and still count as sRGB.
+const CHROMATICITY_TOLERANCE: f64 = 1e-3;
+
+/// Whether explicit chromaticities are sRGB's within the tolerance.
+fn is_srgb_chromaticities(found: &Chromaticities) -> bool {
+    let close = |left: (f64, f64), right: (f64, f64)| {
+        (left.0 - right.0).abs() <= CHROMATICITY_TOLERANCE
+            && (left.1 - right.1).abs() <= CHROMATICITY_TOLERANCE
+    };
+    close(found.red, SRGB_CHROMATICITIES.red)
+        && close(found.green, SRGB_CHROMATICITIES.green)
+        && close(found.blue, SRGB_CHROMATICITIES.blue)
+        && close(found.white, SRGB_CHROMATICITIES.white)
+}
+
+/// Whether an output is in sRGB mode, as HyperWM's `colorManagementPreset` "srgb" is: sRGB primaries, named or given
+/// as chromaticities (the compositor describes its sRGB mode with the latter), and an SDR transfer (the sRGB curve,
+/// gamma 2.2 or BT.1886: the compositor's SDR transfer is configurable).
+fn in_srgb_mode(output: &hypertk::embedded::contract::output::OutputInfo) -> bool {
+    let primaries = match &output.color.primaries {
+        Primaries::Srgb => true,
+        Primaries::Custom(found) => is_srgb_chromaticities(found),
+        _ => false,
+    };
+    primaries
+        && matches!(
+            output.color.transfer,
+            TransferFunction::Srgb | TransferFunction::Gamma22 | TransferFunction::Bt1886
+        )
+}
+
+/// The enabled outputs that take a matrix, as `SrgbOutputs` names the sRGB ones: `all` when every enabled output is
+/// one.
+fn srgb_matrix_outputs(compositor: &Compositor) -> SrgbOutputs {
+    let enabled: Vec<_> = compositor
+        .outputs()
+        .into_iter()
+        .filter(|output| output.enabled)
+        .collect();
+    let ids: Vec<f64> = enabled
+        .iter()
+        .filter(|output| output.ctm_supported && in_srgb_mode(output))
+        .map(|output| output.id.0 as f64)
+        .collect();
+    SrgbOutputs {
+        all: !enabled.is_empty() && ids.len() == enabled.len(),
+        ids,
+    }
+}
+
+/// The embedded backend: the compositor, the matrices given, the effects already reported as left out.
+struct Embedded {
+    compositor: Compositor,
+    /// The host answered `NotSupported`: the effects are unavailable.
+    unsupported: Prop<bool>,
+    /// What each output was given last (`None`: the identity, the default matrix).
+    sent: RefCell<BTreeMap<OutputId, Option<[f64; 9]>>>,
+    /// The left-out effects the log said so about.
+    told: RefCell<BTreeSet<&'static str>>,
+    /// The outputs the log said are left alone because they are not in sRGB mode.
+    skipped: RefCell<BTreeSet<OutputId>>,
+    reader: Rc<RefCell<Option<Compositor>>>,
+    _subscription: hypertk::core::Subscription,
+}
+
+impl Embedded {
+    /// Follows the outputs into `outputs`.
+    fn new(compositor: Compositor, outputs: Prop<Option<SrgbOutputs>>) -> Embedded {
+        // The subscription reads the outputs from the service, which owns it: the handle it holds is let go of when
+        // this is dropped, which breaks the cycle.
+        let reader = Rc::new(RefCell::new(Some(compositor.clone())));
+        let subscription = {
+            let reader = reader.clone();
+            compositor.subscribe(move |change| {
+                let refresh = matches!(
+                    change,
+                    Change::Reset
+                        | Change::Event(
+                            Event::OutputAdded(_)
+                                | Event::OutputRemoved(_)
+                                | Event::OutputChanged(_)
+                        )
+                );
+                if refresh && let Some(service) = reader.borrow().as_ref() {
+                    let now = srgb_matrix_outputs(service);
+                    if outputs.with(|old| old.as_ref() != Some(&now)) {
+                        outputs.set(Some(now));
+                    }
+                }
+            })
+        };
+        Embedded {
+            compositor,
+            unsupported: Prop::new(false),
+            sent: RefCell::new(BTreeMap::new()),
+            told: RefCell::new(BTreeSet::new()),
+            skipped: RefCell::new(BTreeSet::new()),
+            reader,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Drop for Embedded {
+    fn drop(&mut self) {
+        self.reader.borrow_mut().take();
+    }
 }
 
 /// The saved effects as the QML's object (`Settings.screenEffects`).
@@ -123,43 +251,29 @@ fn correction_named(name: &str) -> Option<Correction> {
         .find(|correction| correction.name() == name)
 }
 
-/// `/error/i.test(said)`.
-fn says_error(said: &str) -> bool {
-    said.to_lowercase().contains("error")
-}
-
-/// The value `getoption decoration:screen_shader` printed (`sed -n "s/^str: //p"`, newlines at the end stripped as a
-/// command substitution strips them).
-fn option_text(reply: &str) -> String {
-    let lines: Vec<&str> = reply
-        .split('\n')
-        .filter_map(|line| line.strip_prefix("str: "))
-        .collect();
-    lines.join("\n").trim_end_matches('\n').to_owned()
-}
-
 impl ScreenEffects {
     /// The singleton (`ShellContext::screen_effects`); reads the monitors and applies the saved effects.
     pub fn new(shell: &Shell) -> Rc<ScreenEffects> {
+        let compositor = hypertk::embedded::current().map(|context| context.compositor().clone());
+        ScreenEffects::with_compositor(shell, compositor)
+    }
+
+    /// The effects on a compositor given (`None`: headless, not offered); tests pass one over a recording host.
+    pub(crate) fn with_compositor(
+        shell: &Shell,
+        compositor: Option<Compositor>,
+    ) -> Rc<ScreenEffects> {
         let keys = shell.settings.clone();
-        let hyprland = shell.services.hyprland.clone();
-        let stand_in = shell.hooks.hyprctl.clone();
-        let signature = shell.hooks.in_hyprland;
-        let in_hyprland = match &stand_in {
-            Some(program) => {
-                let found = hypertk_svc_desktop::files::find_program(program).is_some();
-                Prop::new(found && signature).read_only()
-            }
-            None => {
-                let connected = hyprland.connected.clone();
-                Memo::new(move || connected.get() && signature)
-            }
-        };
-        let outputs: Prop<Option<SrgbOutputs>> = Prop::new(None);
+        let outputs: Prop<Option<SrgbOutputs>> =
+            Prop::new(compositor.as_ref().map(srgb_matrix_outputs));
+        let embedded = compositor.map(|compositor| Embedded::new(compositor, outputs.clone()));
+        let unsupported = embedded
+            .as_ref()
+            .map_or_else(|| Prop::new(false), |embedded| embedded.unsupported.clone());
         let available = {
-            let (in_hyprland, outputs) = (in_hyprland.clone(), outputs.clone());
+            let (outputs, unsupported) = (outputs.clone(), unsupported.clone());
             Memo::new(move || {
-                in_hyprland.get()
+                !unsupported.get()
                     && outputs.with(|outputs| {
                         outputs
                             .as_ref()
@@ -206,14 +320,11 @@ impl ScreenEffects {
                 })
             })
         };
-        let directory = shell
-            .hooks
-            .runtime_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("hyper-shell");
+        let limits = {
+            let effects = effects.clone();
+            Memo::new(move || ctm_plan(&effects.get()).dropped)
+        };
         let this = Rc::new_cyclic(|this: &Weak<ScreenEffects>| ScreenEffects {
-            in_hyprland,
             outputs,
             available,
             effects,
@@ -222,13 +333,9 @@ impl ScreenEffects {
             extra_dim,
             wanted,
             applied: Prop::new(None),
+            limits,
+            embedded,
             keys,
-            hyprland,
-            stand_in,
-            directory,
-            reading: Cell::new(false),
-            again: Cell::new(false),
-            applying: Cell::new(false),
             subscriptions: RefCell::new(Vec::new()),
             this: this.clone(),
         });
@@ -248,12 +355,13 @@ impl ScreenEffects {
                 }
             }));
         }
-        // `onInHyprlandChanged: readMonitors()`.
-        {
+        // The outputs changed (one came, went, was enabled or changed its colour mode). The shader text does not name
+        // the outputs while every one is sRGB, so `wanted` does not change: the matrices are sent here.
+        if self.embedded.is_some() {
             let weak = weak();
-            subscriptions.push(self.in_hyprland.on_change(move |_| {
+            subscriptions.push(self.outputs.on_change(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.read_monitors();
+                    this.reapply_embedded();
                 }
             }));
         }
@@ -266,34 +374,8 @@ impl ScreenEffects {
                 }
             }));
         }
-        // A reload of Hyprland's configuration puts its own screen_shader back: the effects are set again. It may
-        // also change a monitor's colour mode, as a monitor coming or going changes the monitors.
-        {
-            let weak = weak();
-            subscriptions.push(self.hyprland.raw_event.connect(move |event| {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                let name = event.name();
-                if name == "configreloaded" {
-                    if !this.wanted.get_untracked().is_empty() {
-                        this.applied.set(None);
-                    }
-                    this.read_monitors();
-                    this.apply();
-                } else if matches!(
-                    name,
-                    "monitoradded" | "monitorremoved" | "monitoraddedv2" | "monitorremovedv2"
-                ) {
-                    this.read_monitors();
-                }
-            }));
-        }
         *self.subscriptions.borrow_mut() = subscriptions;
-        // `hyprctlFound` turning true at the start reads the monitors in the QML.
-        if self.in_hyprland.get_untracked() {
-            self.read_monitors();
-        }
+        self.apply();
     }
 
     /// `update(changes)`: the effects with some values changed, written to their keys.
@@ -341,226 +423,91 @@ impl ScreenEffects {
         });
     }
 
-    /// `readMonitors()`.
-    pub fn read_monitors(&self) {
-        if !self.in_hyprland.get_untracked() {
-            return;
-        }
-        if self.reading.get() {
-            self.again.set(true);
-            return;
-        }
-        self.reading.set(true);
-        let weak = self.this.clone();
-        let done = move |reply: std::io::Result<String>| {
-            let Some(this) = weak.upgrade() else {
-                return;
-            };
-            // `onStreamFinished`: whatever was printed (nothing on a failure).
-            let text = reply.unwrap_or_default();
-            this.outputs
-                .set(Some(shader::srgb_outputs(&Value::String(text))));
-            this.reading.set(false);
-            // `onExited`.
-            if this.again.replace(false) {
-                this.read_monitors();
-            } else {
-                this.apply();
-            }
-        };
-        match &self.stand_in {
-            Some(program) => crate::services::hyprland::run_stand_in(
-                EventLoop::current().as_ref(),
-                program,
-                &["monitors", "-j"],
-                done,
-            ),
-            None => self.hyprland.request("j/monitors", done),
-        }
-    }
-
     /// `apply()`.
     pub fn apply(&self) {
         let wanted = self.wanted.get_untracked();
-        if !self.in_hyprland.get_untracked()
-            || self.outputs.with(Option::is_none)
+        let Some(embedded) = &self.embedded else {
+            return;
+        };
+        if self.outputs.with(Option::is_none)
             || !self.keys.ready.get_untracked()
-            || self.applying.get()
             || self.applied.get_untracked().as_deref() == Some(wanted.as_str())
         {
             return;
         }
-        // At the start with no effect on, a screen shader set elsewhere (the user's own) is left alone.
-        if self.applied.get_untracked().is_none() && wanted.is_empty() {
-            self.applied.set(Some(String::new()));
-            return;
-        }
-        let path = (!wanted.is_empty()).then(|| {
-            self.directory
-                .join(format!("screen-{}.frag", shader::hash(&wanted)))
-        });
-        self.applying.set(true);
-        match &self.stand_in {
-            Some(program) => self.apply_with_program(program, path.as_deref(), wanted),
-            None => self.apply_natively(path, wanted),
+        self.apply_embedded(embedded);
+        self.applied.set(Some(wanted));
+    }
+
+    /// The matrices given again to the outputs as they are now; an output that already has its matrix is skipped.
+    fn reapply_embedded(&self) {
+        if let Some(embedded) = &self.embedded
+            && self.keys.ready.get_untracked()
+        {
+            self.apply_embedded(embedded);
         }
     }
 
-    /// The applier's exit: a failure logged, `applied` set, and the effects applied again (they may have changed
-    /// while it ran).
-    fn finish_apply(&self, target: String, code: &str, said: &str) {
-        let said = said.trim();
-        if code != "0" || says_error(said) {
-            log::warn!("screen effects: setting the screen shader failed ({code}): {said}");
-        }
-        self.applying.set(false);
-        self.applied.set(Some(target));
-        self.apply();
-    }
-
-    /// The QML's path: the apply script through `sh` with the stand-in.
-    fn apply_with_program(&self, program: &str, path: Option<&Path>, wanted: String) {
-        let path_text = path
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
-        let argv = vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            APPLY_SCRIPT.to_owned(),
-            "sh".to_owned(),
-            self.directory.display().to_string(),
-            path_text,
-            wanted.clone(),
-            program.to_owned(),
-            shader::lua_set_shader("@PATH@"),
-        ];
-        let Some(event_loop) = EventLoop::current() else {
-            self.finish_apply(wanted, "-1", "no event loop");
-            return;
-        };
-        match hypertk_svc_desktop::process::run(&event_loop, ProcessBuilder::new(argv)) {
-            Ok(output) => {
-                let weak = self.this.clone();
-                event_loop
-                    .spawn_local(async move {
-                        let output = output.await;
-                        if let Some(this) = weak.upgrade() {
-                            let code = match (output.exit.code, output.exit.signal) {
-                                (Some(code), _) => code,
-                                (None, Some(signal)) => 128 + signal,
-                                (None, None) => -1,
-                            };
-                            let said = format!(
-                                "{}{}",
-                                String::from_utf8_lossy(&output.stdout),
-                                String::from_utf8_lossy(&output.stderr)
-                            );
-                            this.finish_apply(wanted, &code.to_string(), &said);
-                        }
-                    })
-                    .detach();
-            }
-            Err(error) => self.finish_apply(wanted, "-2", &error.to_string()),
-        }
-    }
-
-    /// Native: the file written with std, the option read and set through Hyprland's IPC.
-    fn apply_natively(&self, path: Option<PathBuf>, wanted: String) {
-        if let Err(error) = std::fs::create_dir_all(&self.directory) {
-            self.finish_apply(
-                wanted,
-                "1",
-                &format!("mkdir: {}: {error}", self.directory.display()),
-            );
+    /// The matrix of the effects on every output in sRGB mode that takes one, the identity on the others.
+    fn apply_embedded(&self, embedded: &Embedded) {
+        if embedded.unsupported.get_untracked() {
             return;
         }
-        match path {
-            Some(path) => {
-                if self.directory.join("previous").exists() {
-                    self.write_shader(path, wanted);
-                    return;
-                }
-                // The shader set before the first effect (the user's own) is kept for clearing.
-                let weak = self.this.clone();
-                self.hyprland
-                    .request("getoption decoration:screen_shader", move |reply| {
-                        let Some(this) = weak.upgrade() else {
-                            return;
-                        };
-                        let mut previous = option_text(&reply.unwrap_or_default());
-                        let own = format!("{}/", this.directory.display());
-                        if previous.starts_with(&own) || previous == "[[EMPTY]]" {
-                            previous.clear();
-                        }
-                        if let Err(error) =
-                            std::fs::write(this.directory.join("previous"), previous)
-                        {
-                            log::debug!("screen effects: previous: {error}");
-                        }
-                        this.write_shader(path, wanted);
-                    });
-            }
-            None => {
-                let previous_file = self.directory.join("previous");
-                let target = std::fs::read_to_string(&previous_file).unwrap_or_default();
-                let _ = std::fs::remove_file(&previous_file);
-                self.drop_old_files(None);
-                self.set_option(target, wanted);
+        let plan = ctm_plan(&self.effects.get_untracked());
+        for effect in &plan.dropped {
+            if embedded.told.borrow_mut().insert(*effect) {
+                log::info!("screen effects: {effect} is not drawn: {NO_MATRIX}");
             }
         }
-    }
-
-    /// The shader's file replaced whole, the older ones dropped, then set.
-    fn write_shader(&self, path: PathBuf, wanted: String) {
-        let mut temporary = path.clone().into_os_string();
-        temporary.push(".tmp");
-        let temporary = PathBuf::from(temporary);
-        let written =
-            std::fs::write(&temporary, &wanted).and_then(|()| std::fs::rename(&temporary, &path));
-        if let Err(error) = written {
-            self.finish_apply(wanted, "1", &format!("{}: {error}", path.display()));
-            return;
-        }
-        self.drop_old_files(Some(&path));
-        self.set_option(path.display().to_string(), wanted);
-    }
-
-    /// `for f in "$1"/screen-*.frag; do [ "$f" = "$2" ] || rm -f "$f"; done`.
-    fn drop_old_files(&self, keep: Option<&Path>) {
-        let Ok(entries) = std::fs::read_dir(&self.directory) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("screen-")
-                && name.ends_with(".frag")
-                && Some(entry.path().as_path()) != keep
+        let outputs: Vec<_> = embedded
+            .compositor
+            .outputs()
+            .into_iter()
+            .filter(|output| output.enabled && output.ctm_supported)
+            .collect();
+        // An output that went away is let go of.
+        embedded
+            .sent
+            .borrow_mut()
+            .retain(|id, _| outputs.iter().any(|output| output.id == *id));
+        for output in &outputs {
+            if !plan.is_identity()
+                && !in_srgb_mode(output)
+                && embedded.skipped.borrow_mut().insert(output.id)
             {
-                let _ = std::fs::remove_file(entry.path());
+                log::info!(
+                    "screen effects: {} is not in sRGB mode (primaries {:?}, transfer {:?}) and is left as it is",
+                    output.name,
+                    output.color.primaries,
+                    output.color.transfer
+                );
+            }
+            let wanted = (in_srgb_mode(output) && !plan.is_identity()).then_some(plan.matrix);
+            let sent = embedded.sent.borrow().get(&output.id).copied();
+            // Nothing was ever sent and nothing is wanted: the output is left as it is.
+            if sent == Some(wanted) || (sent.is_none() && wanted.is_none()) {
+                continue;
+            }
+            match embedded.compositor.set_ctm(output.id, wanted.map(Ctm)) {
+                Ok(()) => {
+                    embedded.sent.borrow_mut().insert(output.id, wanted);
+                }
+                Err(HostError::NotSupported(_)) => embedded.unsupported.set(true),
+                Err(error) => {
+                    log::warn!("screen effects: {}: {error}", output.name);
+                    // Not asked again until the matrix changes.
+                    embedded.sent.borrow_mut().insert(output.id, wanted);
+                }
             }
         }
     }
 
-    /// `hyprctl eval` of the Lua that sets the option to `target` ("" clears it).
-    fn set_option(&self, target: String, wanted: String) {
-        let weak = self.this.clone();
-        self.hyprland.request(
-            &format!("eval {}", shader::lua_set_shader(&target)),
-            move |reply| {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                match reply {
-                    Ok(said) => {
-                        // hyprctl's exit status for this reply.
-                        let code = if said.starts_with("error:") { "7" } else { "0" };
-                        this.finish_apply(wanted, code, &said);
-                    }
-                    Err(error) => this.finish_apply(wanted, &error.to_string(), ""),
-                }
-            },
-        );
+    /// The matrix an output was given last (tests).
+    #[cfg(test)]
+    pub(crate) fn sent(&self, output: OutputId) -> Option<Option<[f64; 9]>> {
+        self.embedded
+            .as_ref()
+            .and_then(|embedded| embedded.sent.borrow().get(&output).copied())
     }
 }
 

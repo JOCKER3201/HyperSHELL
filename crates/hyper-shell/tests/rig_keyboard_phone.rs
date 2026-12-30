@@ -14,7 +14,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -78,11 +77,10 @@ fn geometry(state: &Value) -> (f64, f64, f64, f64) {
     (number("x"), number("y"), number("width"), number("height"))
 }
 
-/// `keyboard-positions` in the shell's dconf database, read through a fresh client (one that maps the database as it
-/// is now): output → (x, y) in dp.
+/// `keyboard_positions` in the shell's state file, read afresh: output → (x, y) in dp.
 fn remembered_positions(shell: &common::RunningShell) -> BTreeMap<String, (f64, f64)> {
     let Some(Variant::Array(_, entries)) =
-        common::dconf_client(&shell.dir).read("/org/hyperde/shell/keyboard-positions")
+        common::shell_setting(&shell.dir, "/org/hyperde/shell/keyboard-positions")
     else {
         return BTreeMap::new();
     };
@@ -123,7 +121,7 @@ fn changed_share(a: &[u8], b: &[u8], width: u32, rect: (u32, u32, u32, u32)) -> 
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell --test rig_keyboard_phone -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_keyboard_phone -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_phone_keyboard_types_letters_more_keys_and_symbols() {
     let shell = start(DISPLAYS);
     let (width, height, empty) = common::screenshot("HTK-1");
@@ -201,11 +199,11 @@ fn the_phone_keyboard_types_letters_more_keys_and_symbols() {
     tap("c");
     let typed: Value = serde_json::from_str(&keyboard(&["typed"])).expect("typed's JSON");
     assert_eq!(typed["text"], "Bc", "{typed}");
-    assert!(shell.child.id() > 0);
+    assert!(shell.pid() > 0);
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell --test rig_keyboard_phone -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_keyboard_phone -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_floating_phone_keyboard_moves_by_its_handle_and_remembers_its_place() {
     let shell = start(DISPLAYS_TABLET);
     assert_eq!(
@@ -234,7 +232,7 @@ fn the_floating_phone_keyboard_moves_by_its_handle_and_remembers_its_place() {
     let logical = |name: &str| (monitor[name].as_f64().unwrap_or(0.0) / scale).round();
     let (from_x, from_y) = ((x + w / 2.0).round(), (y + h + 6.0).round());
     let (to_x, to_y) = (from_x - 200.0, from_y - 150.0);
-    let status = Command::new(common::hypertk_program(
+    let status = crate::common::rig_command(common::hypertk_program(
         "hypertk-pointer",
         "HYPERTK_POINTER",
     ))
@@ -263,9 +261,8 @@ fn the_floating_phone_keyboard_moves_by_its_handle_and_remembers_its_place() {
 
     // Remembered in keyboard-positions (dp from the work area's corner) for HTK-2 when the handle lets go
     // (KeyboardWindow.qml: `onReleased: win.moveTo(...)`). The place above is the drag's place already (`place:
-    // dragging ? dragPlace : restingPlace`), so the release may still be on its way. Each poll reads through a fresh
-    // dconf client: a client maps the database once and sees the service's later writes only after `dispatch`, so a
-    // client made before the write would keep reading the old database. A drag that ended without its release (the
+    // dragging ? dragPlace : restingPlace`), so the release may still be on its way. Each poll reads the state file
+    // afresh. A drag that ended without its release (the
     // handle's `onCanceled`) puts the keyboard back on its resting place: then no place is remembered and the test
     // says so at once.
     let deadline = Instant::now() + Duration::from_secs(20);

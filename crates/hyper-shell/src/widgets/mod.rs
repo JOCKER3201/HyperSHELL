@@ -4,6 +4,7 @@
 // widgets are next-frame-dock's in fleet 3.
 
 pub mod app_icon;
+pub mod close_button;
 pub mod drop_outline;
 pub mod folder_icon;
 pub mod folder_panel;

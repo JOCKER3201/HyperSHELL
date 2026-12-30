@@ -449,7 +449,7 @@ mod tests {
     use crate::core::settings::Settings;
     use crate::core::shell_state::{ItemMenuRequest, ShellState};
     use crate::ipc::testing::call;
-    use crate::services::hyprland::HyprlandState;
+    use crate::services::hyperwm::HyperwmState;
 
     fn callbacks() -> ShellFieldCallbacks {
         ShellFieldCallbacks {
@@ -523,7 +523,7 @@ mod tests {
     fn shell_state() -> Rc<ShellState> {
         ShellState::new(
             &Settings::in_memory(true),
-            &HyprlandState::headless(),
+            &HyperwmState::headless(),
             Prop::new(vec!["DP-1".to_owned()]).read_only(),
         )
     }

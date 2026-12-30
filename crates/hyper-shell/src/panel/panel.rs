@@ -6,33 +6,46 @@
 // pattern of the locale filtered as the QML does (`clock_pattern`); the battery is the `Battery` adapter (UPower), the
 // network icons the `Network` adapter. The notification icons (the QML's `OptionalLoader` of
 // Modules/Notifications/NotificationIcons.qml, which always loads in this shell: the Notifications files are part of
-// it) are `NotificationIcons`, made after the clock with its `maxWidth` and `color` bound as the QML's `Binding`s bind
-// them; the tray is `PanelTray` at the start of the end group. The pull is a `TouchDragHandler`
-// (Widgets/TouchDragHandler.qml): `lifted` gives the speed of the last moves in px per ms, which `ShadeControl::end_drag`
-// takes in px per s (× 1000, as the QML).
+// it) are `NotificationIcons`, their `color` bound as the QML's `Binding` binds it; the tray is `PanelTray` at the
+// start of the end group.
+//
+// The clock stands first at the start inset, as in the QML (the owner's decision of 2026-12-30, docs/SHELL.md, after
+// the centred clock of 2026-12-28). On a screen larger than 10 inches, or of unknown physical size, the date stands a
+// gap right of the clock, in the shade toolbar's format (`dddd, d MMMM`, or `ddd, d MMM` where the long form does not
+// fit before the end group, `shade_toolbar::format_date_in` in the process's locale), as wide as its text; the
+// notification icons follow a gap after the date (or the clock), their `maxWidth` the room up to a gap before the end
+// group.
+//
+// The pull is a `TouchDragHandler` (Widgets/TouchDragHandler.qml): `lifted` gives the speed of the last moves in px
+// per ms, which `ShadeControl::end_drag` takes in px per s (× 1000, as the QML).
 //
 // Owner: shell-surfaces (P1); p2-osd-power-tray-dialogs (P2: the notification icons and the tray); next-frame-dock
 // (fleet 3, docs/NEXT-PORT.md: the tray's fade and the pull).
 
 use std::rc::Rc;
 
+use hyper_shell_logic::core::density::Metrics;
 use hyper_shell_logic::js;
 use hyper_shell_logic::shade::shade_layout;
 use hypertk::input::CursorShape;
+use hypertk::text::Elide;
 use hypertk::{HoverHandler, Item, Memo, Prop, Row, TapHandler, Text};
 
 use crate::context::Shell;
+use crate::core::gnome_settings::ClockFormat;
 use crate::core::screen_profile::ScreenProfile;
 use crate::notifications::notification_icons::NotificationIcons;
 use crate::panel::panel_tray::PanelTray;
 use crate::services::battery::BatteryState;
+use crate::shade::shade_toolbar::format_date_in;
 use crate::widgets::icon::{self, Icon};
 use crate::widgets::touch_drag_handler::TouchDragHandler;
 
-/// The panel in the frame's top band, laid out like Android's status bar: the clock and the notification icons at the
-/// start, the tray's icons (while the shade is not all the way open: they fade out as it comes in), the
-/// do-not-disturb, network and battery icons at the end. A finger or a pen dragging down pulls the shade
-/// (`ShadeControl`); a click or a tap toggles it.
+/// The panel in the frame's top band, laid out like Android's status bar: the clock at the start (with the date right of
+/// it on a screen larger than 10 inches or of unknown size), then the notification icons, and at the end the
+/// tray's icons (while the shade is not all the way open: they fade out as it comes in), then the do-not-disturb,
+/// network and battery icons. A finger or a pen dragging down pulls the shade (`ShadeControl`); a click or a tap
+/// toggles it.
 #[allow(dead_code)] // Contract members that later phases read.
 pub struct Panel {
     pub item: Item,
@@ -51,6 +64,14 @@ pub struct Panel {
     pub shade_open: Memo<bool>,
     /// The clock's text.
     pub clock_text: Memo<String>,
+    /// Whether the date stands right of the clock: a screen larger than 10 inches, or one whose physical size is
+    /// unknown ([`shows_date`]).
+    pub show_date: Memo<bool>,
+    /// The gap between the clock, the date and the notification icons: `dp(6)`.
+    pub gap: Memo<f64>,
+    /// A pointer rests on the panel, or a touch is on it or drags it: the transient top bar over a fullscreen window
+    /// stays while it is.
+    pub held: Memo<bool>,
     parts: PanelParts,
     shell: Shell,
 }
@@ -61,6 +82,11 @@ struct PanelParts {
     start_group: Row,
     end_group: Row,
     clock: Text,
+    date: Text,
+    long_date: Memo<String>,
+    short_date: Memo<String>,
+    long_date_metrics: Text,
+    short_date_metrics: Text,
     notification_icons: Rc<NotificationIcons>,
     tray: Rc<PanelTray>,
     do_not_disturb: Rc<Icon>,
@@ -78,6 +104,26 @@ fn locale_from_env() -> String {
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
         .unwrap_or_default()
+}
+
+/// The diagonal, in inches, above which the date stands right of the clock.
+pub const DATE_MIN_DIAGONAL: f64 = 10.0;
+
+/// Whether the panel shows the date right of the clock on a screen of these metrics: its physical diagonal is larger
+/// than [`DATE_MIN_DIAGONAL`], or its physical size is unknown (no plausible millimetre size and no diagonal given:
+/// `density::measure`'s `size_known`), which counts as large.
+pub fn shows_date(metrics: &Metrics) -> bool {
+    !metrics.size_known || metrics.diagonal > DATE_MIN_DIAGONAL
+}
+
+/// The date's text for the room it has: the long form where its advance width (`long_advance`) fits `room`, else the
+/// short form, as the shade toolbar picks.
+pub fn date_for_room(room: f64, long_advance: f64, long: &str, short: &str) -> String {
+    if room >= long_advance.ceil() {
+        long.to_owned()
+    } else {
+        short.to_owned()
+    }
 }
 
 impl Panel {
@@ -99,25 +145,32 @@ impl Panel {
             let (state, screen) = (shell.shell_state.clone(), screen_name.clone());
             Memo::new(move || state.shade_screen.with(|shade| *shade == screen))
         };
-        let pattern = clock_pattern(&locale_from_env());
+        let locale_pattern = clock_pattern(&locale_from_env());
         let clock_text = {
-            let clock = shell.services.clock.clone();
+            let (clock, gnome) = (shell.services.clock.clone(), shell.gnome_settings());
             Memo::new(move || {
                 let time = clock.time.get();
+                // GNOME's `clock-format` decides while it can be read, else the locale.
+                let pattern = pattern_for(gnome.clock_format(), &locale_pattern);
                 format_time(&pattern, time.hour, time.minute)
             })
         };
 
-        // The RowLayout: the start group at the left margin, the end group at the right one.
+        let gap = {
+            let profile = profile.clone();
+            Memo::new(move || profile.dp(6.0))
+        };
+        let show_date = {
+            let profile = profile.clone();
+            Memo::new(move || profile.metrics.with(shows_date))
+        };
+
+        // The start group after the clock and the date: the notification icons.
         let start_group = Row::new();
         item.add_child(&start_group);
         {
-            let profile = profile.clone();
-            start_group.spacing.bind(move || profile.dp(6.0) as f32);
-        }
-        {
-            let start_inset = start_inset.clone();
-            start_group.x.bind(move || start_inset.get() as f32);
+            let gap = gap.clone();
+            start_group.spacing.bind(move || gap.get() as f32);
         }
         {
             let (height, group) = (item.height.clone(), start_group.height.clone());
@@ -126,11 +179,16 @@ impl Panel {
                 .bind(move || (height.get() - group.get()) / 2.0);
         }
 
+        // The clock at the start inset.
         let clock = icon::text(shell);
-        start_group.add_child(&clock);
+        item.add_child(&clock);
+        {
+            let start_inset = start_inset.clone();
+            clock.x.bind(move || start_inset.get() as f32);
+        }
         clock
             .anchors()
-            .vertical_center(Some(start_group.vertical_center()));
+            .vertical_center(Some(item.vertical_center()));
         {
             let clock_text = clock_text.clone();
             clock.text.bind(move || clock_text.get());
@@ -147,8 +205,9 @@ impl Panel {
         }
         clock.font_weight.set(icon::MEDIUM);
 
-        // The notifications' app icons, in the room the start part leaves after the clock (making them makes the
-        // notification store, and with it the notification server's subscription, as the QML panel's loader does).
+        // The notifications' app icons, in the room after the clock and the date (bound below, with the date; making them
+        // makes the notification store, and with it the notification server's subscription, as the QML panel's loader
+        // does).
         let notification_icons =
             NotificationIcons::new(shell, profile.clone(), icon_size.get_untracked());
         start_group.add_child(&notification_icons.item);
@@ -159,21 +218,6 @@ impl Panel {
         {
             let icon_size = icon_size.clone();
             notification_icons.icon_size.bind(move || icon_size.get());
-        }
-        {
-            let (width, start_inset, clock_width, profile) = (
-                item.width.clone(),
-                start_inset.clone(),
-                clock.width.clone(),
-                profile.clone(),
-            );
-            notification_icons.max_width.bind(move || {
-                (f64::from(width.get()) * 0.75
-                    - start_inset.get()
-                    - f64::from(clock_width.get())
-                    - profile.dp(24.0))
-                .max(0.0)
-            });
         }
         {
             let clock_color = clock.color.clone();
@@ -297,15 +341,154 @@ impl Panel {
         }
         battery.item.rotation.set(90.0);
 
+        // The date, a gap right of the clock, on a screen larger than 10 inches or of unknown size: the shade
+        // toolbar's long form where it fits before the end group (less a gap), else its short form, elided if even
+        // that does not fit.
+        let date = shell.services.clock.date.clone();
+        let locale = locale_from_env();
+        let long_date = {
+            let (date, locale) = (date.clone(), locale.clone());
+            Memo::new(move || format_date_in(&locale, "dddd, d MMMM", &date.get()))
+        };
+        let short_date = {
+            let (date, locale) = (date.clone(), locale.clone());
+            Memo::new(move || format_date_in(&locale, "ddd, d MMM", &date.get()))
+        };
+        let date_text = icon::text(shell);
+        item.add_child(&date_text);
+        {
+            let theme = theme.clone();
+            date_text.color.bind(move || theme.surface_text.get());
+        }
+        {
+            let font_size = clock.font_size.clone();
+            date_text.font_size.bind(move || font_size.get());
+        }
+        date_text.font_weight.set(icon::MEDIUM);
+        date_text.elide.set(Elide::End);
+        // A TextMetrics: a hidden text in the date's font, its implicit width the long form's advance width.
+        let long_date_metrics = icon::text(shell);
+        item.add_child(&long_date_metrics);
+        long_date_metrics.visible.set(false);
+        {
+            let long_date = long_date.clone();
+            long_date_metrics.text.bind(move || long_date.get());
+        }
+        {
+            let font_size = date_text.font_size.clone();
+            long_date_metrics.font_size.bind(move || font_size.get());
+        }
+        long_date_metrics.font_weight.set(icon::MEDIUM);
+        // The same for the short form, which gives the date its width when the long one does not fit.
+        let short_date_metrics = icon::text(shell);
+        item.add_child(&short_date_metrics);
+        short_date_metrics.visible.set(false);
+        {
+            let short_date = short_date.clone();
+            short_date_metrics.text.bind(move || short_date.get());
+        }
+        {
+            let font_size = date_text.font_size.clone();
+            short_date_metrics.font_size.bind(move || font_size.get());
+        }
+        short_date_metrics.font_weight.set(icon::MEDIUM);
+        {
+            let (clock_x, clock_width, gap) = (clock.x.clone(), clock.width.clone(), gap.clone());
+            date_text
+                .x
+                .bind(move || (f64::from(clock_x.get() + clock_width.get()) + gap.get()) as f32);
+        }
+        // The room right of the clock, up to a gap before the end group.
+        let date_room = {
+            let (date_x, end_x, gap) = (date_text.x.clone(), end_group.x.clone(), gap.clone());
+            Memo::new(move || (f64::from(end_x.get() - date_x.get()) - gap.get()).max(0.0))
+        };
+        date_text
+            .anchors()
+            .vertical_center(Some(item.vertical_center()));
+        {
+            let (long_date, short_date, room, advance) = (
+                long_date.clone(),
+                short_date.clone(),
+                date_room.clone(),
+                long_date_metrics.implicit_width.clone(),
+            );
+            date_text.text.bind(move || {
+                date_for_room(
+                    room.get(),
+                    f64::from(advance.get()),
+                    &long_date.get(),
+                    &short_date.get(),
+                )
+            });
+        }
+        // As wide as the form it shows, elided where even the short form does not fit.
+        {
+            let (text, long_date, room, long_advance, short_advance) = (
+                date_text.text.clone(),
+                long_date.clone(),
+                date_room.clone(),
+                long_date_metrics.implicit_width.clone(),
+                short_date_metrics.implicit_width.clone(),
+            );
+            date_text.width.bind(move || {
+                let advance = if text.with(|text| *text == long_date.get()) {
+                    long_advance.get()
+                } else {
+                    short_advance.get()
+                };
+                f64::from(advance).ceil().min(room.get()) as f32
+            });
+        }
+        {
+            let (show_date, width) = (show_date.clone(), date_text.width.clone());
+            date_text
+                .visible
+                .bind(move || show_date.get() && width.get() > 0.0);
+        }
+        // The notification icons a gap after the date, or after the clock without one, up to a gap before the end group.
+        {
+            let (clock_x, clock_width, date_x, date_width, date_visible, gap) = (
+                clock.x.clone(),
+                clock.width.clone(),
+                date_text.x.clone(),
+                date_text.width.clone(),
+                date_text.visible.clone(),
+                gap.clone(),
+            );
+            start_group.x.bind(move || {
+                let end = if date_visible.get() {
+                    date_x.get() + date_width.get()
+                } else {
+                    clock_x.get() + clock_width.get()
+                };
+                (f64::from(end) + gap.get()) as f32
+            });
+        }
+        {
+            let (start_x, end_x, gap) = (start_group.x.clone(), end_group.x.clone(), gap.clone());
+            notification_icons
+                .max_width
+                .bind(move || (f64::from(end_x.get() - start_x.get()) - gap.get()).max(0.0));
+        }
+
         let hover = HoverHandler::new(&item);
         hover.cursor_shape.set(Some(CursorShape::Pointer));
         let tap = TapHandler::new(&item);
         // A finger or a pen dragging down: the shade on this screen follows it (ShadeControl), and settles open or
         // closed when it lets go, by the speed of its last moves; a cancelled touch closes it again (TouchDragHandler).
         // A mouse clicks instead (a drag is a touch's). While the shade is open here, the panel only takes clicks.
-        let drag = TouchDragHandler::new(&item, &shell.services.hyprland);
+        let drag = TouchDragHandler::new(&item, &shell.services.hyperwm);
         drag.drag.x_axis.update(|axis| axis.enabled = false);
 
+        let held = {
+            let (hovered, pressed, dragging) = (
+                hover.hovered.clone(),
+                tap.pressed.clone(),
+                drag.drag.active.clone(),
+            );
+            Memo::new(move || hovered.get() || pressed.get() || dragging.get())
+        };
         let panel = Rc::new(Panel {
             item,
             profile,
@@ -316,10 +499,18 @@ impl Panel {
             screen_name,
             shade_open,
             clock_text,
+            show_date,
+            gap,
+            held,
             parts: PanelParts {
                 start_group,
                 end_group,
                 clock,
+                date: date_text,
+                long_date,
+                short_date,
+                long_date_metrics,
+                short_date_metrics,
                 notification_icons,
                 tray,
                 do_not_disturb,
@@ -482,6 +673,16 @@ pub fn clock_pattern(locale: &str) -> String {
     }
 }
 
+/// The clock's pattern for GNOME's `clock-format` (docs/SETTINGS.md section 5.15): 24 hours `HH:mm`, 12 hours `h:mm ap`
+/// (`9:05 am`); `None` (the key cannot be read): the locale's pattern.
+pub fn pattern_for(format: Option<ClockFormat>, locale_pattern: &str) -> String {
+    match format {
+        Some(ClockFormat::H24) => "HH:mm".to_owned(),
+        Some(ClockFormat::H12) => "h:mm ap".to_owned(),
+        None => locale_pattern.to_owned(),
+    }
+}
+
 /// `Qt.formatTime` of a time of day with a filtered pattern, by Qt's rules for the characters the filter keeps:
 /// `H`/`HH` the hour 0-23 (unpadded/padded), `h`/`hh` the hour 1-12 when the pattern has an am/pm marker (`a` or `ap`,
 /// which become "am"/"pm") and 0-23 otherwise, `m`/`mm` the minutes, every other character (a lone `p`, `:`, spaces)
@@ -537,7 +738,7 @@ mod tests {
     use super::*;
     use crate::context::{HeadlessOptions, ShellContext};
     use crate::core::screen_profile::ScreenInfo;
-    use crate::services::clock::LocalTime;
+    use crate::services::clock::{LocalDate, LocalTime};
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
@@ -634,13 +835,29 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        let shell = ShellContext::headless(HeadlessOptions::default());
+        fixture_with(None, 1280.0, 720.0)
+    }
+
+    /// A panel across a fixed screen of `width` × `height` at scale 1; `diagonal` given through
+    /// `HYPER_SHELL_DISPLAYS` (`None`: the physical size is unknown, as on the rig's headless outputs).
+    fn fixture_with(diagonal: Option<f64>, width: f64, height: f64) -> Fixture {
+        let shell = ShellContext::headless(HeadlessOptions {
+            displays: diagonal
+                .map(|diagonal| format!(r#"{{"HEADLESS-1": {{"diagonal": {diagonal}}}}}"#)),
+            ..HeadlessOptions::default()
+        });
+        shell.services.clock.date.set(LocalDate {
+            year: 2026,
+            month: 12,
+            day: 24,
+            weekday: 4,
+        });
         let profile =
-            ScreenProfile::new(&shell, ScreenInfo::fixed("HEADLESS-1", 1280.0, 720.0, 1.0));
-        let window = HeadlessWindow::new(Size::new(1280.0, 720.0));
+            ScreenProfile::new(&shell, ScreenInfo::fixed("HEADLESS-1", width, height, 1.0));
+        let window = HeadlessWindow::new(Size::new(width as f32, height as f32));
         let panel = Panel::new(&shell, profile.clone());
         window.content_item().add_child(&panel.item);
-        panel.item.width.set(1280.0);
+        panel.item.width.set(width as f32);
         panel.item.height.set(profile.top_band.get() as f32);
         window.frame(ms(1000));
         Fixture {
@@ -651,8 +868,204 @@ mod tests {
     }
 
     #[test]
+    fn the_date_shows_above_ten_inches_and_for_an_unknown_size() {
+        let metrics = |diagonal: f64, size_known: bool| Metrics {
+            diagonal,
+            size_known,
+            ppi: 0.0,
+            px_per_mm: 0.0,
+            px_per_dp: 1.0,
+            device_px_per_dp: 1.0,
+            scale: 1.0,
+            width_dp: 0.0,
+            height_dp: 0.0,
+            smallest_dp: 0.0,
+            largest_dp: 0.0,
+        };
+        assert!(!shows_date(&metrics(6.1, true)));
+        assert!(!shows_date(&metrics(10.0, true)), "10 inches show no date");
+        assert!(shows_date(&metrics(10.1, true)));
+        assert!(shows_date(&metrics(13.3, true)));
+        // Unknown: density's assumed diagonal does not count.
+        assert!(shows_date(&metrics(6.1, false)));
+        assert_eq!(date_for_room(100.0, 99.2, "long", "short"), "long");
+        assert_eq!(date_for_room(99.5, 99.2, "long", "short"), "short");
+    }
+
+    #[test]
+    fn a_phone_screen_shows_no_date() {
+        let f = fixture_with(Some(6.1), 1280.0, 720.0);
+        assert!(f.panel.profile.metrics.get().size_known);
+        assert!(!f.panel.show_date.get());
+        assert!(!f.panel.parts.date.visible.get());
+        // A 10-inch tablet neither.
+        let f = fixture_with(Some(10.0), 1280.0, 800.0);
+        assert!(!f.panel.show_date.get());
+        assert!(!f.panel.parts.date.visible.get());
+    }
+
+    /// The width the tests give a text: headless windows have no fonts (text shapes to nothing), so the widths the
+    /// layout depends on are set as a font would make them.
+    const CLOCK_WIDTH: f32 = 37.0;
+    const LONG_DATE_WIDTH: f32 = 141.3;
+    const SHORT_DATE_WIDTH: f32 = 88.6;
+
+    fn assert_date_right_of_the_clock(f: &Fixture) {
+        let parts = &f.panel.parts;
+        parts.clock.width.set(CLOCK_WIDTH);
+        parts.long_date_metrics.implicit_width.set(LONG_DATE_WIDTH);
+        assert!(f.panel.show_date.get());
+        assert!(parts.date.visible.get());
+        // A gap right of the clock, the long form where it fits before the end group.
+        let clock_end = f64::from(parts.clock.x.get() + parts.clock.width.get());
+        assert!(
+            (f64::from(parts.date.x.get()) - (clock_end + f.panel.gap.get())).abs() < 1e-3,
+            "the date at {}, the clock ends at {clock_end}",
+            parts.date.x.get()
+        );
+        assert_eq!(
+            parts.long_date.get(),
+            format_date_in(
+                &locale_from_env(),
+                "dddd, d MMMM",
+                &f.shell.services.clock.date.get()
+            )
+        );
+        assert_eq!(
+            parts.short_date.get(),
+            format_date_in(
+                &locale_from_env(),
+                "ddd, d MMM",
+                &f.shell.services.clock.date.get()
+            )
+        );
+        // As wide as the long form, then the notification icons a gap after it.
+        assert_eq!(
+            f64::from(parts.date.width.get()),
+            f64::from(LONG_DATE_WIDTH).ceil()
+        );
+        assert_eq!(parts.date.text.get(), parts.long_date.get());
+        let room_end = f64::from(parts.end_group.x.get()) - f.panel.gap.get();
+        assert!(f64::from(parts.date.x.get() + parts.date.width.get()) <= room_end + 1e-3);
+        let date_end = f64::from(parts.date.x.get() + parts.date.width.get());
+        assert!(
+            (f64::from(parts.start_group.x.get()) - (date_end + f.panel.gap.get())).abs() < 1e-3
+        );
+        assert_eq!(parts.date.font_size.get(), parts.clock.font_size.get());
+        assert_eq!(parts.date.color.get(), parts.clock.color.get());
+    }
+
+    #[test]
+    fn a_large_screen_shows_the_date_right_of_the_clock() {
+        let f = fixture_with(Some(13.3), 1280.0, 800.0);
+        assert!(f.panel.profile.metrics.get().size_known);
+        assert_date_right_of_the_clock(&f);
+    }
+
+    #[test]
+    fn a_screen_of_unknown_size_shows_the_date() {
+        let f = fixture();
+        assert!(!f.panel.profile.metrics.get().size_known);
+        assert_date_right_of_the_clock(&f);
+    }
+
+    #[test]
+    fn the_date_falls_back_to_the_short_form_where_the_long_one_does_not_fit() {
+        let f = fixture();
+        let parts = &f.panel.parts;
+        parts.clock.width.set(CLOCK_WIDTH);
+        parts.long_date_metrics.implicit_width.set(LONG_DATE_WIDTH);
+        parts
+            .short_date_metrics
+            .implicit_width
+            .set(SHORT_DATE_WIDTH);
+        assert_eq!(parts.date.text.get(), parts.long_date.get());
+        // Narrow the panel until the room right of the clock is less than the long form.
+        let long = f64::from(LONG_DATE_WIDTH).ceil();
+        let mut width = 1280.0f32;
+        while f64::from(parts.date.width.get()) >= long {
+            width -= 10.0;
+            f.panel.item.width.set(width);
+        }
+        assert!(parts.date.width.get() > 0.0, "at {width}");
+        assert_eq!(parts.date.text.get(), parts.short_date.get());
+        // As wide as the short form while it fits.
+        assert_eq!(
+            f64::from(parts.date.width.get()),
+            f64::from(SHORT_DATE_WIDTH).ceil()
+        );
+        assert!(parts.date.visible.get());
+        // No room at all: no date.
+        while parts.date.width.get() > 0.0 {
+            width -= 10.0;
+            f.panel.item.width.set(width);
+        }
+        assert!(!parts.date.visible.get(), "no room, no date (at {width})");
+    }
+
+    #[test]
+    fn the_clock_stands_at_the_start_inset_whatever_the_groups_hold() {
+        for (diagonal, width, height) in [
+            (None, 1280.0, 720.0),
+            (Some(6.1), 1280.0, 720.0),
+            (Some(13.3), 1280.0, 800.0),
+            (None, 1281.0, 720.0),
+        ] {
+            let f = fixture_with(diagonal, width, height);
+            for clock_width in [CLOCK_WIDTH, CLOCK_WIDTH + 1.0, 52.6] {
+                f.panel.parts.clock.width.set(clock_width);
+                assert_eq!(
+                    f64::from(f.panel.parts.clock.x.get()),
+                    f.panel.start_inset.get(),
+                    "{diagonal:?} {width}: the clock {clock_width} wide"
+                );
+            }
+            // A laptop battery and do-not-disturb at the end leave it where it is.
+            let battery = &f.shell.services.battery;
+            battery.is_laptop_battery.set(true);
+            battery.percentage.set(0.5);
+            f.shell.settings.do_not_disturb.set(true);
+            f.window.frame(ms(1016));
+            assert_eq!(
+                f64::from(f.panel.parts.clock.x.get()),
+                f.panel.start_inset.get()
+            );
+            // Vertically centred in the band.
+            let clock = &f.panel.parts.clock;
+            let middle = f64::from(clock.y.get() + clock.height.get() / 2.0);
+            assert!((middle - f64::from(f.panel.item.height.get()) / 2.0).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn the_notification_icons_follow_the_clock_or_the_date() {
+        for (diagonal, width) in [(Some(6.1), 400.0), (None, 1280.0), (Some(13.3), 1920.0)] {
+            let f = fixture_with(diagonal, width, 720.0);
+            let parts = &f.panel.parts;
+            parts.clock.width.set(CLOCK_WIDTH);
+            parts.long_date_metrics.implicit_width.set(LONG_DATE_WIDTH);
+            let gap = f.panel.gap.get();
+            // A gap after the date where it shows, else after the clock.
+            let before = if parts.date.visible.get() {
+                f64::from(parts.date.x.get() + parts.date.width.get())
+            } else {
+                f64::from(parts.clock.x.get() + parts.clock.width.get())
+            };
+            let icons_x = f64::from(parts.start_group.x.get());
+            assert!(
+                (icons_x - (before + gap)).abs() < 1e-3,
+                "{width}: the icons start at {icons_x}, what stands before them ends at {before}"
+            );
+            // Up to a gap before the end group.
+            let room_end = f64::from(parts.end_group.x.get()) - gap;
+            assert!((icons_x + parts.notification_icons.max_width.get() - room_end).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn the_clock_renders_at_a_whole_pixel_size() {
-        // The rig's scale 1.5 output: 0.667 px/dp, the clock's dp(14) is 9.33 px; QML's int `font.pixelSize` makes it 9.
+        // The rig's scale 1.5 output: 0.667 px/dp, the clock's dp(14) is 9.33 px; QML's int `font.pixelSize` makes
+        // it 9.
         let shell = ShellContext::headless(HeadlessOptions::default());
         let profile =
             ScreenProfile::new(&shell, ScreenInfo::fixed("HEADLESS-1", 1280.0, 720.0, 1.5));
@@ -671,7 +1084,13 @@ mod tests {
         let profile = &f.panel.profile;
         assert_eq!(f.panel.icon_size.get(), profile.dp(17.0));
         assert_eq!(f.panel.text_size.get(), profile.dp(14.0));
-        assert_eq!(f.panel.parts.start_group.x.get(), 5.0);
+        // The clock at the start inset, the start group a gap after the clock (headless texts are 0 wide, the date
+        // with them).
+        assert_eq!(f.panel.parts.clock.x.get(), 5.0);
+        assert_eq!(
+            f64::from(f.panel.parts.start_group.x.get()),
+            5.0 + profile.dp(6.0)
+        );
         assert_eq!(
             f.panel.parts.start_group.spacing.get() as f64,
             profile.dp(6.0)
@@ -715,17 +1134,17 @@ mod tests {
         let f = fixture();
         let profile = &f.panel.profile;
         let parts = &f.panel.parts;
-        // The icons after the clock in the start group, the tray first in the end group (Panel.qml).
+        // Only the icons in the start group, the tray first in the end group (Panel.qml).
         let start: Vec<_> = parts.start_group.children();
-        assert_eq!(start.len(), 2);
-        assert!(start[0] == parts.clock.item);
-        assert!(start[1] == parts.notification_icons.item);
+        assert_eq!(start.len(), 1);
+        assert!(start[0] == parts.notification_icons.item);
         let end: Vec<_> = parts.end_group.children();
         assert!(end[0] == parts.tray.item);
         assert!(end[1] == parts.do_not_disturb.item);
-        // maxWidth: max(0, width × 0.75 − startInset − clock width − dp(24)); the clock's colour.
-        let expected =
-            (1280.0 * 0.75 - 5.0 - f64::from(parts.clock.width.get()) - profile.dp(24.0)).max(0.0);
+        // maxWidth: the room from the start group to dp(6) before the end group; the clock's colour.
+        let expected = (f64::from(parts.end_group.x.get() - parts.start_group.x.get())
+            - profile.dp(6.0))
+        .max(0.0);
         assert!((parts.notification_icons.max_width.get() - expected).abs() < 1e-6);
         assert_eq!(parts.notification_icons.icon_size.get(), profile.dp(17.0));
         assert_eq!(
@@ -733,8 +1152,9 @@ mod tests {
             parts.clock.color.get()
         );
         f.panel.item.width.set(400.0);
-        let expected =
-            (400.0 * 0.75 - 5.0 - f64::from(parts.clock.width.get()) - profile.dp(24.0)).max(0.0);
+        let expected = (f64::from(parts.end_group.x.get() - parts.start_group.x.get())
+            - profile.dp(6.0))
+        .max(0.0);
         assert!((parts.notification_icons.max_width.get() - expected).abs() < 1e-6);
         // The tray: width × 0.2, the icon size, surfaceText.
         assert_eq!(parts.tray.max_width.get(), 400.0 * 0.2);

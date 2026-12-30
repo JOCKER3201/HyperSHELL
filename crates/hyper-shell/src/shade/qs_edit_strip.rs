@@ -80,7 +80,7 @@ impl QsEditStrip {
         plain.anchors().fill(Some(&item));
         plain
             .radius
-            .bind(cloned!(profile => move || profile.dp(28.0) as f32));
+            .bind(cloned!(profile => move || profile.surface_radius(28.0) as f32));
         plain
             .color
             .bind(cloned!(theme => move || theme.surface_container_high.get()));
@@ -95,7 +95,7 @@ impl QsEditStrip {
         trash.anchors().fill(Some(&item));
         trash
             .radius
-            .bind(cloned!(profile => move || profile.dp(28.0) as f32));
+            .bind(cloned!(profile => move || profile.surface_radius(28.0) as f32));
         trash
             .opacity
             .bind(cloned!(trash_shown => move || if trash_shown.get() { 1.0 } else { 0.0 }));
@@ -187,8 +187,10 @@ impl QsEditStrip {
         reset.add_child(&reset_background);
         reset_background.anchors().fill(Some(&reset));
         {
-            let height = reset_background.height.clone();
-            reset_background.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (reset_background.height.clone(), profile.clone());
+            reset_background
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         reset_background
             .color
@@ -203,8 +205,10 @@ impl QsEditStrip {
         reset.add_child(&reset_layer);
         reset_layer.anchors().fill(Some(&reset));
         {
-            let height = reset_layer.height.clone();
-            reset_layer.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (reset_layer.height.clone(), profile.clone());
+            reset_layer
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         reset_layer
             .color
@@ -217,8 +221,10 @@ impl QsEditStrip {
             margins.bind(move || -profile.dp(3.0) as f32);
         }
         {
-            let height = reset_ring.height.clone();
-            reset_ring.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (reset_ring.height.clone(), profile.clone());
+            reset_ring
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         reset_ring.color.set(Color::TRANSPARENT);
         reset_ring

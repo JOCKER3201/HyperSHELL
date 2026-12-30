@@ -1,51 +1,42 @@
-// hyper-shell, no QML counterpart: the command line of hyper-settings (docs/SETTINGS.md section 3).
+// hyper-shell, no QML counterpart: the `hyper-settings` program's command line (docs/SETTINGS.md section 12.2): it
+// opens the settings application on a target with a search (forwarded to the running instance when there is one),
+// lists the designed pages without a window, or calls the running instance's IPC.
 //
 // Owner: settings-core.
 
 use std::process::ExitCode;
 
-/// The usage text, printed for `--help` and `-h` on stdout and after a usage error on stderr.
+/// The usage text (`--help`).
 pub const USAGE: &str = "\
-Usage: hyper-settings [PAGE | KEY] [--search TEXT]
+Usage: hyper-settings [TARGET] [--search TEXT]
        hyper-settings --pages
-       hyper-settings ipc [call] settings FUNCTION [ARGS...]
-       hyper-settings ipc show
+       hyper-settings ipc show | ipc settings FUNCTION [ARGUMENTS...]
+       hyper-settings --help | --version
 
-HyperDE's settings: the shell's (org.hyperde.shell) and the compositor's
-(org.hyperde.hyperwm), on designed pages and on the Advanced page.
+Opens HyperDE's settings application, or the window of the one already running. TARGET
+is a category, a page, a row or a key path (for example network/wifi or
+/org/hyperde/shell/dark-mode).
 
-Arguments:
-  PAGE            the page to open, e.g. compositor/decoration
-  KEY             a key's dconf path, e.g. /org/hyperde/hyperwm/general/border-size:
-                  the page that shows it, scrolled to its row
-  --search TEXT   open with TEXT in the search field
-  --pages         print the id and title of every page shown, one per line
-  -h, --help      print this text
-  --version       print the version
-
-When hyper-settings already runs, PAGE, KEY or the search open in its window.
+Options:
+  --search TEXT   put TEXT into the settings' search field
+  --pages         list the designed pages (id and title) and exit
+  ipc ...         call the running settings application's IPC (for example
+                  `ipc settings current`) and exit
+  -h, --help      show this help and exit
+  --version       show the version and exit
 ";
 
-/// The version line (`--version`).
-pub const VERSION_LINE: &str = "hyper-settings 0.0.1";
-
-/// What to open in the window.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct OpenRequest {
-    /// A page id or a key's dconf path; `None`: the start (the navigation list).
-    pub target: Option<String>,
-    /// The text for the search field.
-    pub search: Option<String>,
-}
-
-/// A parsed command line.
+/// What the command line asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Run (or forward to the running instance) and open the request.
-    Open(OpenRequest),
+    /// Open the window (on the target, with the search text).
+    Open {
+        target: Option<String>,
+        search: Option<String>,
+    },
     /// `--pages`.
-    ListPages,
-    /// `ipc ...`: the arguments after `ipc`, for `hypertk::ipc::run_cli`.
+    Pages,
+    /// `ipc WORDS...`: the words after `ipc`.
     Ipc(Vec<String>),
     /// `--help`, `-h`.
     Help,
@@ -53,69 +44,87 @@ pub enum Command {
     Version,
 }
 
-/// A usage error: the message printed before the usage on stderr (exit status 2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UsageError(pub String);
-
-/// Parses the arguments after the program name (section 3).
-pub fn parse(args: &[String]) -> Result<Command, UsageError> {
+/// Parses the arguments after the program name. Errors are the messages of section 12.2: `unknown option ARG`,
+/// `--search requires a value`, `too many arguments`.
+pub fn parse_args(args: &[String]) -> Result<Command, String> {
     if args.first().is_some_and(|first| first == "ipc") {
         return Ok(Command::Ipc(args[1..].to_vec()));
     }
-    let mut request = OpenRequest::default();
-    let mut pages = false;
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
+    let mut target: Option<String> = None;
+    let mut search: Option<String> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--help" | "-h" => return Ok(Command::Help),
+            "-h" | "--help" => return Ok(Command::Help),
             "--version" => return Ok(Command::Version),
-            "--pages" => pages = true,
-            "--search" => match rest.next() {
-                Some(text) => request.search = Some(text.clone()),
-                None => return Err(UsageError("--search requires a value".to_owned())),
+            "--pages" => return Ok(Command::Pages),
+            "--search" => match iter.next() {
+                Some(text) => search = Some(text.clone()),
+                None => return Err("--search requires a value".to_owned()),
             },
             other if other.starts_with("--search=") => {
-                request.search = Some(other["--search=".len()..].to_owned());
+                search = Some(other["--search=".len()..].to_owned());
             }
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(UsageError(format!("unknown option {other}")));
+            other if other.starts_with('-') && other.len() > 1 && !other.starts_with("-/") => {
+                return Err(format!("unknown option {other}"));
             }
             other => {
-                if request.target.is_some() {
-                    return Err(UsageError("too many arguments".to_owned()));
+                if target.is_some() {
+                    return Err("too many arguments".to_owned());
                 }
-                request.target = Some(other.to_owned());
+                target = Some(other.to_owned());
             }
         }
     }
-    if pages {
-        return Ok(Command::ListPages);
-    }
-    Ok(Command::Open(request))
+    Ok(Command::Open { target, search })
 }
 
-/// The program: parse, then help, version, `--pages`, IPC or `app::run`; exit statuses of section 3.
+/// `hyper-settings ipc WORDS`: HyperTK's IPC command line against the running instance. When no instance has its
+/// socket (the usual case: the application is not running), says so instead of the bare I/O error; without words the
+/// IPC usage is printed (exit 2) whether or not an instance runs.
+fn ipc(words: &[String]) -> ExitCode {
+    let name = crate::app::APP_IPC_NAME;
+    let no_instance = hypertk::ipc::socket_path(name).is_some_and(|socket| !socket.exists());
+    if no_instance && !words.is_empty() {
+        eprintln!(
+            "hyper-settings: no settings application is running (start it with `hyper-settings`)"
+        );
+        return ExitCode::FAILURE;
+    }
+    hypertk::ipc::run_cli(name, words)
+}
+
+/// The program: parses the process's arguments and runs the command (exit codes of section 12.2).
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let spec = std::env::var("HYPERTK_LOG").unwrap_or_else(|_| "warn".to_owned());
-    let _ = hypertk::core::log::init_with(&spec);
-    match parse(&args) {
-        Err(UsageError(message)) => {
-            eprintln!("hyper-settings: {message}");
-            eprint!("{USAGE}");
-            ExitCode::from(2)
-        }
+    match parse_args(&args) {
         Ok(Command::Help) => {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
         Ok(Command::Version) => {
-            println!("{VERSION_LINE}");
+            println!("hyper-settings {}", crate::VERSION);
             ExitCode::SUCCESS
         }
-        Ok(Command::ListPages) => crate::app::list_pages(),
-        Ok(Command::Ipc(rest)) => hypertk::ipc::run_cli(crate::app::IPC_NAME, &rest),
-        Ok(Command::Open(request)) => crate::app::run(&request),
+        Ok(Command::Pages) => {
+            for (id, title) in crate::registry::page_list_from_env() {
+                println!("{id}\t{title}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Ipc(words)) => ipc(&words),
+        Ok(Command::Open { target, search }) => {
+            // The caller's activation token (from the program that started this one), raising the window.
+            let token = std::env::var("XDG_ACTIVATION_TOKEN")
+                .ok()
+                .filter(|token| !token.is_empty());
+            crate::app::run(target, search, token)
+        }
+        Err(message) => {
+            eprintln!("hyper-settings: {message}");
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -123,53 +132,59 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn args(words: &[&str]) -> Vec<String> {
-        words.iter().map(|word| (*word).to_owned()).collect()
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
     #[test]
-    fn the_command_line_parses_as_section_3_says() {
-        assert_eq!(parse(&args(&[])), Ok(Command::Open(OpenRequest::default())));
+    fn arguments_parse_as_section_12_2_says() {
         assert_eq!(
-            parse(&args(&[
-                "compositor/gaps",
-                "--search",
-                "a",
-                "--search",
-                "border"
-            ])),
-            Ok(Command::Open(OpenRequest {
-                target: Some("compositor/gaps".into()),
-                search: Some("border".into()),
-            }))
+            parse_args(&args(&[])),
+            Ok(Command::Open {
+                target: None,
+                search: None
+            })
         );
         assert_eq!(
-            parse(&args(&["/org/hyperde/hyperwm/general/border-size"])),
-            Ok(Command::Open(OpenRequest {
-                target: Some("/org/hyperde/hyperwm/general/border-size".into()),
-                search: None,
-            }))
-        );
-        assert_eq!(parse(&args(&["--pages"])), Ok(Command::ListPages));
-        assert_eq!(parse(&args(&["-h"])), Ok(Command::Help));
-        assert_eq!(parse(&args(&["x", "--help"])), Ok(Command::Help));
-        assert_eq!(parse(&args(&["--version"])), Ok(Command::Version));
-        assert_eq!(
-            parse(&args(&["ipc", "call", "settings", "current"])),
-            Ok(Command::Ipc(args(&["call", "settings", "current"])))
+            parse_args(&args(&["network/wifi", "--search", "proxy"])),
+            Ok(Command::Open {
+                target: Some("network/wifi".into()),
+                search: Some("proxy".into())
+            })
         );
         assert_eq!(
-            parse(&args(&["--bogus"])),
-            Err(UsageError("unknown option --bogus".into()))
+            parse_args(&args(&["/org/hyperde/shell/dark-mode"])),
+            Ok(Command::Open {
+                target: Some("/org/hyperde/shell/dark-mode".into()),
+                search: None
+            })
         );
         assert_eq!(
-            parse(&args(&["--search"])),
-            Err(UsageError("--search requires a value".into()))
+            parse_args(&args(&["--search=dark"])),
+            Ok(Command::Open {
+                target: None,
+                search: Some("dark".into())
+            })
+        );
+        assert_eq!(parse_args(&args(&["-h"])), Ok(Command::Help));
+        assert_eq!(parse_args(&args(&["--version"])), Ok(Command::Version));
+        assert_eq!(parse_args(&args(&["--pages"])), Ok(Command::Pages));
+        assert_eq!(
+            parse_args(&args(&["ipc", "settings", "current"])),
+            Ok(Command::Ipc(args(&["settings", "current"])))
+        );
+        assert_eq!(parse_args(&args(&["ipc"])), Ok(Command::Ipc(Vec::new())));
+        assert_eq!(
+            parse_args(&args(&["--bogus"])),
+            Err("unknown option --bogus".into())
         );
         assert_eq!(
-            parse(&args(&["a", "b"])),
-            Err(UsageError("too many arguments".into()))
+            parse_args(&args(&["--search"])),
+            Err("--search requires a value".into())
         );
-        assert_eq!(VERSION_LINE, "hyper-settings 0.0.1");
+        assert_eq!(
+            parse_args(&args(&["a", "b"])),
+            Err("too many arguments".into())
+        );
     }
 }

@@ -142,13 +142,13 @@ fn a_tap_types_its_key_and_previews_it() {
 }
 
 #[test]
-fn every_finger_press_cancels_hyprlands_long_press() {
+fn every_finger_press_cancels_hyperwms_long_press() {
     let f = fixture();
     f.tap("1", "alphabet", "q");
     f.panel.play_press(10.0, 10.0);
     f.panel.play_cancel();
     assert_eq!(
-        f.shell.services.hyprland.dispatched(),
+        f.shell.services.hyperwm.dispatched(),
         vec![
             CANCEL_LONG_PRESS_DISPATCH.to_owned(),
             CANCEL_LONG_PRESS_DISPATCH.to_owned()
@@ -173,6 +173,43 @@ fn keys_without_preview_show_none() {
     f.panel.finger_pressed("1", x, y);
     assert!(!f.panel.preview.shown.get());
     f.panel.finger_released("1", x, y);
+}
+
+#[test]
+fn a_finger_swiping_along_the_space_bar_moves_the_cursor() {
+    let f = fixture();
+    let (start, step) = (
+        f.panel.space_swipe_start_px.get(),
+        f.panel.space_swipe_step_px.get(),
+    );
+    let (x, y) = f.center("alphabet", "space");
+    // Less than the start: still the space when the finger lifts.
+    f.panel.finger_pressed("1", x, y);
+    f.panel.finger_moved("1", x + start - 1.0, y);
+    assert!(f.taken().is_empty());
+    f.panel.finger_released("1", x + start - 1.0, y);
+    assert_eq!(f.taken(), vec![text(" ")]);
+
+    // Past the start: the space bar lets go and the cursor moves a step per `step` of the way, from where the finger
+    // went down; no space when it lifts.
+    f.panel.finger_pressed("1", x, y);
+    f.panel.finger_moved("1", x + start, y);
+    assert_eq!(f.taken(), vec![KeyAction::key("Right")]);
+    assert!(
+        f.panel.pressed_keys.get().is_empty(),
+        "the space bar let go"
+    );
+    f.panel.finger_moved("1", x + start + 2.0 * step, y);
+    assert_eq!(f.taken(), vec![KeyAction::key("Right"); 2]);
+    // Back left of where it went down: four steps from the three taken.
+    f.panel.finger_moved("1", x - 1.5 * step, y);
+    assert_eq!(f.taken(), vec![KeyAction::key("Left"); 4]);
+    f.panel.finger_released("1", x - 1.5 * step, y);
+    assert!(f.taken().is_empty(), "no space after a swipe");
+
+    // The next tap types its space again.
+    f.tap("1", "alphabet", "space");
+    assert_eq!(f.taken(), vec![text(" ")]);
 }
 
 #[test]

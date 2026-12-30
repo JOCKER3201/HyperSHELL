@@ -170,8 +170,10 @@ impl ScrollThumb {
             thumb_y(range.get(), ratio, position) as f32
         }));
         {
-            let width = thumb.width.clone();
-            thumb.radius.bind(move || width.get() / 2.0);
+            let (width, profile) = (thumb.width.clone(), profile.clone());
+            thumb
+                .radius
+                .bind(move || profile.pill(f64::from(width.get())) as f32);
         }
         thumb.color.bind(cloned!(theme, pressed => move || {
             if pressed.get() {

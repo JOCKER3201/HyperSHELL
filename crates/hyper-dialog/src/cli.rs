@@ -1,7 +1,7 @@
-// hyper-shell, no QML counterpart: hyper-dialog's command line, written from Hyprland 0.57.2's calls
-// (src/helpers/AsyncDialogBox.cpp: `--title`, `--text`, `--buttons "a;b;c"`, the answer read from stdout) and the
-// installed hyprland-qtutils `hyprland-dialog`'s behaviour (`--apptitle`, `invalid arg X`, `--X requires a
-// parameter`, exit status 1, nothing on stdout).
+// hyper-shell, no QML counterpart: hyper-dialog's command line, written from HyperWM's calls
+// (crates/compositor/src/helpers/async_dialog_box.rs: `--title`, `--text`, `--buttons "a;b;c"`, the answer read from
+// stdout) and hyper-dialog's own contract for the rest (`--apptitle`, `invalid arg X`, `--X requires a parameter`,
+// exit status 1, nothing on stdout; docs/DIALOG.md section 4).
 //
 // Owner: app-dialog.
 
@@ -18,8 +18,8 @@ pub const USAGE: &str = "\
 Usage: hyper-dialog [--title TITLE] [--text TEXT] [--buttons \"A;B;C\"] [--apptitle NAME]
 
 Asks a question in a dialog window and prints the label of the button the
-user chose, followed by a newline, on stdout. Hyprland runs it as
-hyprland-dialog.
+user chose, followed by a newline, on stdout. HyperWM runs it as
+hyperwm-dialog.
 
 Options:
   --title TITLE      the dialog's heading
@@ -83,7 +83,7 @@ pub fn parse(args: &[String]) -> Result<Command, ArgError> {
             "-h" | "--help" => return Ok(Command::Help),
             "--version" => return Ok(Command::Version),
             "--title" | "--text" | "--buttons" | "--apptitle" => {
-                // The value is the next argument whatever it looks like, as hyprland-qtutils reads it.
+                // The value is the next argument whatever it looks like (docs/DIALOG.md section 4).
                 let value = iter
                     .next()
                     .ok_or_else(|| ArgError(format!("{arg} requires a parameter")))?;
@@ -171,13 +171,13 @@ mod tests {
         argv(labels)
     }
 
-    // The argument vectors below are what Hyprland 0.57.2 passes: `CAsyncDialogBox::open`
-    // (src/helpers/AsyncDialogBox.cpp) runs `hyprland-dialog --title T --text D --buttons "B1;B2"` with the texts
-    // of src/i18n/Engine.cpp (en_US).
+    // The argument vectors below are what HyperWM passes: `AsyncDialogBox::open`
+    // (crates/compositor/src/helpers/async_dialog_box.rs) runs `hyperwm-dialog --title T --text D --buttons "B1;B2"`
+    // with the texts of crates/compositor/src/i18n/engine.rs (en_US).
 
     #[test]
-    fn the_anr_dialog_of_hyprland() {
-        // src/managers/ANRManager.cpp: the options Terminate and Wait; the content with the title and the class.
+    fn the_anr_dialog_of_hyperwm() {
+        // managers/anr_manager.rs: the options Terminate and Wait; the content with the title and the class.
         let text = "An application Editor - org.example.Editor is not responding.\nWhat do you want to do with it?";
         let args = dialog(&[
             "--title",
@@ -200,11 +200,11 @@ mod tests {
     }
 
     #[test]
-    fn the_permission_dialogs_of_hyprland() {
-        // src/managers/permissions/DynamicPermissionManager.cpp: a known binary gets the hint and three buttons,
+    fn the_permission_dialogs_of_hyperwm() {
+        // managers/permissions/dynamic_permission_manager.rs: a known binary gets the hint and three buttons,
         // anything else two.
         let description = "An application <b>obs</b> is trying to capture your screen.\n\nDo you want to allow it to?\
-            <br/><br/><i>Hint: you can set persistent rules for these in the Hyprland config file.</i>";
+            <br/><br/><i>Hint: you can set persistent rules for these in the HyperWM config file.</i>";
         let args = dialog(&[
             "--title",
             "Permission request",
@@ -230,13 +230,15 @@ mod tests {
     }
 
     #[test]
-    fn the_safe_mode_dialog_of_hyprland() {
-        // Compositor.cpp openSafeModeBox: three buttons.
+    fn the_safe_mode_dialog_of_hyperwm() {
+        // compositor.rs open_safe_mode_box: the four-line description and three buttons.
+        let text = "HyperWM has been launched in safe mode, which means your last session crashed.\nSafe mode prevents your config from being loaded. You can troubleshoot in this environment, or load your config with the button below.\nDefault keybinds apply: SUPER+Q for kitty, SUPER+R for a basic runner, SUPER+M to exit.\nRestarting HyperWM will launch in normal mode again.";
+        assert_eq!(text.lines().count(), 4);
         let args = dialog(&[
             "--title",
             "Safe Mode",
             "--text",
-            "Hyprland has been launched in safe mode, which means your last session crashed.\nRestarting Hyprland will launch in normal mode again.",
+            text,
             "--buttons",
             "Load config;Open crash report directory;Ok, close this",
         ]);
@@ -248,6 +250,16 @@ mod tests {
                 "Ok, close this"
             ])
         );
+        assert_eq!(args.text, text);
+    }
+
+    #[test]
+    fn the_app_id_is_the_program_hyperwm_looks_for() {
+        // `NotifNoDialogHelper` in en_US (i18n/engine.rs), HyperWM's notification when no `hyperwm-dialog` is on its
+        // PATH (compositor.rs): the name a link to this program is installed under, and the window's app id.
+        let missing = "Your system does not have hyperwm-dialog installed. This is a runtime dependency for some dialogs. Consider installing it.";
+        assert!(missing.contains(&format!(" {} ", crate::dialog::APP_ID)));
+        assert_eq!(crate::dialog::APP_ID, "hyperwm-dialog");
     }
 
     #[test]
@@ -322,15 +334,15 @@ mod tests {
 
     #[test]
     fn a_value_is_the_next_argument_whatever_it_looks_like() {
-        // hyprland-qtutils reads the argument after an option as its value.
+        // The argument after an option is its value (docs/DIALOG.md section 4).
         let args = dialog(&["--title", "--text", "--text", "--help"]);
         assert_eq!(args.title, "--text");
         assert_eq!(args.text, "--help");
     }
 
     #[test]
-    fn what_hyprland_qtutils_refuses_is_refused() {
-        // Observed with the installed hyprland-dialog 0.1.5: `invalid arg ARG` and `--X requires a parameter` on
+    fn the_unknown_and_incomplete_arguments_are_refused() {
+        // hyper-dialog's contract (docs/DIALOG.md section 4): `invalid arg ARG` and `--X requires a parameter` on
         // stderr, exit status 1 (`main` maps an error to that).
         assert_eq!(error(&["--bogus"]), "invalid arg --bogus");
         assert_eq!(error(&["stray"]), "invalid arg stray");

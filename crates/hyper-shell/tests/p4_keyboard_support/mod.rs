@@ -4,7 +4,7 @@
 // keyboard focus (`enter`) with a content type and surrounding text, and records what the input method and the
 // virtual keyboard send it (`commit_string`, `delete_surrounding_text`, `done`, and its key events); the shell started
 // for the keyboard (tablet mode, the rig's two outputs with their diagonals, the dev functions); the keyboard's IPC
-// state; Hyprland's dispatches that move and focus the client.
+// state; HyperWM's dispatches that move and focus the client.
 //
 // The text input follows the protocol text of text-input-unstable-v3.xml (the client's double-buffered state: enable,
 // set_content_type, set_surrounding_text, set_text_change_cause, applied by commit; `done` applies what the input
@@ -16,8 +16,9 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use hypertk::core::geom::{Color, Size};
@@ -32,13 +33,16 @@ use serde_json::Value;
 
 use crate::common;
 
-/// The rig's outputs (`cargo xtask rig`): 1280×720@1 and 1920×1080@1.5.
+/// The rig's outputs (tests/common's default outputs): 1280×720@1 and 1920×1080@1.5.
 pub const PHONE: &str = "HTK-1";
 pub const LAPTOP: &str = "HTK-2";
 /// The input devices the shell is told it has: a convertible in tablet mode, so that the keyboards show.
 pub const INPUT: &str = r#"{"touch":true,"pointer":false,"keyboard":true,"tabletMode":true}"#;
 /// The diagonals that choose the keyboards' style and place (docs/SHELL-P4.md, "Tests").
 pub const DISPLAYS: &str = r#"{"HTK-1":{"diagonal":6.5},"HTK-2":{"diagonal":13.3}}"#;
+/// The shell's log filter: the input method's `TextInputChanged` lines at debug level, so that a missing keyboard is
+/// told apart from a missing event ([`wait_for_state`]).
+pub const LOG_FILTER: &str = "info,hyper_shell::services::input_method=debug";
 /// text-input-v3's content hint "multiline" and purposes "normal" and "email".
 pub const HINT_MULTILINE: u32 = 0x200;
 pub const PURPOSE_NORMAL: u32 = 0;
@@ -51,6 +55,10 @@ pub enum TextEvent {
     Enter,
     /// `leave`.
     Leave,
+    /// `wl_keyboard.enter` on the window's surface (it got the seat's keyboard focus).
+    KeyboardEnter,
+    /// `wl_keyboard.leave`.
+    KeyboardLeave,
     /// `commit_string(text)`.
     CommitString(String),
     /// `delete_surrounding_text(before, after)`.
@@ -90,6 +98,7 @@ impl TextClient {
         let app = App::new(AppOptions {
             app_id: app_id.to_owned(),
             disable_accessibility: true,
+            wayland_display: Some(crate::common::rig_wayland_display()),
             ..AppOptions::default()
         })
         .expect("a connection to the rig's compositor");
@@ -175,6 +184,17 @@ impl TextClient {
         let input = {
             let events = events.clone();
             window.window().on_input(move |_, event| {
+                match event {
+                    InputEvent::KeyboardEnter { .. } => {
+                        events.borrow_mut().push(TextEvent::KeyboardEnter);
+                        return;
+                    }
+                    InputEvent::KeyboardLeave { .. } => {
+                        events.borrow_mut().push(TextEvent::KeyboardLeave);
+                        return;
+                    }
+                    _ => {}
+                }
                 if let InputEvent::Key(key) = event {
                     let pressed = match key.state {
                         KeyState::Pressed => true,
@@ -271,10 +291,10 @@ impl TextClient {
         self.events.borrow_mut().clear();
     }
 
-    /// Hyprland's client of this window (`hyprctl clients -j`), once it lists it.
+    /// HyperWM's client of this window (`hyperctl clients -j`), once it lists it.
     pub fn client(&self) -> Option<Value> {
         let clients: Value =
-            serde_json::from_str(&hyprctl(&["-j", "clients"])).unwrap_or(Value::Null);
+            serde_json::from_str(&hyperctl(&["-j", "clients"])).unwrap_or(Value::Null);
         clients
             .as_array()?
             .iter()
@@ -282,8 +302,8 @@ impl TextClient {
             .cloned()
     }
 
-    /// Moves the window to an output and gives it the focus (Hyprland's `hl.dsp.window.move` and `hl.dsp.focus`, by
-    /// its address), waiting until Hyprland lists it there.
+    /// Moves the window to an output and gives it the focus (HyperWM's dispatchers `movewindow mon:OUTPUT` and
+    /// `focuswindow`, by its address), waiting until HyperWM lists it there.
     pub fn move_to(&self, output: &str) {
         let mut client = None;
         assert!(
@@ -291,21 +311,17 @@ impl TextClient {
                 client = self.client();
                 client.is_some()
             }),
-            "{}: Hyprland does not list the window: {}",
+            "{}: HyperWM does not list the window: {}",
             self.app_id,
-            hyprctl(&["-j", "clients"])
+            hyperctl(&["-j", "clients"])
         );
         let address = client
             .as_ref()
             .and_then(|client| client["address"].as_str())
             .unwrap_or_default()
             .to_owned();
-        dispatch(&format!(
-            r#"hl.dsp.window.move({{ monitor = "{output}", window = "address:{address}" }})"#
-        ));
-        dispatch(&format!(
-            r#"hl.dsp.focus({{ window = "address:{address}" }})"#
-        ));
+        crate::common::dispatch("movewindow", &format!("mon:{output},address:{address}"));
+        crate::common::dispatch("focuswindow", &format!("address:{address}"));
         let monitor_id = crate::common::monitors()
             .into_iter()
             .find(|monitor| monitor["name"].as_str() == Some(output))
@@ -318,7 +334,7 @@ impl TextClient {
             self.app_id
         );
         // The input method takes the screen focused when the field activates (Keyboard.qml's `imScreen`): once
-        // Hyprland's focus is on that output, the text input is enabled anew there.
+        // HyperWM's focus is on that output, the text input is enabled anew there.
         assert!(
             self.wait_for(Duration::from_secs(10), || {
                 crate::common::monitors().into_iter().any(|monitor| {
@@ -366,36 +382,104 @@ impl TextClient {
     }
 }
 
-/// `hyprctl ARGS` in the rig: its stdout.
-pub fn hyprctl(args: &[&str]) -> String {
-    let program = std::env::var_os("HYPERTK_RIG_HYPRCTL")
-        .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| "hyprctl".into());
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("hyprctl in the rig");
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// A Lua dispatcher (`hyprctl dispatch`), which answers "ok".
-pub fn dispatch(call: &str) {
-    assert_eq!(hyprctl(&["dispatch", call]).trim(), "ok", "dispatch {call}");
+/// `hyperctl ARGS` in the rig: its stdout.
+pub fn hyperctl(args: &[&str]) -> String {
+    common::hyperctl(args)
 }
 
 /// The shell for the keyboard: `HYPER_SHELL_DEV=1`, tablet mode, the diagonals, the modules given (the Keyboard
-/// among them).
+/// among them), the input method's log lines ([`LOG_FILTER`], followed by [`follow_log`]).
 pub fn start_shell(modules: &str) -> common::RunningShell {
-    common::start_shell(
+    let shell = common::start_shell(
         &[
             ("HYPER_SHELL_DEV", "1"),
             ("HYPER_SHELL_INPUT", INPUT),
             ("HYPER_SHELL_DISPLAYS", DISPLAYS),
             ("HYPER_SHELL_MODULES", modules),
+            ("HYPERTK_LOG", LOG_FILTER),
         ],
         Duration::from_secs(60),
-    )
+    );
+    follow_log(&shell);
+    shell
+}
+
+/// The log of the shell under test (its stdout and stderr), read when a wait for the keyboard times out.
+static SHELL_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Makes [`wait_for_state`] read `shell`'s log when it times out (the shell must run with [`LOG_FILTER`]).
+pub fn follow_log(shell: &common::RunningShell) {
+    *SHELL_LOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shell.log.clone());
+}
+
+/// The line the shell's input method logs for every `Event::TextInputChanged` (services/input_method.rs), and the
+/// part of it that names a focused field.
+const TEXT_INPUT_LINE: &str = "input method: TextInputChanged: ";
+const FIELD_PART: &str = "input method: TextInputChanged: field of window";
+
+/// Why the keyboard did not come, from evidence: whether HyperWM sent the shell any `TextInputChanged` for a field
+/// (the shell's log), whether the client's surface got the seat's keyboard (`wl_keyboard.enter`) and its text input
+/// was entered and enabled (text-input-v3 `enter`), and HyperWM's active window (`hyperctl -j activewindow`).
+///
+/// When the client is HyperWM's active window and no `TextInputChanged` with a field reached the shell, the cause is
+/// HyperWM's, pending its fix for text input focus: HyperWM sends text-input-v3 `enter` on a keyboard focus change
+/// only while an input-method-v2 client is bound (its input method relay's keyboard focus handler returns early
+/// without one), and the embedded shell is the input method in process and binds none, so a client whose text input
+/// exists before its window has the focus never gets `enter`, never enables it, and HyperWM reports no field.
+fn text_input_evidence(client: Option<&TextClient>, timeout: Duration) -> String {
+    let log = SHELL_LOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .map(|path| std::fs::read_to_string(path).unwrap_or_default());
+    let active: Value =
+        serde_json::from_str(&hyperctl(&["-j", "activewindow"])).unwrap_or(Value::Null);
+    let active_text = format!(
+        "class {}, address {}, focusHistoryID {}",
+        active["class"], active["address"], active["focusHistoryID"]
+    );
+    let Some(client) = client else {
+        return format!("hyperctl activewindow: {active_text}");
+    };
+    let keyboard = client.events.borrow().contains(&TextEvent::KeyboardEnter);
+    let entered = client.events.borrow().contains(&TextEvent::Enter);
+    let enabled = client.enabled.get();
+    let client_active = active["class"].as_str() == Some(client.app_id.as_str());
+    let (events, fields) = match &log {
+        Some(log) => (
+            log.matches(TEXT_INPUT_LINE).count(),
+            log.matches(FIELD_PART).count(),
+        ),
+        None => (0, 0),
+    };
+    let received = |yes: bool| if yes { "received" } else { "never received" };
+    let facts = format!(
+        "hyperctl activewindow: {active_text}; the client {}: wl_keyboard enter {}, text-input enter {}, enabled \
+         {enabled}; the shell's log: {}",
+        client.app_id,
+        received(keyboard),
+        received(entered),
+        match &log {
+            Some(_) => format!("{events} TextInputChanged, {fields} of them with a field"),
+            None => "not followed".to_owned(),
+        }
+    );
+    if log.is_some() && fields == 0 && client_active {
+        let why = if entered && enabled {
+            "the client's text input is enabled"
+        } else {
+            "HyperWM never sent the client's text input `enter`: it does so on a keyboard focus change only while an \
+             input-method-v2 client is bound, and the embedded shell binds none"
+        };
+        format!(
+            "no TextInputChanged from HyperWM for the focused client field within {timeout:?} (pending HyperWM fix: \
+             text input focus; {why}); {facts}"
+        )
+    } else {
+        facts
+    }
 }
 
 /// `keyboard state`, parsed.
@@ -430,7 +514,8 @@ pub fn wait_for_state(
         }
         assert!(
             Instant::now() < end,
-            "timed out waiting for {what}; the keyboard's state: {state}"
+            "timed out waiting for {what}: {}; the keyboard's state: {state}",
+            text_input_evidence(client, timeout)
         );
         match client {
             Some(client) => client.dispatch_for(Duration::from_millis(50)),
@@ -439,7 +524,7 @@ pub fn wait_for_state(
     }
 }
 
-/// The geometry the shell computes for an output (ScreenProfile.qml through hyper-shell-logic), from Hyprland's
+/// The geometry the shell computes for an output (ScreenProfile.qml through hyper-shell-logic), from HyperWM's
 /// monitor and the diagonal given by `DISPLAYS`.
 pub struct Output {
     pub name: String,

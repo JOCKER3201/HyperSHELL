@@ -2,8 +2,8 @@
 //   crates/daemon/src/hyprland.rs (fullscreen_in, fullscreen_monitors, shown_workspaces, fullscreen_workspaces)
 // See LICENSES/MIT-mpvbackground.txt.
 //
-// PORT: the monitors and clients come from the shell's Hyprland adapter (its tracked `monitor_places`, `clients`,
-// `monitor_states` and `client_states`, which follow Hyprland's events) instead of `j/monitors` and `j/clients`
+// PORT: the monitors and clients come from the shell's HyperWM adapter (its tracked `monitor_places`, `clients`,
+// `monitor_states` and `client_states`, which follow HyperWM's events) instead of `j/monitors` and `j/clients`
 // requests every 5 s (the screensaver) and every 2 s (the wallpaper): the outputs showing a fullscreen window are a
 // memo, and "polling" is following it. This
 // is the seam for the embedded backend (docs/SHELL-P5.md, "Seams"): `FullscreenOutputs` is all the screensaver and
@@ -15,9 +15,7 @@ use std::rc::Rc;
 
 use hypertk::{Memo, Prop};
 
-use crate::services::hyprland::{
-    ClientInfo, ClientState, HyprlandState, MonitorPlace, MonitorState,
-};
+use crate::services::hyperwm::{ClientInfo, ClientState, HyperwmState, MonitorPlace, MonitorState};
 
 /// A monitor of the adapter as the rule reads it (one without a state shows no workspace).
 fn monitor_shown(place: &MonitorPlace, state: Option<&MonitorState>) -> MonitorShown {
@@ -41,11 +39,11 @@ fn client_shown(client: &ClientInfo, state: Option<&ClientState>) -> ClientShown
     }
 }
 
-/// Hyprland's internal fullscreen mode for real fullscreen (1 is maximized; 3 is both).
+/// HyperWM's internal fullscreen mode for real fullscreen (1 is maximized; 3 is both).
 pub const FULLSCREEN_MODE_FULL: i64 = 2;
 
 /// A monitor as the rule reads it. Workspaces are named by their addressable names (`WorkspaceRef::address`):
-/// Hyprland 0.57.2 gives special workspaces no id (PORT: mpvbackground matched the older `id`s).
+/// HyperWM gives special workspaces no id (PORT: mpvbackground matched the older `id`s).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MonitorShown {
     pub name: String,
@@ -61,7 +59,7 @@ pub struct MonitorShown {
 pub struct ClientShown {
     pub mapped: bool,
     pub hidden: bool,
-    /// Hyprland's internal fullscreen mode (`fullscreen` of `j/clients`).
+    /// HyperWM's internal fullscreen mode (`fullscreen` of `j/clients`).
     pub fullscreen_mode: i64,
     /// Its workspace's addressable name, "" when it has none (never matches a monitor's "").
     pub workspace: String,
@@ -111,26 +109,26 @@ pub fn fullscreen_on(fullscreen: &[String], outputs: &[String]) -> bool {
 
 /// The outputs that show a window in real fullscreen, kept current.
 pub struct FullscreenOutputs {
-    /// Their names (empty outside Hyprland: nothing holds back, nothing pauses).
+    /// Their names (empty outside HyperWM: nothing holds back, nothing pauses).
     pub outputs: Memo<Vec<String>>,
 }
 
 impl FullscreenOutputs {
-    /// Followed from the Hyprland adapter's `monitor_places` with `monitor_states` and `clients` with
+    /// Followed from the HyperWM adapter's `monitor_places` with `monitor_states` and `clients` with
     /// `client_states` (docs/SHELL-P5.md, request R3 adds those two props).
-    pub fn from_hyprland(hyprland: &Rc<HyprlandState>) -> Rc<FullscreenOutputs> {
-        let hyprland = hyprland.clone();
+    pub fn from_hyperwm(hyperwm: &Rc<HyperwmState>) -> Rc<FullscreenOutputs> {
+        let hyperwm = hyperwm.clone();
         let outputs = Memo::new(move || {
-            let monitors = hyprland.monitor_places.with(|places| {
-                hyprland.monitor_states.with(|states| {
+            let monitors = hyperwm.monitor_places.with(|places| {
+                hyperwm.monitor_states.with(|states| {
                     places
                         .iter()
                         .map(|place| monitor_shown(place, states.get(&place.name)))
                         .collect::<Vec<_>>()
                 })
             });
-            let clients = hyprland.clients.with(|clients| {
-                hyprland.client_states.with(|states| {
+            let clients = hyperwm.clients.with(|clients| {
+                hyperwm.client_states.with(|states| {
                     clients
                         .iter()
                         .map(|client| client_shown(client, states.get(&client.address)))
@@ -383,14 +381,14 @@ mod tests {
         assert!(!fixed.on(&names(&["HDMI-A-1"])));
     }
 
-    /// A fixture of hypertk-svc-hyprland's tests (`j/...` replies as Hyprland 0.57.2 writes them).
+    /// A fixture of hypertk-svc-hyperwm's tests (`j/...` replies as HyperWM's IPC writes them).
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../hypertk/crates/svc-hyprland/tests/fixtures")
+                .join("../../../hypertk/crates/svc-hyperwm/tests/fixtures")
                 .join(name),
         )
-        .expect("hypertk-svc-hyprland's fixture")
+        .expect("hypertk-svc-hyperwm's fixture")
     }
 
     /// The monitors that show a fullscreen window, read from the replies' JSON directly.
@@ -420,24 +418,23 @@ mod tests {
     }
 
     /// Fills a headless adapter from the replies, as `apply_change` does.
-    fn fill(hyprland: &HyprlandState, monitors_json: &str, clients_json: &str) {
-        let monitors: Vec<hypertk_svc_hyprland::Monitor> =
+    fn fill(hyperwm: &HyperwmState, monitors_json: &str, clients_json: &str) {
+        let monitors: Vec<hypertk_svc_hyperwm::Monitor> =
             serde_json::from_str(monitors_json).unwrap();
-        let clients: Vec<hypertk_svc_hyprland::Client> =
-            serde_json::from_str(clients_json).unwrap();
-        hyprland
+        let clients: Vec<hypertk_svc_hyperwm::Client> = serde_json::from_str(clients_json).unwrap();
+        hyperwm
             .monitor_places
             .set(monitors.iter().map(MonitorPlace::from_monitor).collect());
-        hyprland.monitor_states.set(
+        hyperwm.monitor_states.set(
             monitors
                 .iter()
                 .map(|monitor| (monitor.name.clone(), MonitorState::from_monitor(monitor)))
                 .collect::<BTreeMap<_, _>>(),
         );
-        hyprland
+        hyperwm
             .clients
             .set(clients.iter().map(ClientInfo::from_client).collect());
-        hyprland.client_states.set(
+        hyperwm.client_states.set(
             clients
                 .iter()
                 .map(|client| {
@@ -451,9 +448,9 @@ mod tests {
     }
 
     #[test]
-    fn from_hyprland_follows_the_adapter() {
-        let hyprland = HyprlandState::headless();
-        let fullscreen = FullscreenOutputs::from_hyprland(&hyprland);
+    fn from_hyperwm_follows_the_adapter() {
+        let hyperwm = HyperwmState::headless();
+        let fullscreen = FullscreenOutputs::from_hyperwm(&hyperwm);
         assert!(
             fullscreen.outputs.get().is_empty(),
             "nothing without a backend"
@@ -463,7 +460,7 @@ mod tests {
         let clients_json = fixture("clients.json");
         let monitors: Vec<Value> = serde_json::from_str(&monitors_json).unwrap();
         let mut clients: Vec<Value> = serde_json::from_str(&clients_json).unwrap();
-        fill(&hyprland, &monitors_json, &clients_json);
+        fill(&hyperwm, &monitors_json, &clients_json);
         assert_eq!(
             fullscreen.outputs.get(),
             expected_from_json(&monitors, &clients)
@@ -474,7 +471,7 @@ mod tests {
             let mut changed = clients.clone();
             changed[index]["fullscreen"] = Value::from(2);
             let text = serde_json::to_string(&changed).unwrap();
-            fill(&hyprland, &monitors_json, &text);
+            fill(&hyperwm, &monitors_json, &text);
             let expected = expected_from_json(&monitors, &changed);
             assert!(
                 !expected.is_empty(),
@@ -488,7 +485,7 @@ mod tests {
             client["fullscreen"] = Value::from(1);
         }
         fill(
-            &hyprland,
+            &hyperwm,
             &monitors_json,
             &serde_json::to_string(&clients).unwrap(),
         );
@@ -498,22 +495,22 @@ mod tests {
             client["fullscreen"] = Value::from(2);
         }
         fill(
-            &hyprland,
+            &hyperwm,
             &monitors_json,
             &serde_json::to_string(&clients).unwrap(),
         );
         assert!(!fullscreen.outputs.get().is_empty());
-        hyprland.client_states.set(BTreeMap::new());
+        hyperwm.client_states.set(BTreeMap::new());
         assert!(
             fullscreen.outputs.get().is_empty(),
             "clients without states"
         );
         fill(
-            &hyprland,
+            &hyperwm,
             &monitors_json,
             &serde_json::to_string(&clients).unwrap(),
         );
-        hyprland.monitor_states.set(BTreeMap::new());
+        hyperwm.monitor_states.set(BTreeMap::new());
         assert!(
             fullscreen.outputs.get().is_empty(),
             "monitors without states"

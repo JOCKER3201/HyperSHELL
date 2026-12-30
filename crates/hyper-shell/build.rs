@@ -3,8 +3,7 @@
 // See LICENSES/Apache-2.0.txt.
 //
 // PORT: the shaders compile to SPIR-V with hypertk-shaders (naga) into static tables (`src/shaders.rs` includes them)
-// instead of Qt's .qsb files; the settings schema is embedded by `core::settings` (include_str!), so a change of it
-// rebuilds the crate.
+// instead of Qt's .qsb files.
 
 use std::path::PathBuf;
 
@@ -22,12 +21,6 @@ fn main() {
     println!("cargo::rerun-if-changed={}", frame.display());
     println!("cargo::rerun-if-changed={}", wallpaper.display());
     println!("cargo::rerun-if-changed={}", silhouette.display());
-    println!(
-        "cargo::rerun-if-changed={}",
-        manifest_dir
-            .join("../../data/org.hyperde.shell.gschema.xml")
-            .display()
-    );
     let builder = Builder::new()
         .shader_with(frame, Stage::Fragment, "FRAME_FRAG")
         .shader_with(wallpaper, Stage::Fragment, "WALLPAPER_FRAG")

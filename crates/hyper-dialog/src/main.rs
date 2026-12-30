@@ -1,7 +1,7 @@
-// hyper-shell, no QML counterpart: hyper-dialog, the dialog Hyprland runs as `hyprland-dialog` for its questions
+// hyper-shell, no QML counterpart: hyper-dialog, the dialog HyperWM runs as `hyperwm-dialog` for its questions
 // (docs/DIALOG.md is the contract).
 
-//! hyper-dialog: Hyprland's `hyprland-dialog` command line and answer channel (the chosen button's label on stdout)
+//! hyper-dialog: HyperWM's `hyperwm-dialog` command line and answer channel (the chosen button's label on stdout)
 //! in HyperDE's look, on HyperTK.
 //!
 //! The module list is fixed by the contract; private submodules may be added inside any module's directory.

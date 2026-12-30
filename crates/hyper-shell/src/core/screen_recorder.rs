@@ -5,15 +5,18 @@
 // PORT: wf-recorder stays a program (PORT-MAP section 3), run through hypertk-svc-desktop's processes with the QML's
 // `sh -c 'mkdir -p "$1" && shift && exec "$@"'` and `recording::command`, on the thread's event loop; SIGINT through
 // the process handle; the saved check `test -s` becomes a metadata read (a file that is there and not empty). The
-// audio device's name is the `Audio` adapter's default sink or source; the output is `HyprlandState::focused_monitor`.
+// audio device's name is the `Audio` adapter's default sink or source; the output is `HyperwmState::focused_monitor`.
 // `user-dirs.dirs` is read from `$XDG_CONFIG_HOME` (else `$HOME/.config`) when the singleton is made (the QML's
 // FileView with `blockLoading`). `recorderFound` is a lookup on `PATH` (`files::find_program`) instead of
 // `sh -c 'command -v'`. A recorder ended by a signal reports 128 + the signal as its exit status (130 for SIGINT, which
-// the QML accepts as a normal end).
+// the QML accepts as a normal end). Inside HyperWM the compositor reaps every child process itself (`SA_NOCLDWAIT` on
+// SIGCHLD in its `main`, which the embedded shell shares), so `waitid` finds no child and the recorder's exit status
+// is unknown: after the shell's own stop that end is judged by the file, as the QML's `checkSaved` does after exit 0 or
+// 130; an unknown end the shell did not ask for is reported as a failure with the unknown status.
 //
 // Owner: p2-tiles-tools.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -21,15 +24,14 @@ use hyper_shell_logic::core::recording::{self, Audio, Options};
 use hypertk::core::{EventLoop, Signal};
 use hypertk::{Memo, Prop, Timer};
 use hypertk_svc_desktop::files::find_program;
-use hypertk_svc_desktop::process::{Output, Process, ProcessBuilder, StdioMode};
+use hypertk_svc_desktop::process::{Output, Process, ProcessBuilder, ProcessExit, StdioMode};
 
 use crate::context::Shell;
 use crate::core::pid_file::PidFile;
-use crate::core::printers::exit_status;
 use crate::core::settings::Settings;
 use crate::core::shell_state::ShellState;
 use crate::services::audio;
-use crate::services::hyprland::HyprlandState;
+use crate::services::hyperwm::HyperwmState;
 
 /// The countdown's tick (ms).
 const TICK_MS: u64 = 1000;
@@ -79,7 +81,7 @@ pub struct ScreenRecorder {
     settings: Rc<Settings>,
     shell_state: Rc<ShellState>,
     audio: Rc<audio::Audio>,
-    hyprland: Rc<HyprlandState>,
+    hyperwm: Rc<HyperwmState>,
     /// `userDirs.text()`.
     user_dirs: Option<String>,
     /// `countdown`.
@@ -90,7 +92,37 @@ pub struct ScreenRecorder {
     pid_file: Rc<PidFile>,
     /// `process`.
     process: RefCell<Option<Process>>,
+    /// The shell sent the running recorder its SIGINT (`stop()`).
+    stop_sent: Cell<bool>,
     this: Weak<ScreenRecorder>,
+}
+
+/// How the recorder's end reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EndReading {
+    /// Exit 0, or SIGINT's 130: the recording is judged by its file.
+    Normal,
+    /// The exit status is unknown (the compositor reaped the child) after the shell's stop: judged by the file too.
+    UnknownAfterStop,
+    /// Any other end: the status as the log and the error show it.
+    Failed(String),
+}
+
+/// Reads the recorder's end: `stop_sent` is whether the shell had sent it SIGINT.
+fn end_reading(exit: &ProcessExit, stop_sent: bool) -> EndReading {
+    let unknown = exit.code.is_none() && exit.signal.is_none() && !exit.timed_out;
+    if unknown {
+        return if stop_sent {
+            EndReading::UnknownAfterStop
+        } else {
+            EndReading::Failed("exit status unknown".to_owned())
+        };
+    }
+    match exit.code.or(exit.signal.map(|signal| 128 + signal)) {
+        Some(0 | 130) => EndReading::Normal,
+        Some(code) => EndReading::Failed(format!("exit status {code}")),
+        None => EndReading::Failed("timed out".to_owned()),
+    }
 }
 
 impl ScreenRecorder {
@@ -147,12 +179,13 @@ impl ScreenRecorder {
             settings,
             shell_state: shell.shell_state.clone(),
             audio: shell.services.audio.clone(),
-            hyprland: shell.services.hyprland.clone(),
+            hyperwm: shell.services.hyperwm.clone(),
             user_dirs,
             countdown,
             settle,
             pid_file,
             process: RefCell::new(None),
+            stop_sent: Cell::new(false),
             this: this.clone(),
         });
         {
@@ -228,9 +261,11 @@ impl ScreenRecorder {
             RecordPhase::Recording => {
                 if let Some(process) = self.process.borrow().as_ref()
                     && process.is_running()
-                    && let Err(error) = process.kill(Signal::Int)
                 {
-                    log::warn!("screen record: {error}");
+                    match process.kill(Signal::Int) {
+                        Ok(()) => self.stop_sent.set(true),
+                        Err(error) => log::warn!("screen record: {error}"),
+                    }
                 }
             }
             RecordPhase::Idle => {}
@@ -274,12 +309,13 @@ impl ScreenRecorder {
         self.file.set(file.clone());
         self.last_error.set(String::new());
         let output = self
-            .hyprland
+            .hyperwm
             .focused_monitor
             .get_untracked()
             .unwrap_or_default();
         let command = command_line(&folder, &self.recorder, &output, audio, &file, &device);
         self.phase.set(RecordPhase::Recording);
+        self.stop_sent.set(false);
         let Some(event_loop) = EventLoop::current() else {
             self.ended(None, "no event loop");
             return;
@@ -309,25 +345,40 @@ impl ScreenRecorder {
         // `onProcessIdChanged` (the process is gone).
         self.pid_file.extra.set(self.file.get_untracked());
         self.pid_file.pid.set(0);
-        let (code, said) = match output {
+        let (reading, said) = match output {
             Some(output) => {
                 let text = String::from_utf8_lossy(&output.stderr);
                 let lines: Vec<&str> = text.trim().split('\n').collect();
                 let from = lines.len().saturating_sub(3);
-                (exit_status(output), lines[from..].join(" / "))
+                (
+                    end_reading(&output.exit, self.stop_sent.get()),
+                    lines[from..].join(" / "),
+                )
             }
-            None => (127, error.to_owned()),
+            None => (
+                EndReading::Failed("exit status 127".to_owned()),
+                error.to_owned(),
+            ),
         };
+        self.stop_sent.set(false);
         self.phase.set(RecordPhase::Idle);
-        if code != 0 && code != 130 {
-            log::warn!("screen record: {} quit ({code}): {said}", self.recorder);
-            self.last_file.set(String::new());
-            self.last_error.set(if said.is_empty() {
-                format!("The recorder quit (exit status {code})")
-            } else {
-                said
-            });
-            return;
+        match reading {
+            EndReading::Normal => {}
+            EndReading::UnknownAfterStop => log::info!(
+                "screen record: {}'s exit status is unknown (the compositor reaps child processes itself); \
+                 after the stop the recording is judged by its file",
+                self.recorder
+            ),
+            EndReading::Failed(status) => {
+                log::warn!("screen record: {} quit ({status}): {said}", self.recorder);
+                self.last_file.set(String::new());
+                self.last_error.set(if said.is_empty() {
+                    format!("The recorder quit ({status})")
+                } else {
+                    said
+                });
+                return;
+            }
         }
         self.check_saved(&self.file.get_untracked());
     }
@@ -462,6 +513,49 @@ mod tests {
     }
 
     #[test]
+    fn the_end_is_read_from_the_exit_and_the_stop() {
+        let exit = |code: Option<i32>, signal: Option<i32>, timed_out: bool| ProcessExit {
+            code,
+            signal,
+            timed_out,
+        };
+        assert_eq!(
+            end_reading(&exit(Some(0), None, false), false),
+            EndReading::Normal
+        );
+        assert_eq!(
+            end_reading(&exit(None, Some(2), false), true),
+            EndReading::Normal
+        );
+        assert_eq!(
+            end_reading(&exit(Some(130), None, false), true),
+            EndReading::Normal
+        );
+        assert_eq!(
+            end_reading(&exit(Some(3), None, false), true),
+            EndReading::Failed("exit status 3".to_owned())
+        );
+        assert_eq!(
+            end_reading(&exit(None, Some(9), false), true),
+            EndReading::Failed("exit status 137".to_owned())
+        );
+        // The compositor reaped the child (no code, no signal): after the shell's stop the file decides; without
+        // one it is a failure whose status is unknown.
+        assert_eq!(
+            end_reading(&exit(None, None, false), true),
+            EndReading::UnknownAfterStop
+        );
+        assert_eq!(
+            end_reading(&exit(None, None, false), false),
+            EndReading::Failed("exit status unknown".to_owned())
+        );
+        assert_eq!(
+            end_reading(&exit(None, None, true), true),
+            EndReading::Failed("timed out".to_owned())
+        );
+    }
+
+    #[test]
     fn countdown_then_recording_then_saved() {
         let event_loop = event_loop();
         let dir = test_dir("recorder-record");
@@ -469,7 +563,7 @@ mod tests {
         let shell = shell_in(&dir, &program, false);
         shell
             .services
-            .hyprland
+            .hyperwm
             .focused_monitor
             .set(Some("OUT-1".to_owned()));
         shell.services.audio.default_sink.set(Some(AudioNode {

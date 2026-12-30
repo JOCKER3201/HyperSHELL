@@ -4,21 +4,21 @@
 //   ports it
 // See LICENSES/Apache-2.0.txt.
 //
-// Logical pixels per dp of the screen the dialog opens on (Hyprland's focused monitor), so it is as large as the
+// Logical pixels per dp of the screen the dialog opens on (HyperWM's focused monitor), so it is as large as the
 // shell's own dialogs there.
 //
 // Owner: app-dialog.
 
 use hyper_shell_logic::core::density;
-use hypertk_svc_hyprland::Monitor;
+use hypertk_svc_hyperwm::Monitor;
 
 use crate::settings::ShellSettings;
 
-/// `Density.measure`'s input for a Hyprland monitor: mode size, physical size, logical size (mode size swapped for odd
+/// `Density.measure`'s input for a HyperWM monitor: mode size, physical size, logical size (mode size swapped for odd
 /// transforms, ÷ scale), scale, the settings' diagonal for its name and `display-size`.
 pub fn input_for_monitor(monitor: &Monitor, settings: &ShellSettings) -> density::Input {
     let (mode_width, mode_height) = (f64::from(monitor.width), f64::from(monitor.height));
-    // Hyprland's transforms 1, 3, 5 and 7 turn the output by a quarter: the logical width is the mode's height.
+    // HyperWM's transforms 1, 3, 5 and 7 (wl_output's) turn the output by a quarter: the logical width is the mode's height.
     let (width, height) = if monitor.transform & 1 == 1 {
         (mode_height, mode_width)
     } else {
@@ -43,7 +43,7 @@ pub fn input_for_monitor(monitor: &Monitor, settings: &ShellSettings) -> density
     }
 }
 
-/// The input without Hyprland: a screen's logical size and scale, nothing else known.
+/// The input without HyperWM: a screen's logical size and scale, nothing else known.
 pub fn input_for_screen(
     name: &str,
     logical_width: f64,
@@ -71,6 +71,13 @@ pub fn px_per_dp(input: &density::Input) -> f64 {
     density::measure(input).px_per_dp
 }
 
+/// `monitors` without the kiosk outputs: HyperWM lists a kiosk output in `j/monitors` (`"kiosk": true`), but it is
+/// not part of the desktop, so the dialog never opens there nor takes its density from it.
+pub fn desktop_monitors(mut monitors: Vec<Monitor>) -> Vec<Monitor> {
+    monitors.retain(|monitor| !monitor.kiosk);
+    monitors
+}
+
 /// The focused monitor of a monitor list (`focused`), else the first.
 pub fn focused(monitors: &[Monitor]) -> Option<&Monitor> {
     monitors
@@ -83,7 +90,7 @@ pub fn focused(monitors: &[Monitor]) -> Option<&Monitor> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use hypertk_svc_hyprland::{HardwareDetails, WorkspaceRef};
+    use hypertk_svc_hyperwm::{HardwareDetails, WorkspaceRef};
 
     use super::*;
 
@@ -129,6 +136,7 @@ mod tests {
             sdr_max_luminance: 80.0,
             hardware_cursors_in_use: true,
             hardware_details: HardwareDetails::default(),
+            kiosk: false,
         }
     }
 
@@ -219,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn without_hyprland_only_the_screen_is_known() {
+    fn without_hyperwm_only_the_screen_is_known() {
         let input = input_for_screen(
             "DP-1",
             1920.0,
@@ -254,5 +262,21 @@ mod tests {
         assert_eq!(focused(&monitors).map(|m| m.name.as_str()), Some("B"));
         assert_eq!(focused(&[a]).map(|m| m.name.as_str()), Some("A"));
         assert_eq!(focused(&[]), None);
+    }
+
+    #[test]
+    fn kiosk_outputs_are_not_desktop_monitors() {
+        let desktop = monitor("A", UHD, false);
+        let kiosk = Monitor {
+            kiosk: true,
+            ..monitor("KIOSK-1", UHD, true)
+        };
+        let monitors = desktop_monitors(vec![desktop, kiosk]);
+        assert_eq!(
+            monitors.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["A"]
+        );
+        // A focused kiosk output does not make the dialog open there.
+        assert_eq!(focused(&monitors).map(|m| m.name.as_str()), Some("A"));
     }
 }

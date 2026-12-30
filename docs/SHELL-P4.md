@@ -20,6 +20,23 @@ shell's working tree as it is now (`../hyper-shell`, uncommitted changes
 included: LockScreen.qml's desktop keyboard, the keyboard's desktop layout,
 docking and modifiers; the owner's notes, entries 11 and 14 to 18).
 
+**Fleet 5 (the shell runs only inside HyperWM).** The lock and the on-screen keyboard exist on the embedded
+backend only: the session lock is `Host::lock` and `Host::unlock` with the lock screen's windows as `lock_screen`
+elements (docs/SHELL-P7.md section 7.5), and the input method is the compositor's text-input state with
+`text_input_commit`, `text_input_preedit` and `text_input_delete_surrounding` (section 7.3 there). Where the text
+below speaks of Wayland protocols (`ext-session-lock`, `zwp_input_method_v2`, a virtual keyboard, text-input-v3 clients
+in the rig) or of HyperWM's IPC (`j/locked`, `j/devices`), read the embedded counterpart; the gaps (no text without a
+focused field, no compose, no preedit shown, no device list) are in docs/SHELL-P7.md section 12.2.
+
+**The owner's changes of 2026-12-30.** Backspace in a client's text field is the virtual keyboard's BackSpace key
+(`InputMethod::key`), as every other named key, and not `text_input_delete_surrounding`: text-input-v1, which Chromium
+speaks, applies a `delete_surrounding_text` only together with a following `commit_string`, so the deletion did nothing
+at first and then deleted around the cursor with the next text typed. The deletion through the input method stays the
+fallback without the virtual keyboard (`Keyboard::backspace_bytes`). On the touch keyboard a finger that goes down on
+the space bar and moves `SPACE_SWIPE_START_DP` (16 dp) sideways cancels the space and moves the text cursor a character
+left or right (the Left and Right keys) every `SPACE_SWIPE_STEP_DP` (12 dp) of its way, as Gboard's space-bar swipe
+(`KeyboardPanel::space_swipe`); a tap still types the space.
+
 Contents: 1 Scope, 2 Ownership, 3 Conventions, 4 Windows, 5 IPC, 6 Dev
 hooks, 7 Service adapters, 8 Secrets, 9 The lock, 10 The keyboards,
 11 Settings, 12 The shared files of fleet 3, 13 File mapping, 14 Logging,
@@ -73,7 +90,7 @@ this document.
 | `p4-keyboard-core` | `src/keyboard/{keyboard,keyboard_window,runtime_bridge,at_spi_bridge,floating_handle}.rs`; `hyper-shell-logic/src/keyboard/keyboard_size.rs`; `tests/rig_keyboard.rs`, `tests/p4_keyboard_support/` (the fixture text client, read by the other two keyboard owners) |
 | `p4-keyboard-phone` | `src/keyboard/{keyboard_panel,key_item,key_preview,more_keys_panel}.rs`; `hyper-shell-logic/src/keyboard/{layouts,key_geometry,pointer,more_keys,keyboard_state,content_type,floating}.rs` (unchanged JS: touched only for a bug a P4 test shows, reported); `tests/rig_keyboard_phone.rs` |
 | `p4-keyboard-desktop` | `src/keyboard/{desktop_actions,shortcuts}.rs`; `hyper-shell-logic/src/keyboard/{desktop_layout,desktop_keys}.rs`; `tests/rig_keyboard_desktop.rs` |
-| `shell-core` | the shared files (section 12): `src/{main,context,shell,screen_shell,ipc}.rs`, `src/core/mod.rs`, `src/services/` except `agents.rs` and `agents/` (the fixes agent's), `crates/hyper-shell/Cargo.toml`, the root `Cargo.toml` and `Cargo.lock`, `hyper-shell-logic`'s `lib.rs` and every `mod.rs` of it, `data/org.hyperde.shell.gschema.xml`, `docs/SHELL.md` (its shared sections); `tests/rig_services_p4.rs` (new) |
+| `shell-core` | the shared files (section 12): `src/{main,context,shell,screen_shell,ipc}.rs`, `src/core/mod.rs`, `src/services/` except `agents.rs` and `agents/` (the fixes agent's), `crates/hyper-shell/Cargo.toml`, the root `Cargo.toml` and `Cargo.lock`, `hyper-shell-logic`'s `lib.rs` and every `mod.rs` of it, its `catalogue/` (the shell's settings keys), `docs/SHELL.md` (its shared sections); `tests/rig_services_p4.rs` (new) |
 
 Not P4's, used by P4 (read only): `src/core/settings.rs` (next-core's in this
 fleet, `docs/NEXT-PORT.md`), `src/core/{keyboard_state,inputs,screen_profile,
@@ -148,9 +165,9 @@ The lock windows' colour is `Theme.surfaceContainerLowest` at alpha 254/255
 one `LockScreen` filling it, made with the window's own `ScreenProfile`.
 There is no input popup: the QML keyboard draws no candidate strip and uses no
 `zwp_input_popup_surface_v2`, so hypertk-svc-wayland's `InputPopup` stays
-unused. HyperDE's layer rule `hyper-shell-keyboard-order` (order -1 on
-`^hyper-shell:keyboard$`) keeps the keyboard above all apps mapped after it;
-the rig applies it already (`xtask/src/shells.rs`).
+unused. The keyboard's windows have `z = -1` on the embedded backend (docs/SHELL-P7.md section 7.3), which does
+what HyperDE's layer rule `hyper-shell-keyboard-order` did for the Wayland client; layer rules do not apply to the
+embedded shell.
 
 **Docked and floating, per screen.** `KeyboardView::mode` is
 `keyboard_size::placement(diagonal, Settings.keyboard_modes[screen])`: frame
@@ -209,7 +226,7 @@ needed` without `HYPER_SHELL_DEV=1` (both QML files use that text).
 | variable | read by | effect |
 |---|---|---|
 | `HYPER_SHELL_DEV=1` (`DevHooks::dev`) | lock.rs, keyboard.rs | the dev functions of section 5 |
-| `HYPER_SHELL_HYPRCTL` (`DevHooks::hyprctl`) | lock.rs | a stand-in run as `PROGRAM -j locked`, `-j getoption misc:allow_session_lock_restore`, `-j devices` (`services::hyprland::run_stand_in`); unset: the IPC requests `j/locked`, `j/getoption misc:allow_session_lock_restore`, `j/devices` (a failed request is the QML's command that could not start) |
+| `HYPER_SHELL_HYPERCTL` (`DevHooks::hyperctl`; removed in fleet 5, the shell runs inside HyperWM) | lock.rs | a stand-in run as `PROGRAM -j locked`, `-j getoption misc:allow_session_lock_restore`, `-j devices` (`services::hyperwm::run_stand_in`); unset: the IPC requests `j/locked`, `j/getoption misc:allow_session_lock_restore`, `j/devices` (a failed request is the QML's command that could not start) |
 | `XDG_RUNTIME_DIR` (`DevHooks::runtime_dir`) | lock.rs | the marker `hyper-shell-locked` ("1\n" locked, "0\n" unlocked; unset: no marker) |
 | `XDG_SESSION_ID` (`DevHooks::session_id`, new field) | logind_lock.rs, services/logind.rs | logind's session; unset: nothing |
 | `HYPER_SHELL_LIBPAM` (`DevHooks::libpam`, new) | services/pam.rs | the libpam the conversations open (the tests' fake); a path that does not open makes PAM unavailable, never the system's libpam instead |
@@ -232,6 +249,10 @@ nothing breaks, the feature is absent. No adapter interface has a Wayland type
 |---|---|---|---|
 | `pam::Pam` | `PamContext` (`configDirectory`, `config`, `start`, `respond`, `abort`, `active`, `responseRequired`, `pamMessage`, `completed`) | hypertk-svc-pam (`docs/api/hypertk-svc-pam.md`): `Library::open(hooks.libpam)` else `Library::open_system()` once, a `Conversation` per `start` with `Request { service, user: the effective user (libc::getpwuid_r of geteuid), config_directory }`; `Event::Message` → `message` (`is_error` for error messages, `response_required` for prompts), `Event::Finished(outcome)` → `completed` (`Success`, `Failed` for a wrong answer, `MaxTries`, everything else `Error`); `respond(Secret)`; `abort` = `cancel` without `completed` (Quickshell's `abort` emits none) | `start` fails (logged once) |
 | `input_method::InputMethod` | RuntimeBridge's `Wl.InputMethod` and `Wl.VirtualKeyboard` | hypertk-svc-wayland batch 6 (`docs/api/hypertk-svc-wayland.md` section 9): `InputMethod::new(conn, globals, seat)` (`set_enabled` ← `enabled`, the state after each `Done` into the props in one batch, then `activated`/`deactivated`/`done`; `serial` counts dones; `cursor` -1 without surrounding text; `commit_text` = `commit_string` + `commit`), `VirtualKeyboard::new` (`type_text`, `key(NamedKey::from_name)`, `key_with_modifiers`/`type_with_modifiers` with `Modifiers::from_names`, `reset_keymap`; `modifiers_available` true); availability and reasons from `availability()` / `UnavailableReason::as_str` | not `present`: the keyboard types into the shell's own fields only |
+
+Inside HyperWM the adapter's backend is `InputMethod::embedded(&Compositor)` (docs/SHELL-P7.md section 7.3): the same
+props and signals from `Compositor::text_input()` and `TextInputChanged`, committing with `text_input_commit`; the
+`hypertk-svc-wayland` bindings named above are the original contract and are not used by the shell.
 | `accessible_focus::AccessibleFocus` | AtSpiBridge's `AccessibleFocus` | hypertk-a11y batch 6 (`docs/api/hypertk-a11y.md` section 4): its `FocusTracker` on the session bus (`hypertk::a11y`, or the `hypertk-a11y` workspace dependency), `enabled` ↔ tracking, focus, caret and loss events into the props and signals | not `available`: Xwayland fields are not followed |
 | `logind::LogindSession` | LogindLock.qml's `gdbus` calls; the idle policy's session hints | hypertk-svc-system `Logind::connect(&system_bus, Some(session_id))` (`DBUS_SYSTEM_BUS_ADDRESS` honoured by `Bus::system`): `LogindEvent::Lock`/`Unlock`/`PrepareForSleep` → signals, `SessionChanged` → `idle_hint`, `locked_hint`, `connected`/`session_path`; `set_locked_hint`, `set_idle_hint`; `hold_sleep_delay(true)` = `inhibit(InhibitWhat sleep, "hyper-shell", "The lock screen comes up before sleeping", Delay)` kept until `false` | no session: nothing happens |
 
@@ -269,10 +290,9 @@ into logs, IPC answers, debug overlays, panic messages, files or `Prop`s:
 ## 9. The lock
 
 As Lock.qml: `lock()` (unless unlocking: then it stays locked), the marker,
-`requestLock` asking Hyprland `j/locked` first (`lock_guard::session_locked`:
-locked already → `j/getoption misc:allow_session_lock_restore` and
-`lock_guard::may_request`, else the warning), `SessionLock::lock(app)` when
-the compositor may lock (a `SessionLock` held in the module; `secure` follows
+`requestLock` going straight to `SessionLock::lock` (inside HyperWM the lock state is the snapshot's: the IPC query
+`j/locked` of the original contract is not asked, docs/SHELL-P7.md section 7.5), `SessionLock::lock(app)` (`Host::lock`)
+when the compositor may lock (a `SessionLock` held in the module; `secure` follows
 its `is_locked`; `finished` drops it, and the watch asks again), the watch
 every 500 ms up to 20 attempts (then the warning, `locked` false, marker "0"),
 the unlock only from the controller's `unlocked`: `unlocking` 300 ms, then
@@ -290,9 +310,9 @@ the adapter holds the sleep delay inhibitor while `locked_hint` is false
 taken again after the unlock). The idle policy's "lock before suspend" relies
 on this (SHELL-P5.md section 10).
 
-**Caps Lock**: from `j/devices` (`auth_flow::caps_lock_from_devices`) when the
-bouncer comes and 150 ms after a Caps Lock key; from typed letters
-(`caps_lock_from_key`).
+**Caps Lock**: where the host offers the keyboard's state, when the bouncer comes and 150 ms after a Caps Lock key
+(the device list `j/devices` of the original contract is not available inside the compositor, docs/SHELL-P7.md section
+12.2); from typed letters (`caps_lock_from_key`).
 
 **The lock screen** (LockScreen): as the QML, with the keyboard the session's
 screen has: `keyboard_style = style(diagonal)`, framed per `placement(diagonal,
@@ -363,26 +383,24 @@ hypertk-svc-wayland's keymap does that.
 
 ## 11. Settings
 
-`keyboard-modes` (`a{ss}`, default `{}`; per output "docked" or "floating",
-docked when absent; Settings.qml's `keyboardModes`) is in the schema, with
+`keyboard_modes` (formerly the dconf key `keyboard-modes`; a map from output name to string, default `{}`; per output
+"docked" or "floating", docked when absent; Settings.qml's `keyboardModes`) is in the catalogue, a state key, with
 `Settings::keyboard_modes: Prop<BTreeMap<String, String>>`, its migration
 from settings.json (`keyboardModes`: the string members) and its rows in
-`core/settings.rs`'s tests and `tests/fixtures/settings/full.json`, all
+`core/settings.rs`'s tests and `tests/fixtures/settings/full.json` (removed with that settings.json migration), all
 applied by this contract. That is NEXT-PORT.md's R3 and next-core's
 `keyboard_modes` item (same key, type, default and prop): both are done;
 nobody adds them again. P4 adds no other key: the lock screen has no setting
 in the QML; the lock's timings of the idle policy (`lock-ac`, `lock-battery`,
-`locked-displays-off`, `lock-before-suspend`) are `org.hyperde.shell.idle`'s
+`locked-displays-off`, `lock-before-suspend`, now `idle.lock_ac` and so on) are the `idle` section's
 (SHELL-P5.md section 5), so hyper-settings' `lock` page gets no P4 key (it
-shows those four idle keys) and its `keyboards` page gets `keyboard-modes` and
-`keyboard-positions` (SETTINGS.md section 4.6).
+shows those four idle keys) and its `keyboards` page gets `keyboard_modes` and
+`keyboard_positions` (SETTINGS.md section 4.6).
 
-The schema file holds every schema of the shell: `org.hyperde.shell` and, as
-SHELL-P5.md's R1 adds them, its children `org.hyperde.shell.screensaver`,
-`org.hyperde.shell.wallpaper-video`, `org.hyperde.shell.idle` (enums
-`org.hyperde.shell.<Name>`, kebab-case keys); `glib-compile-schemas --strict`
-accepts it (checked when installed); `core/settings.rs`'s `KEYS` table lists
-`org.hyperde.shell`'s own keys only.
+The catalogue holds every key of the shell (hyper-shell-logic's `catalogue/shell.rs`, docs/SHELL.md section 11): the
+top-level keys and, as SHELL-P5.md's R1 adds them, the tables `screensaver`, `wallpaper_video` and `idle` (their
+choices are strings of the catalogue). `core/settings.rs` binds the top-level keys only; P5's sections are bound by
+`idle::keys::KeySet`.
 
 ## 12. The shared files of fleet 3
 
@@ -411,11 +429,11 @@ reported. After every change: `cargo check --offline --workspace
 | `src/shell.rs` | `load_module` arms "Lock", "Keyboard"; the module test | R4: "Idle", "Screensaver" arms, `ALL_MODULES` 13 names | nothing | — |
 | `src/screen_shell.rs` | nothing (the keyboard publishes into KeyboardState, which ScreenProfile and the exclusions read) | — | R4: `EdgePull`, `SmallScreenLayout`, the bottom exclusion from `bottom_inset` | — |
 | `src/ipc.rs`, `src/core/mod.rs` | nothing | nothing | nothing | — |
-| `src/services/` | `pam.rs`, `input_method.rs`, `accessible_focus.rs`, `logind.rs` (stubs with headless backends; shell-core binds them, section 7) | R3: `HyprlandState::{client_states, monitor_states}` with the types `ClientState`, `MonitorState` (props, not struct fields); the idle policy may use `services.logind` (`set_idle_hint`) | R2: `HyprlandState::{fullscreen_modes, active_workspace_names}` | — |
+| `src/services/` | `pam.rs`, `input_method.rs`, `accessible_focus.rs`, `logind.rs` (stubs with headless backends; shell-core binds them, section 7) | R3: `HyperwmState::{client_states, monitor_states}` with the types `ClientState`, `MonitorState` (props, not struct fields); the idle policy may use `services.logind` (`set_idle_hint`) | R2: `HyperwmState::{fullscreen_modes, active_workspace_names}` | — |
 | `crates/hyper-shell/Cargo.toml` | `hypertk-svc-pam` added; `hypertk-a11y` when the focus binding names it (else `hypertk::a11y`) | R6: `hypertk-video` (once it compiles), `ron` | — | — |
 | root `Cargo.toml`, `Cargo.lock` | the HyperTK entries existed; the lock updated offline | R6: `ron = { version = "0.12", default-features = false, features = ["std"] }` | — | none |
 | logic `lib.rs`, `*/mod.rs` | `keyboard/mod.rs`: `desktop_keys`, `desktop_layout` | — | R1: `core/mod.rs` `pub mod raise;` | — |
-| `data/org.hyperde.shell.gschema.xml` | `keyboard-modes` (section 11; also NEXT-PORT R3) | R1: enums, three child schemas | R3: done | reads it |
+| hyper-shell-logic's `catalogue/shell.rs` (was the shell's GSettings schema file) | `keyboard_modes` (section 11; also NEXT-PORT R3) | R1: choices, three tables | R3: done | reads it |
 | `LICENSES/`, `NOTICE` | nothing | R7 (mpvbackground, DMS) | — | its paragraph (contract) |
 | `docs/SHELL.md`, `docs/PORT-MAP.md` | SHELL.md's notes (done by this contract); PORT-MAP sections 8 and 9: P4's new files (section 13) | R8 | PORT-MAP's new files (its requests to others) | — |
 
@@ -425,9 +443,9 @@ false` and the key bindings of the compare's scenes) belongs to the owner of
 that file (the fixes agent's list names it) or to the integration after the
 build phase; shell-core does not edit it.
 
-`core/settings.rs` is next-core's (NEXT-PORT.md section 2): a key added to
-`org.hyperde.shell` later needs next-core's prop; P5's keys live in their own
-schemas with their own settings objects (`idle/settings.rs`,
+`core/settings.rs` is next-core's (NEXT-PORT.md section 2): a top-level key added to
+the shell's catalogue later needs next-core's prop; P5's keys live in their own
+sections with their own settings objects (`idle/settings.rs`,
 `screensaver/settings.rs`).
 
 ## 13. File mapping
@@ -480,7 +498,7 @@ The QML's texts, with their levels:
 
 | text | level | file |
 |---|---|---|
-| `Lock: the session is locked already, and Hyprland lets no other lock take over without misc:allow_session_lock_restore` | warn | lock/lock.rs |
+| `Lock: the session is locked already, and HyperWM lets no other lock take over without misc:allow_session_lock_restore` | warn | lock/lock.rs |
 | `Lock: the compositor did not lock the session` | warn | lock/lock.rs |
 | `Keyboard: the runtime has no input method (InputMethod, VirtualKeyboard): only the shell's own fields get typed into` | info (the bridge made without a `present` adapter) | keyboard/keyboard.rs |
 | `Keyboard: the runtime has no AT-SPI focus tracking (AccessibleFocus): fields of Xwayland apps are not followed` | info (the bridge made without an `available` adapter) | keyboard/keyboard.rs |
@@ -542,7 +560,7 @@ around the build), scripts written by the test (`auth` / `prompt-off
 - `lock` (headless: no compositor): `lock()` closes the overlays, picks the
   focused screen, writes the marker under a test runtime directory ("1\n",
   "0\n"), binds `ShellState::locked`; a marker "1" at `new` locks; the guard's
-  decisions through a headless `HyprlandState`'s answered requests (`j/locked`
+  decisions through a headless `HyperwmState`'s answered requests (`j/locked`
   false → lock asked; true with restore allowed → asked, without → the warning
   once); the watch's 20 attempts give up with the warning; `unlocked` → 300 ms
   → unlocked, overlays closed, marker "0"; a lock during the unlock keeps it
@@ -567,13 +585,13 @@ around the build), scripts written by the test (`auth` / `prompt-off
   status bar's icons; the notification cards and shelf for 0, 1, 3 and 6
   notifications with `room` values; the media buttons.
 - `tests/rig_lock.rs`: the shell with `HYPER_SHELL_MODULES=Lock`, the fake
-  libpam and its script: `ipc shell lock` → `hyprctl -j locked` true and a
+  libpam and its script: `ipc shell lock` → `hyperctl -j locked` true and a
   lock surface on both outputs (grim shows the lock screen's colours on HTK-1
   and HTK-2, the active one with the lock icon's area); `hypertk-keyboard type
   wrong-made-up`, `key Return` → the transcript has `answer 0 mismatch`,
   `ipc lock isLocked` stays true, the bouncer shows the error colour; `type
   right-made-up`, `key Return` → `answer 0 match`, within 2 s `isLocked` false
-  and `hyprctl -j locked` false; the marker file under the rig's runtime
+  and `hyperctl -j locked` false; the marker file under the rig's runtime
   directory says "0"; with `HYPER_SHELL_INPUT` tablet mode `lock showBouncer`
   then `lock tapKey` of the password's letters and `enter` unlock the same way
   (the phone keyboard on HTK-1 made active by a `hypertk-pointer` click).
@@ -605,14 +623,14 @@ around the build), scripts written by the test (`auth` / `prompt-off
   with a content type and surrounding text, records `commit_string`,
   `delete_surrounding_text`, `done` and its key events, as
   hypertk-svc-wayland.md section 9.4 builds its rig client; it moves to HTK-1
-  or HTK-2 with a Hyprland dispatch): the client focused on HTK-1 (6.5 inches)
+  or HTK-2 with a HyperWM dispatch): the client focused on HTK-1 (6.5 inches)
   → `keyboard state` shown, style android, mode frame, `frameInset` equal to
-  `frame_inset_px` of the output's metrics, Hyprland's reserved bottom area
+  `frame_inset_px` of the output's metrics, HyperWM's reserved bottom area
   grows by it (`common::reserved`); `keyboard tap` of `h`, `i` → the client
   receives commit strings "h", "i"; `delete` → a BackSpace key or
   `delete_surrounding_text`; on HTK-2 (13.3 inches) → style desktop, docked
   (`frameInset` = `desktop_frame_inset_px`), the dock key (`tap dock`) makes it
-  float (`frameInset` 0, `keyboard-modes` in the test's dconf says
+  float (`frameInset` 0, `keyboard_modes` in the test's state file says
   "floating"), `place` moves it; `hide` and the grace when the client closes.
 
 **p4-keyboard-phone**
@@ -667,26 +685,23 @@ and every stub `allow` removed; `cargo build --offline -p hyper-shell` and
 everything that passed before); its files are clean under clippy `-D warnings`
 and the glibc check (rustup's musl toolchain); `cargo check --offline
 --workspace --all-targets` passes; its rig tests pass in the rig
-(`HYPERTK_RIG_HYPRLAND=<the Hyprland binary> cargo xtask rig run --instance
-<slug> -- cargo test --offline -p hyper-shell --test <its rig test> --
---ignored --test-threads=1`, the Hyprland path on the command line only, the
-helper programs built in its target directory and passed as
+(`cargo test --offline --locked -p hyper-shell --test <its rig test> --
+--ignored --test-threads=1` after `cargo build -p hyper-shell -p hyper-settings`:
+each test starts its own rig around the shell binary, docs/SHELL.md section
+17; the helper programs built in its target directory and passed as
 `HYPERTK_POINTER`, `HYPERTK_KEYBOARD`, `HYPERTK_TOPLEVEL`); `cargo xtask
 license-check` and `check-glibc` pass. The result lists what passes with
 numbers (from every `test result:` line) and every contract issue.
 
-## 17. The comparison with the QML shell (fleet-3 integration)
+## 17. Rendering decisions against the QML original (fleet-3 integration)
 
-The QML shell (`qs -p ../hyper-shell`) and the Rust shell ran side by side
-through `cargo xtask shell start` with four output setups (two outputs at
-scales 1 and 1.5 and swapped, an 8" output for the floating phone keyboard,
-and the Notifications module added): the lock screen locked and with the
-bouncer, the phone keyboard (letters, symbols, more keys), the desktop
-keyboard docked and floating, and the password dots after `lock tapKey`. The
-QML was never driven through authentication (its PAM conversation would run
-for the real account). Every key rectangle (34 phone keys, 67 desktop keys)
-and the keyboard geometry agree to within 1e-3 px; every background, key,
-Enter, field and band colour is the same RGB.
+While fleet 3 was built, the QML original and the Rust shell ran side by side in the rig with four output setups (two
+outputs at scales 1 and 1.5 and swapped, an 8" output for the floating phone keyboard, and the Notifications module
+added): the lock screen locked and with the bouncer, the phone keyboard (letters, symbols, more keys), the desktop
+keyboard docked and floating, and the password dots after `lock tapKey`. That comparison is removed (docs/SHELL.md
+section 19); what it decided is kept here. The QML was never driven through authentication (its PAM conversation would
+run for the real account). Every key rectangle (34 phone keys, 67 desktop keys) and the keyboard geometry agreed to
+within 1e-3 px; every background, key, Enter, field and band colour was the same RGB.
 
 **Fixed.** The Back button's row, the password field's submit button and
 Caps Lock row, the lock notifications' shelf and the docked desktop

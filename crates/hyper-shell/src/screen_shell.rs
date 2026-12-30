@@ -13,14 +13,14 @@ use crate::context::Shell;
 use crate::core::screen_profile::{ScreenInfo, ScreenProfile};
 use crate::debug::profile_overlay::ProfileOverlay;
 use crate::frame::edge_exclusion::{EdgeExclusion, ExclusionEdge};
-use crate::frame::edge_pull::EdgePull;
 use crate::frame::frame_window::FrameWindow;
 use crate::frame::small_screen_layout::SmallScreenLayout;
 
-/// Everything the shell shows on one screen: the frame with the panel and the dock, the pull from the top edge for the
-/// shade over a fullscreen window (`EdgePull`), one window at a time on a phone-sized screen (`SmallScreenLayout`), the
-/// four surfaces that keep windows out of the bands (and of the dock along its edge, and at the bottom of the on-screen
-/// keyboard lying over the bottom band), and with HYPER_SHELL_DEBUG=1 the profile overlay.
+/// Everything the shell shows on one screen: the frame with the panel and the dock (the pull from the top edge for the
+/// shade over a fullscreen window is HyperWM's, offered to the gesture router in `embedded/gestures.rs`), one window at
+/// a time on a phone-sized screen (`SmallScreenLayout`), the four surfaces that keep windows out of the bands (and of
+/// the dock along its edge, and at the bottom of the on-screen keyboard lying over the bottom band), and with
+/// HYPER_SHELL_DEBUG=1 the profile overlay.
 #[allow(
     dead_code,
     reason = "the screen's profile is its interface for later phases' modules"
@@ -28,13 +28,57 @@ use crate::frame::small_screen_layout::SmallScreenLayout;
 pub struct ScreenShell {
     pub profile: Rc<ScreenProfile>,
     pub frame: Rc<FrameWindow>,
-    /// The pull from the top edge for the shade over a fullscreen window, which covers the panel.
-    pub edge_pull: Rc<EdgePull>,
     /// One window at a time on a phone-sized screen.
     pub small_screen_layout: Rc<SmallScreenLayout>,
     /// Top, bottom, left, right.
     pub exclusions: Vec<Rc<EdgeExclusion>>,
     pub debug: Option<Rc<ProfileOverlay>>,
+    /// Inside HyperWM: the profile handed to the compositor as the output's style (docs/SHELL-P7.md section 6).
+    output_style: Option<OutputStyleFeed>,
+}
+
+/// The screen profile's density, frame radius and touch-first flag sent with `set_output_style` on start and on
+/// every change; `None` when the screen's shell closes.
+struct OutputStyleFeed {
+    compositor: hypertk::embedded::services::Compositor,
+    screen: String,
+    _effect: hypertk::Effect,
+}
+
+impl OutputStyleFeed {
+    fn new(
+        compositor: hypertk::embedded::services::Compositor,
+        profile: &Rc<ScreenProfile>,
+    ) -> OutputStyleFeed {
+        let screen = profile.screen.name.clone();
+        let effect = {
+            let (compositor, screen, profile) =
+                (compositor.clone(), screen.clone(), profile.clone());
+            hypertk::effect(move || {
+                let style = crate::embedded::host_calls::Style {
+                    px_per_dp: profile.px_per_dp.get(),
+                    frame_radius: profile.frame_radius.get(),
+                    touch_first: profile.touch_first.get(),
+                };
+                hypertk::untracked(|| {
+                    crate::embedded::host_calls::set_output_style(
+                        &compositor,
+                        &screen,
+                        Some(style),
+                    );
+                });
+            })
+        };
+        OutputStyleFeed {
+            compositor,
+            screen,
+            _effect: effect,
+        }
+    }
+
+    fn close(&self) {
+        crate::embedded::host_calls::set_output_style(&self.compositor, &self.screen, None);
+    }
 }
 
 impl ScreenShell {
@@ -44,14 +88,6 @@ impl ScreenShell {
         let profile = ScreenProfile::new(shell, ScreenInfo::from_screen(screen));
         let name = profile.screen.name.clone();
         let frame = FrameWindow::new(shell, profile.clone())?;
-        // The pull from the top edge for the shade over a fullscreen window, which covers the panel.
-        let edge_pull = match EdgePull::new(shell, profile.clone()) {
-            Ok(edge_pull) => edge_pull,
-            Err(error) => {
-                frame.close();
-                return Err(error);
-            }
-        };
         // One window at a time on a phone-sized screen.
         let small_screen_layout = SmallScreenLayout::new(shell, profile.clone());
         let mut exclusions: Vec<Rc<EdgeExclusion>> = Vec::new();
@@ -62,7 +98,6 @@ impl ScreenShell {
             let exclusion = match EdgeExclusion::new(shell, &name, edge) {
                 Ok(exclusion) => exclusion,
                 Err(error) => {
-                    edge_pull.close();
                     frame.close();
                     exclusions.iter().for_each(|exclusion| exclusion.close());
                     return Err(error);
@@ -96,7 +131,6 @@ impl ScreenShell {
             match ProfileOverlay::new(shell, profile.clone()) {
                 Ok(overlay) => Some(overlay),
                 Err(error) => {
-                    edge_pull.close();
                     frame.close();
                     exclusions.iter().for_each(|exclusion| exclusion.close());
                     return Err(error);
@@ -105,10 +139,12 @@ impl ScreenShell {
         } else {
             None
         };
+        let output_style = crate::embedded::compositor()
+            .map(|compositor| OutputStyleFeed::new(compositor, &profile));
         Ok(Rc::new(ScreenShell {
+            output_style,
             profile,
             frame,
-            edge_pull,
             small_screen_layout,
             exclusions,
             debug,
@@ -117,13 +153,15 @@ impl ScreenShell {
 
     /// Closes every window of the screen.
     pub fn close(&self) {
+        if let Some(output_style) = &self.output_style {
+            output_style.close();
+        }
         if let Some(debug) = &self.debug {
             debug.close();
         }
         for exclusion in &self.exclusions {
             exclusion.close();
         }
-        self.edge_pull.close();
         self.frame.close();
     }
 }
@@ -193,5 +231,29 @@ mod tests {
             size(ExclusionEdge::Bottom, Edge::Right, 200.0, false),
             200.0
         );
+    }
+
+    #[test]
+    fn the_output_style_follows_the_profile_and_ends_with_none() {
+        use crate::core::screen_profile::{ScreenInfo, ScreenProfile};
+        use crate::embedded::host_calls::testing::{compositor, output};
+
+        let shell =
+            crate::context::ShellContext::headless(crate::context::HeadlessOptions::default());
+        let info = ScreenInfo::fixed("A", 1280.0, 720.0, 1.0);
+        let ratio = info.device_pixel_ratio.clone();
+        let profile = ScreenProfile::new(&shell, info);
+        let (host, services) = compositor(vec![output(1, "A", false)]);
+        let feed = super::OutputStyleFeed::new(services, &profile);
+        let first = host.take_calls();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].starts_with("set_output_style 1 "), "{first:?}");
+        assert!(!first[0].ends_with("none"), "{first:?}");
+        ratio.set(2.0);
+        let second = host.take_calls();
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_ne!(second, first, "the density changed");
+        feed.close();
+        assert_eq!(host.take_calls(), ["set_output_style 1 none"]);
     }
 }

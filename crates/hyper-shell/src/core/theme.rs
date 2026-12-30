@@ -8,6 +8,16 @@
 // colours of the image decoded at AOSP's extraction size (matugen's `--source-color-index 0`). Images are decoded and
 // quantised on a worker thread; the result replaces the scheme on the main thread.
 //
+// The colour source is Android's wallpaper colours / basic colours (docs/SETTINGS.md section 5.1), which Theme.qml did
+// not have: with `theme-source` "accent" the colours come from `seed-color`; with "wallpaper" (the default) from
+// `theme-wallpaper`, the image they were last taken from, and from `seed-color` while it is empty. The theme never reads
+// `wallpaper` itself: `ThemeWallpaper` copies it into `theme-wallpaper` while the still wallpaper is shown (the video
+// wallpaper is off) and leaves `theme-wallpaper` alone while the video plays, so that the colours stay when the
+// wallpaper turns to a video, also when the image is changed meanwhile by any program. The upgrade takes the image once
+// (`Settings::adopt_theme_wallpaper`). Every other program that computes this palette (HyperWM's overview, hyper-dialog,
+// hyper-screenshot) must read `theme-source` and `theme-wallpaper` the same way. The settings window, which runs in the
+// shell, computes nothing: its style previews wear `scheme` itself (through its host's theme).
+//
 // Owner: shell-core.
 
 use std::cell::{Cell, RefCell};
@@ -20,10 +30,11 @@ use hyper_shell_logic::core::baseline;
 use hypertk::core::geom::Color;
 use hypertk::core::{EventLoop, Registration, Sender};
 use hypertk::{Memo, Prop, Subscription, Timer};
+use hypertk_color::ScoreOptions;
 use hypertk_color::utils::string::argb_from_hex;
-use hypertk_color::{OnContainerTones, ScoreOptions, SpecVersion};
 
 use crate::core::settings::Settings;
+use crate::wallpaper::video::settings::WallpaperVideoSettings;
 
 /// Role name (QML's camel case: `primaryContainer`) → `[dark, light]`.
 pub type RoleTable = BTreeMap<String, [Color; 2]>;
@@ -37,7 +48,8 @@ type ImageResult = (u64, Result<RoleTable, String>);
 /// The interval of the `regenerate` timer: settings can change several of the sources at once.
 pub const REGENERATE_MS: u64 = 50;
 
-/// Material You: the colour roles of Material 3 from the wallpaper image or, without one, from the seed colour.
+/// Material You: the colour roles of Material 3 from the theme's wallpaper image (`theme-wallpaper`, with
+/// `theme-source` "wallpaper") or from the seed colour (`theme-source` "accent", or no image).
 #[allow(
     dead_code,
     reason = "every colour role of Core/Theme.qml; later phases read the ones P1 does not"
@@ -45,7 +57,8 @@ pub const REGENERATE_MS: u64 = 50;
 pub struct Theme {
     /// `dark`: `Settings.darkMode`.
     pub dark: Memo<bool>,
-    /// `source`: `Settings.wallpaper`.
+    /// `source`: the image the colours come from, '' for the seed: `theme-wallpaper` with `theme-source` "wallpaper",
+    /// '' with "accent" (`source_of`).
     pub source: Memo<String>,
     /// `seed`: `Settings.seedColor`.
     pub seed: Memo<String>,
@@ -115,7 +128,9 @@ impl Theme {
         };
         let source = {
             let settings = settings.clone();
-            Memo::new(move || settings.wallpaper.get())
+            Memo::new(move || {
+                source_of(&settings.theme_source.get(), settings.theme_wallpaper.get())
+            })
         };
         let seed = {
             let settings = settings.clone();
@@ -204,7 +219,8 @@ impl Theme {
             }
         });
         if let Some(timer) = &theme.regenerate {
-            // onSourceChanged, onSeedChanged, onSchemeTypeChanged: regenerate.restart().
+            // onSourceChanged, onSeedChanged, onSchemeTypeChanged: regenerate.restart(). `source` follows
+            // `theme-source` and `theme-wallpaper`.
             let mut subscriptions = theme._subscriptions.borrow_mut();
             for memo in [&theme.source, &theme.seed, &theme.scheme_type] {
                 let timer = timer.clone();
@@ -242,7 +258,7 @@ impl Theme {
         Color::new(color.r, color.g, color.b, alpha)
     }
 
-    /// `generate()`: the scheme from the wallpaper image (when `source` is set) or the seed, replacing `scheme` when it
+    /// `generate()`: the scheme from the theme's image (when `source` is set) or the seed, replacing `scheme` when it
     /// gives colours; when it gives none, the scheme stays and a warning is logged
     /// (`` `the theme got no colours: ${error}` ``).
     pub fn generate(&self) {
@@ -280,6 +296,61 @@ impl Theme {
                     source_color_of_image(&path).map(|argb| role_table_for(argb, &scheme_type));
                 self.apply(result);
             }
+        }
+    }
+}
+
+/// The image the colours come from for a `theme-source` and a `theme-wallpaper`: the image with "wallpaper" (and any
+/// nick but "accent"), '' (the seed) with "accent". The rule is hyper-shell-logic's, which hyper-dialog and
+/// hyper-screenshot apply too.
+pub fn source_of(theme_source: &str, theme_wallpaper: String) -> String {
+    hyper_shell_logic::core::theme_source::image_of(theme_source, theme_wallpaper)
+}
+
+/// The shell's keeper of `theme-wallpaper` (docs/SETTINGS.md section 5.1), which lives as long as the shell: it takes
+/// the image once on the upgrade (`Settings::adopt_theme_wallpaper`, also while the video wallpaper plays), then writes
+/// `wallpaper` into `theme-wallpaper` at the start and whenever either changes while the video wallpaper is off, and
+/// never while it is on. The shell keeps it rather than the settings window, so that every writer of `wallpaper` (the
+/// window, `shell wallpaper`, gsettings) is covered.
+pub struct ThemeWallpaper {
+    /// The video wallpaper's keys (`enabled`); held for their binding.
+    _video: Rc<WallpaperVideoSettings>,
+    /// `wallpaper` while the still wallpaper is shown, `None` while the video plays.
+    _followed: Memo<Option<String>>,
+    _subscription: Subscription,
+}
+
+impl ThemeWallpaper {
+    /// Keeps `settings`' `theme-wallpaper` by `video`'s `enabled`.
+    pub fn keep(settings: &Rc<Settings>, video: Rc<WallpaperVideoSettings>) -> ThemeWallpaper {
+        if settings.adopt_theme_wallpaper() {
+            log::info!(
+                "theme: the colours' image is the wallpaper's: {:?}",
+                settings.theme_wallpaper.get_untracked()
+            );
+        }
+        let followed = {
+            let (settings, video) = (settings.clone(), video.clone());
+            Memo::new(move || (!video.enabled.get()).then(|| settings.wallpaper.get()))
+        };
+        let follow = {
+            let settings = settings.clone();
+            move |image: &Option<String>| match image {
+                Some(image) => {
+                    if settings.theme_wallpaper.get_untracked() != *image {
+                        log::info!("theme: theme-wallpaper follows the wallpaper: {image:?}");
+                    }
+                    settings.theme_wallpaper.set(image.clone());
+                }
+                None => log::info!("theme: the video wallpaper plays; theme-wallpaper stays"),
+            }
+        };
+        follow(&followed.get_untracked());
+        let subscription = followed.on_change(follow);
+        ThemeWallpaper {
+            _video: video,
+            _followed: followed,
+            _subscription: subscription,
         }
     }
 }
@@ -327,25 +398,19 @@ pub fn variant_of(scheme_type: &str) -> hypertk_color::dynamiccolor::Variant {
         .unwrap_or(hypertk_color::dynamiccolor::Variant::TonalSpot)
 }
 
-/// Every role of a scheme type from a source colour (ARGB): `hypertk_color::theme::role_table_with(source,
-/// variant_of(scheme_type), 0.0, SpecVersion::Spec2021, OnContainerTones::Original2021)` (the light on*Container roles
-/// at tone 10, as matugen), by `Role::camel_name()`.
+/// Every role of a scheme type from a source colour (ARGB): `hypertk_color::scheme::shell_role_table(source,
+/// variant_of(scheme_type), 0.0)` (the 2021 spec, the light on*Container roles at tone 10 as matugen; the one function
+/// every program that shares the shell's palette calls), by `Role::camel_name()`.
 pub fn role_table_for(source: u32, scheme_type: &str) -> RoleTable {
-    hypertk_color::theme::role_table_with(
-        source,
-        variant_of(scheme_type),
-        0.0,
-        SpecVersion::Spec2021,
-        OnContainerTones::Original2021,
-    )
-    .into_iter()
-    .map(|colors| {
-        (
-            colors.role.camel_name(),
-            [color_of_argb(colors.dark), color_of_argb(colors.light)],
-        )
-    })
-    .collect()
+    hypertk_color::scheme::shell_role_table(source, variant_of(scheme_type), 0.0)
+        .into_iter()
+        .map(|colors| {
+            (
+                colors.role.camel_name(),
+                [color_of_argb(colors.dark), color_of_argb(colors.light)],
+            )
+        })
+        .collect()
 }
 
 /// The source colour of an image file: decoded at `hypertk_color::theme::extraction_size` of its size, the first of
@@ -416,6 +481,36 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_scheme_function_equals_the_old_computation_for_the_default_seed() {
+        use hypertk_color::{OnContainerTones, SpecVersion};
+        // What `role_table_for` computed before hypertk-color had `scheme::shell_role_table`.
+        let old = hypertk_color::theme::role_table_with(
+            0xff67_50a4,
+            variant_of("scheme-tonal-spot"),
+            0.0,
+            SpecVersion::Spec2021,
+            OnContainerTones::Original2021,
+        );
+        let table = role_table_for(0xff67_50a4, "scheme-tonal-spot");
+        assert_eq!(table.len(), old.len());
+        for colors in old {
+            let pair = &table[&colors.role.camel_name()];
+            assert_eq!(
+                pair[0],
+                color_of_argb(colors.dark),
+                "{:?} dark",
+                colors.role
+            );
+            assert_eq!(
+                pair[1],
+                color_of_argb(colors.light),
+                "{:?} light",
+                colors.role
+            );
+        }
+    }
+
+    #[test]
     fn pick_reads_the_mode_and_falls_back() {
         let settings = Settings::in_memory(true);
         let theme = Theme::new(&settings, None);
@@ -477,7 +572,7 @@ mod tests {
         let settings = Settings::in_memory(true);
         let theme = Theme::new(&settings, None);
         settings
-            .wallpaper
+            .theme_wallpaper
             .set(fixture("red-600.png").display().to_string());
         theme.generate();
         assert_eq!(
@@ -486,7 +581,7 @@ mod tests {
         );
         // An unreadable image leaves the scheme.
         settings
-            .wallpaper
+            .theme_wallpaper
             .set(fixture("missing.png").display().to_string());
         theme.generate();
         assert_eq!(
@@ -523,7 +618,7 @@ mod tests {
         );
         // The image is read on a worker; its result lands on the loop.
         settings
-            .wallpaper
+            .theme_wallpaper
             .set(fixture("red-600.png").display().to_string());
         run_for(&event_loop, Duration::from_millis(400));
         assert_eq!(theme.generated(), 3);
@@ -531,5 +626,224 @@ mod tests {
             *theme.scheme.get(),
             role_table_for(0xffe5_3935, "scheme-expressive")
         );
+        // The colour source regenerates too: the accent's colours, then the image's again.
+        settings.theme_source.set("accent".into());
+        run_for(&event_loop, Duration::from_millis(150));
+        assert_eq!(theme.generated(), 4);
+        assert_eq!(
+            *theme.scheme.get(),
+            role_table_for(0xff1e_88e5, "scheme-expressive")
+        );
+        settings.theme_source.set("wallpaper".into());
+        run_for(&event_loop, Duration::from_millis(400));
+        assert_eq!(theme.generated(), 5);
+        assert_eq!(
+            *theme.scheme.get(),
+            role_table_for(0xffe5_3935, "scheme-expressive")
+        );
+        // `wallpaper` itself is not a source of the theme.
+        settings
+            .wallpaper
+            .set(fixture("transparent.png").display().to_string());
+        run_for(&event_loop, Duration::from_millis(150));
+        assert_eq!(theme.generated(), 5);
+    }
+
+    fn path(name: &str) -> String {
+        fixture(name).display().to_string()
+    }
+
+    /// The red fixture's scheme (#e53935) and the seed's (#1e88e5), tonal spot.
+    fn red() -> RoleTable {
+        role_table_for(0xffe5_3935, "scheme-tonal-spot")
+    }
+
+    fn blue_seed() -> RoleTable {
+        role_table_for(0xff1e_88e5, "scheme-tonal-spot")
+    }
+
+    /// Google blue, the transparent fixture's colour (the score's fallback).
+    fn google_blue() -> RoleTable {
+        role_table_for(0xff42_85f4, "scheme-tonal-spot")
+    }
+
+    #[test]
+    fn the_accent_source_takes_the_seed_even_with_an_image() {
+        let settings = Settings::in_memory(true);
+        let theme = Theme::new(&settings, None);
+        settings.seed_color.set("#1E88E5".into());
+        settings.theme_wallpaper.set(path("red-600.png"));
+        settings.wallpaper.set(path("red-600.png"));
+        settings.theme_source.set("accent".into());
+        assert_eq!(theme.source.get(), "");
+        theme.generate();
+        assert_eq!(*theme.scheme.get(), blue_seed());
+        // The palette style applies to the accent's colours too.
+        settings.color_scheme.set("scheme-vibrant".into());
+        theme.generate();
+        assert_eq!(
+            *theme.scheme.get(),
+            role_table_for(0xff1e_88e5, "scheme-vibrant")
+        );
+        assert_eq!(source_of("accent", "/a.png".into()), "");
+        assert_eq!(source_of("wallpaper", "/a.png".into()), "/a.png");
+    }
+
+    #[test]
+    fn the_wallpaper_source_takes_theme_wallpaper_and_the_seed_without_one() {
+        let settings = Settings::in_memory(true);
+        let theme = Theme::new(&settings, None);
+        assert_eq!(settings.theme_source.get(), "wallpaper", "the default");
+        settings.seed_color.set("#1E88E5".into());
+        // `wallpaper` alone is not the theme's image: with an empty theme-wallpaper the colours are the seed's.
+        settings.wallpaper.set(path("red-600.png"));
+        theme.generate();
+        assert_eq!(*theme.scheme.get(), blue_seed());
+        settings.theme_wallpaper.set(path("red-600.png"));
+        assert_eq!(theme.source.get(), path("red-600.png"));
+        theme.generate();
+        assert_eq!(*theme.scheme.get(), red());
+        // The palette style applies to the image's colours.
+        settings.color_scheme.set("scheme-expressive".into());
+        theme.generate();
+        assert_eq!(
+            *theme.scheme.get(),
+            role_table_for(0xffe5_3935, "scheme-expressive")
+        );
+        settings.color_scheme.set("scheme-tonal-spot".into());
+        // Emptied, the seed again.
+        settings.theme_wallpaper.set(String::new());
+        theme.generate();
+        assert_eq!(*theme.scheme.get(), blue_seed());
+    }
+
+    #[test]
+    fn theme_wallpaper_follows_the_still_wallpaper_and_freezes_while_the_video_plays() {
+        let settings = Settings::in_memory(true);
+        let video = WallpaperVideoSettings::in_memory();
+        let theme = Theme::new(&settings, None);
+        let _keeper = ThemeWallpaper::keep(&settings, video.clone());
+        assert_eq!(settings.theme_wallpaper.get(), "");
+        // The still wallpaper is shown: the image follows, whoever writes it.
+        settings.wallpaper.set(path("red-600.png"));
+        assert_eq!(settings.theme_wallpaper.get(), path("red-600.png"));
+        theme.generate();
+        assert_eq!(*theme.scheme.get(), red());
+        // The video wallpaper turns on: the colours stay, also when the image is changed or removed meanwhile.
+        video.enabled.set(true);
+        assert_eq!(settings.theme_wallpaper.get(), path("red-600.png"));
+        settings.wallpaper.set(path("transparent.png"));
+        assert_eq!(settings.theme_wallpaper.get(), path("red-600.png"));
+        theme.generate();
+        assert_eq!(*theme.scheme.get(), red());
+        settings.wallpaper.set(String::new());
+        settings.wallpaper.set(path("transparent.png"));
+        assert_eq!(settings.theme_wallpaper.get(), path("red-600.png"));
+        // Off again: the still wallpaper's image is the theme's.
+        video.enabled.set(false);
+        assert_eq!(settings.theme_wallpaper.get(), path("transparent.png"));
+        theme.generate();
+        assert_eq!(*theme.scheme.get(), google_blue());
+        settings.wallpaper.set(String::new());
+        assert_eq!(settings.theme_wallpaper.get(), "");
+    }
+
+    /// The keeper on props bound to the settings files, the video wallpaper's switch and the image written by another
+    /// program (as the settings application and an editor do), each change applied as the settings source applies a
+    /// generation: on, a new image, off; theme_wallpaper is the new image in the state file.
+    #[test]
+    fn theme_wallpaper_follows_the_file_again_when_the_video_turns_off() {
+        use hypertk_luaconf::value::{KeyPath, Value};
+
+        use crate::core::settings::testing::{LuaFixture, run_until, settle};
+        use crate::idle::keys::KeySet;
+        use crate::wallpaper::video::settings::SECTION as VIDEO_SECTION;
+
+        let fixture = LuaFixture::new("theme-wallpaper-bound");
+        let event_loop = EventLoop::new().unwrap();
+        let source = fixture.attached_source(&event_loop);
+        let settings = Settings::bind(&source).unwrap();
+        let video = Rc::new(WallpaperVideoSettings::build(KeySet::bind(
+            &source,
+            VIDEO_SECTION,
+        )));
+        assert!(video.is_bound());
+        let _keeper = ThemeWallpaper::keep(&settings, video);
+        let write = |wallpaper: &str, video: bool| {
+            fixture.write(
+                "hyper-shell.lua",
+                &format!(
+                    "hypershell.config{{ wallpaper = \"{wallpaper}\", wallpaper_video = {{ enabled = {video} }} }}\n"
+                ),
+            );
+        };
+        let stored = || match fixture
+            .source()
+            .get(&KeyPath::parse_dotted("theme_wallpaper"))
+            .unwrap()
+        {
+            Value::Str(path) => path,
+            other => panic!("theme_wallpaper is {other:?}"),
+        };
+        write("/fixture/still-a.png", false);
+        run_until(&event_loop, "still-a", || {
+            stored() == "/fixture/still-a.png"
+        });
+        write("/fixture/still-a.png", true);
+        settle(&event_loop, Duration::from_millis(300));
+        write("/fixture/still-b.png", true);
+        settle(&event_loop, Duration::from_millis(300));
+        assert_eq!(stored(), "/fixture/still-a.png");
+        write("/fixture/still-b.png", false);
+        run_until(&event_loop, "still-b after the video", || {
+            stored() == "/fixture/still-b.png"
+        });
+        assert!(
+            !fixture.read("hyper-shell.lua").contains("theme_wallpaper"),
+            "the state stays out of hyper-shell.lua"
+        );
+    }
+
+    #[test]
+    fn the_keeper_takes_the_still_wallpaper_at_the_start() {
+        // The image changed while the shell was not running, the video off: the start takes it.
+        let settings = Settings::in_memory(true);
+        assert!(settings.adopt_theme_wallpaper(), "the upgrade, here");
+        settings.wallpaper.set(path("red-600.png"));
+        let video = WallpaperVideoSettings::in_memory();
+        let _keeper = ThemeWallpaper::keep(&settings, video);
+        assert_eq!(settings.theme_wallpaper.get(), path("red-600.png"));
+    }
+
+    #[test]
+    fn the_upgrade_takes_the_image_while_the_video_plays() {
+        // Settings as they were before the keys existed: an image set, the video wallpaper on.
+        let settings = Settings::in_memory(true);
+        settings.wallpaper.set(path("red-600.png"));
+        let video = WallpaperVideoSettings::in_memory();
+        video.enabled.set(true);
+        let theme = Theme::new(&settings, None);
+        let _keeper = ThemeWallpaper::keep(&settings, video);
+        assert_eq!(settings.theme_wallpaper.get(), path("red-600.png"));
+        theme.generate();
+        assert_eq!(*theme.scheme.get(), red(), "the colours are what they were");
+        // The video still plays: an image chosen now does not reach the colours.
+        settings.wallpaper.set(path("transparent.png"));
+        assert_eq!(settings.theme_wallpaper.get(), path("red-600.png"));
+    }
+
+    #[test]
+    fn the_upgrade_happens_once() {
+        // The first start took an empty wallpaper with the video on; an image chosen later while the video plays is
+        // not taken by the next start (an empty theme-wallpaper is not a first run).
+        let settings = Settings::in_memory(true);
+        let video = WallpaperVideoSettings::in_memory();
+        video.enabled.set(true);
+        drop(ThemeWallpaper::keep(&settings, video.clone()));
+        assert_eq!(settings.theme_wallpaper.get(), "");
+        settings.wallpaper.set(path("red-600.png"));
+        let _again = ThemeWallpaper::keep(&settings, video);
+        assert_eq!(settings.theme_wallpaper.get(), "");
+        assert!(!settings.adopt_theme_wallpaper());
     }
 }

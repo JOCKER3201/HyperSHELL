@@ -118,12 +118,12 @@ impl OptionRow {
             });
         }
         let top_radius = {
-            let (first, dp) = (first.clone(), dp.clone());
-            Memo::new(move || dp(if first.get() { 20.0 } else { 4.0 }) as f32)
+            let (first, profile) = (first.clone(), profile.clone());
+            Memo::new(move || profile.group_radius(first.get()) as f32)
         };
         let bottom_radius = {
-            let (last, dp) = (last.clone(), dp.clone());
-            Memo::new(move || dp(if last.get() { 20.0 } else { 4.0 }) as f32)
+            let (last, profile) = (last.clone(), profile.clone());
+            Memo::new(move || profile.group_radius(last.get()) as f32)
         };
         let round = |rectangle: &Rectangle| {
             let top = top_radius.clone();
@@ -208,8 +208,8 @@ impl OptionRow {
         item.add_child(&ring);
         ring.anchors().fill(Some(&item));
         {
-            let dp = dp.clone();
-            ring.radius.bind(move || dp(8.0) as f32);
+            let profile = profile.clone();
+            ring.radius.bind(move || profile.surface_radius(8.0) as f32);
         }
         ring.color.set(Color::TRANSPARENT);
         {

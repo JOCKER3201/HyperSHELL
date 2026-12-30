@@ -14,7 +14,6 @@ pub mod fake_services;
 pub mod pipewire;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -40,7 +39,7 @@ pub fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool 
     }
 }
 
-/// A monitor as `hyprctl monitors -j` reports it.
+/// A monitor as `hyperctl monitors -j` reports it.
 #[derive(Clone, Debug)]
 pub struct Monitor {
     pub name: String,
@@ -73,7 +72,7 @@ pub fn monitors() -> Vec<Monitor> {
         .collect()
 }
 
-/// The monitor Hyprland has the focus on (`ShellState::focused_screen()`).
+/// The monitor HyperWM has the focus on (`ShellState::focused_screen()`).
 pub fn focused_monitor() -> Monitor {
     let all = monitors();
     all.iter()
@@ -91,7 +90,8 @@ pub fn layers_of(namespace: &str) -> Vec<common::LayerInfo> {
         .collect()
 }
 
-/// A program HyperTK builds (`$variable`, else the test's own or HyperTK's target directory: `common::hypertk_program`).
+/// A program HyperTK builds (`$variable`, else the test's own or HyperTK's target directory:
+/// `common::hypertk_program`).
 fn hypertk_program(name: &str, variable: &str) -> PathBuf {
     common::hypertk_program(name, variable)
 }
@@ -99,7 +99,7 @@ fn hypertk_program(name: &str, variable: &str) -> PathBuf {
 /// Pointer steps on a monitor (`hypertk-pointer --output NAME --extent W H STEPS...`).
 pub fn pointer(monitor: &Monitor, steps: &[&str]) {
     let (width, height) = monitor.logical();
-    let status = Command::new(hypertk_program("hypertk-pointer", "HYPERTK_POINTER"))
+    let status = crate::common::rig_command(hypertk_program("hypertk-pointer", "HYPERTK_POINTER"))
         .args(["--output", &monitor.name, "--extent"])
         .args([width.round().to_string(), height.round().to_string()])
         .args(steps)
@@ -122,10 +122,11 @@ pub fn click(monitor: &Monitor, (x, y): (f64, f64)) {
 
 /// Keyboard steps (`hypertk-keyboard STEPS...`: `type TEXT`, `key CHORD`, `wait MS`).
 pub fn keyboard(steps: &[&str]) {
-    let status = Command::new(hypertk_program("hypertk-keyboard", "HYPERTK_KEYBOARD"))
-        .args(steps)
-        .status()
-        .expect("hypertk-keyboard");
+    let status =
+        crate::common::rig_command(hypertk_program("hypertk-keyboard", "HYPERTK_KEYBOARD"))
+            .args(steps)
+            .status()
+            .expect("hypertk-keyboard");
     assert!(status.success(), "hypertk-keyboard: {status}");
 }
 

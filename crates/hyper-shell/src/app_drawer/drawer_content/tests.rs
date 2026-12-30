@@ -197,7 +197,7 @@ fn expected_layout(profile: &ScreenProfile) -> Layout {
     let mode = all_apps_layout::mode(profile.large_screen.get(), profile.touch_first.get());
     let area = profile.drawer_area.get();
     let dp = |value: f64| profile.dp(value);
-    all_apps_layout::layout(&all_apps_layout::Input {
+    all_apps_layout::layout_for_screen(&all_apps_layout::Input {
         mode,
         area_width: area.width,
         area_height: area.height,
@@ -305,14 +305,8 @@ fn the_grid_makes_cells_for_the_results_in_the_list_zone() {
     let f = desktop(6);
     f.open();
     let metrics = f.content.metrics.get();
-    assert_eq!(
-        f64::from(f.content.grid.cell_width.get()),
-        metrics.slot_width
-    );
-    assert_eq!(
-        f64::from(f.content.grid.cell_height.get()),
-        metrics.slot_height
-    );
+    assert!((f64::from(f.content.grid.cell_width.get()) - metrics.slot_width).abs() < 1e-3);
+    assert!((f64::from(f.content.grid.cell_height.get()) - metrics.slot_height).abs() < 1e-3);
     let area = f.content.area.get();
     let cell = f.content.icon_rect_of(0).expect("the first cell is made");
     // The first cell's icon: the grid's place in the sheet, the cell's icon in the slot.
@@ -387,6 +381,82 @@ fn a_search_starts_its_first_result_with_enter() {
     assert_eq!(f.content.results.get()[0].key, "org.example.RigFiles");
     assert!(f.key(Keysym::RETURN));
     assert_eq!(f.launched(), ["org.example.RigFiles"]);
+}
+
+// The dev hook's path on a window without a `wl_surface` (the embedded shell): the same keys without a `KeyEvent`.
+#[test]
+fn a_played_keysym_without_a_surface_starts_the_search_s_first_result() {
+    let f = fixture_with(
+        POINTER,
+        1280.0,
+        720.0,
+        Some(24.0),
+        vec![
+            entry("org.example.RigFiles", "Rig Files"),
+            entry("org.example.RigClock", "Rig Clock"),
+        ],
+    );
+    f.open();
+    f.content.search.text.set("Rig F".to_owned());
+    assert_eq!(
+        hypertk::batch(|| f.content.handle_played_keysym(Keysym::RETURN)),
+        Some(true)
+    );
+    assert_eq!(f.launched(), ["org.example.RigFiles"]);
+    assert_eq!(
+        f.shell.shell_state.drawer_state(SCREEN),
+        DrawerState::Closing
+    );
+}
+
+#[test]
+fn a_played_keysym_without_a_surface_leaves_an_open_menu_alone() {
+    let f = desktop(4);
+    f.open();
+    assert_eq!(
+        hypertk::batch(|| f.content.handle_played_keysym(Keysym::DOWN)),
+        Some(true)
+    );
+    assert!(f.content.grid_keys.get());
+    assert!(f.key(Keysym::MENU));
+    assert!(f.content.menu.opened.get());
+    assert_eq!(
+        hypertk::batch(|| f.content.handle_played_keysym(Keysym::ESCAPE)),
+        None,
+        "the menu takes the event, which this path has not"
+    );
+    assert!(f.content.menu.opened.get());
+}
+
+// On a screen wider than 16:9 the grid, the header and the scroll thumb stand in a box of the screen's height × 16 / 9
+// centred in all apps' area (the width a 16:9 screen of the same height gives the grid).
+#[test]
+fn on_a_wide_screen_the_grid_stands_in_a_sixteen_by_nine_box() {
+    let f = fixture_with(POINTER, 3440.0, 720.0, Some(34.0), entries(40));
+    f.open();
+    let m = f.content.metrics.get();
+    let box_width = m.content.width.min(720.0 * 16.0 / 9.0);
+    assert!(box_width < m.content.width, "the screen is wider than 16:9");
+    assert!((m.grid_area_width - box_width).abs() < 1e-6);
+    assert!((m.grid_area_x - (m.content.x + (m.content.width - box_width) / 2.0)).abs() < 1e-6);
+    assert!(m.grid_x >= m.grid_area_x);
+    assert!(m.grid_x + m.grid_width <= m.grid_area_x + m.grid_area_width + 1e-6);
+    assert!(
+        (m.grid_x * 2.0 + m.grid_width - (m.grid_area_x * 2.0 + m.grid_area_width)).abs() < 1e-6
+    );
+    assert!(m.header_x >= m.grid_area_x);
+    assert!(m.header_x + m.header_width <= m.grid_area_x + m.grid_area_width + 1e-6);
+    // The scroll thumb stands at the box's right edge.
+    let thumb = &f.content.scroll_thumb.item;
+    let right = f64::from(thumb.x.get() + thumb.width.get());
+    assert!(
+        (right - (m.grid_area_x + m.grid_area_width)).abs() < 0.5,
+        "thumb right {right}, box {} + {}",
+        m.grid_area_x,
+        m.grid_area_width
+    );
+    // The list zone the grid stands in has the grid's width and x.
+    assert!((f64::from(f.content.list_zone.item.x.get()) - m.grid_x).abs() < 0.5);
 }
 
 #[test]
@@ -526,7 +596,7 @@ fn a_mouse_drag_past_the_slop_lifts_at_once_without_a_menu() {
 
 #[test]
 fn the_all_apps_zone_is_published_after_16_ms_with_the_cells_in_view() {
-    let f = desktop(60);
+    let f = desktop(600);
     f.open();
     run_for(ms(50));
     let zone = f
@@ -541,7 +611,7 @@ fn the_all_apps_zone_is_published_after_16_ms_with_the_cells_in_view() {
     let view = f.content.grid.item.map_to_item(ItemPoint::ZERO, None);
     let height = f64::from(f.content.grid.item.height.get());
     assert!(!zone.cells.is_empty());
-    assert!(zone.cells.len() < 60, "not every app is in view");
+    assert!(zone.cells.len() < 600, "not every app is in view");
     for cell in &zone.cells {
         let centre = cell.icon_center.expect("a centre");
         assert!(centre.y >= f64::from(view.y) && centre.y <= f64::from(view.y) + height);
@@ -806,4 +876,36 @@ fn the_drags_and_the_list_stand_still_under_an_open_folder() {
     assert!(f.content.grid.flickable.interactive.get());
     f.content.pointer_release(x, y, now_ms());
     assert!(!f.content.zones_aside.get());
+}
+
+// The search field stands as far from the left and right edges of all apps' area (the 16:9 box on a wide screen) as it
+// does from its top edge, in the phone, tablet and desktop kinds: the gaps are those of the field's real item.
+#[test]
+fn the_search_field_has_the_same_gap_to_the_left_right_and_top_edges() {
+    for (name, f) in [
+        ("desktop", desktop(4)),
+        ("phone", phone(4)),
+        (
+            "tablet",
+            fixture_with(TOUCH, 1280.0, 800.0, Some(10.1), entries(4)),
+        ),
+        (
+            "wide desktop",
+            fixture_with(POINTER, 3440.0, 720.0, Some(34.0), entries(4)),
+        ),
+    ] {
+        f.open();
+        let m = f.content.metrics.get();
+        let search = &f.content.search.item;
+        let left = f64::from(search.x.get()) - m.grid_area_x;
+        let right =
+            (m.grid_area_x + m.grid_area_width) - f64::from(search.x.get() + search.width.get());
+        let top = f64::from(search.y.get());
+        assert!(top > 0.0, "{name}");
+        assert!((left - top).abs() < 0.5, "{name}: left {left}, top {top}");
+        assert!(
+            (right - top).abs() < 0.5,
+            "{name}: right {right}, top {top}"
+        );
+    }
 }

@@ -40,15 +40,3 @@ pub fn assert_fuzzy(actual: f64, expected: f64, delta: f64) {
         "left: {actual:?}, right: {expected:?}, delta: {delta:?}"
     );
 }
-
-/// QML's `compare(actual, expected)` of two numbers (TestCase.qml, qtest_compareInternal): equal, or within 0.00001
-/// of each other, or both NaN.
-#[track_caller]
-pub fn assert_compare(actual: f64, expected: f64) {
-    assert!(
-        actual == expected
-            || (actual - expected).abs() <= 0.00001
-            || (actual.is_nan() && expected.is_nan()),
-        "left: {actual:?}, right: {expected:?}"
-    );
-}

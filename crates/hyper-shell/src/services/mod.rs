@@ -18,7 +18,8 @@ pub mod battery;
 pub mod bluetooth;
 pub mod clock;
 pub mod desktop_entries;
-pub mod hyprland;
+pub mod hyperde;
+pub mod hyperwm;
 pub mod input_method;
 pub mod logind;
 pub mod mpris;
@@ -79,7 +80,7 @@ pub(crate) async fn name_has_owner(
 /// `ShellContext::headless` creates them without a backend).
 pub struct Services {
     /// `Quickshell.Hyprland`: monitors, the focused monitor, raw events, dispatch, requests.
-    pub hyprland: Rc<hyprland::HyprlandState>,
+    pub hyperwm: Rc<hyperwm::HyperwmState>,
     /// `Quickshell.Wayland`'s `ToplevelManager`: the windows of apps.
     pub toplevels: Rc<toplevels::Toplevels>,
     /// `DesktopEntries`: the applications, by id and by heuristics; launching.

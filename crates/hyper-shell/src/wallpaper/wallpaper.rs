@@ -10,12 +10,18 @@
 // an exclusive `PointHandler` for the left and right buttons: its own point tells the device (touch screen or stylus:
 // a finger or a pen), which is what the passive `touchWatch` answered. The window's content (everything inside the `PanelWindow`) is a private
 // `WallpaperContent` on the window's content item, so that it also lives in a headless window for the tests; the
-// window binds its layer, keyboard focus and colour to the content's. A screen whose window cannot be made is logged
+// window binds its keyboard focus and colour to the content's. A screen whose window cannot be made is logged
 // (`{screen}: {error}`) and the other screens go on. The `Loader` of the wallpaper keeps the `WallpaperView` with its
-// item (disposed with it). The face's scale and opacity follow ShellState's raise progress (`raise::scale_at`,
-// `raise::opacity_at`) about its centre (`TransformOrigin::Center`); ShellState steps the progress, so the window
-// has no animation of its own.
+// item (disposed with it). The QML face's growth with the raise progress is not ported: the desktop is never raised
+// over the windows (below), so the face is only the holder of the image and the video.
 // P5: the video wallpaper's view (docs/SHELL-P5.md section 8) sits in the face over the image.
+//
+// P7 (docs/SHELL-P7.md section 7.4): embedded in HyperWM the wallpaper is two layer windows per output on the Desktop
+// layer: the first, role `Wallpaper`, draws the still image or shows the video's frames as one external image (HyperWM
+// draws it in the overview's desk tiles and keeps no other Desktop element there), the second, plain, above it, holds the
+// desktop's icons and its input. The desktop is never raised over the windows (HyperWM's home hides the windows over it;
+// over a fullscreen window only the frame comes up, `FrameWindow`), so the QML's raised overlay layout (one window
+// holding the face, the icons and the input, in the overlay layer) is not ported.
 //
 // Owner: shell-wallpaper-dock; next-frame-dock in fleet 3 (docs/NEXT-PORT.md).
 
@@ -28,15 +34,14 @@ use hyper_shell_logic::core::drag_targets::Source;
 use hyper_shell_logic::core::drawer::{self, Axis, Swipe};
 use hyper_shell_logic::core::home_items::{Container, Kind};
 use hyper_shell_logic::core::profile::Edge;
-use hyper_shell_logic::core::raise;
 use hyper_shell_logic::wallpaper::shade_pull::{self, PullEnd, ShadePull};
 use hypertk::core::geom::{Color, Size};
+use hypertk::embedded::contract::scene::ElementRole;
 use hypertk::handlers::PointEvent;
 use hypertk::input::{Button, Buttons, DeviceClass, DeviceSet};
 use hypertk::{
     Anchors, Component, Dispose, Instantiator, Item, KeyboardInteractivity, Layer, LayerWindow,
-    LayerWindowOptions, Loader, Memo, PointHandler, Prop, Rectangle, Screen, Timer,
-    TransformOrigin,
+    LayerWindowOptions, Loader, Memo, PointHandler, Prop, Screen, Timer,
 };
 
 use crate::context::{Shell, ShellContext};
@@ -46,9 +51,10 @@ use crate::core::now_ms;
 use crate::core::screen_profile::{ScreenInfo, ScreenProfile};
 use crate::core::shell_state::{DrawerState, PlayedPointer, PointerPhase, ShellState};
 use crate::home::desktop_grid::{DesktopGrid, DesktopItem, GridMode};
-use crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH;
+use crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH;
 use crate::shell::Module;
 use crate::wallpaper::video::VideoWallpaperView;
+use crate::wallpaper::video::playback::Role;
 use crate::widgets::folder_icon::PreviewItem;
 use crate::widgets::press_tracker::PressTracker;
 use crate::widgets::wallpaper_view::WallpaperView;
@@ -63,6 +69,8 @@ macro_rules! cloned {
 
 /// The namespace of the windows.
 pub const NAMESPACE: &str = "hyper-shell:wallpaper";
+/// The namespace of the desktop's window (icons and input) above the wallpaper's when embedded.
+pub const DESKTOP_NAMESPACE: &str = "hyper-shell:desktop";
 /// How long the desktop takes the keyboard exclusively when it goes home, ms (`keyboardTimer`).
 const KEYBOARD_MS: u64 = 600;
 /// How long after a finger's touch there is no hover, ms (`touchCooldown`).
@@ -137,24 +145,21 @@ impl Module for Wallpaper {
     }
 }
 
-/// The wallpaper behind the windows on one screen (background layer, overlay while raised; all anchors; exclusive zone
-/// -1; namespace `hyper-shell:wallpaper`; keyboard none, or while raised at home exclusive for a moment and on demand
-/// after; colour `Theme.surface` while it draws the wallpaper and is not raised, else transparent): the settings' image
-/// or the default wallpaper, the desktop's icons, and the drags on the desktop (away from the dock's edge: all apps;
-/// down: the shade). Over the windows (ShellState.raised: home, or over a fullscreen window while all apps or the shade
-/// is out) it is in the overlay layer, under the frame and the shell's other overlays, from the start of the shell's way
-/// up to the end of its way down (`ShellState.desktopRaised`); on the way the desktop grows from the screen's middle as
-/// it becomes opaque, and back the same way, with the frame (`ShellState.raiseProgress`, Core/js/raise.js).
+/// The wallpaper behind the windows on one screen: two windows on HyperWM's Desktop scene layer (all anchors; exclusive
+/// zone -1). The first (namespace `hyper-shell:wallpaper`, role `Wallpaper`; colour `Theme.surface` while it draws the
+/// wallpaper, else transparent) shows the settings' image, the default wallpaper or the video; the second
+/// (`hyper-shell:desktop`, plain, above it) holds the desktop's icons and the drags on the desktop (away from the dock's
+/// edge: all apps; down: the shade), and takes the keyboard at home (exclusive for a moment, on demand after). Home
+/// leaves both where they are: HyperWM's home hides the windows over them. The desktop is never raised over the windows:
+/// over a fullscreen window the frame alone comes up with all apps or the shade (`FrameWindow`, `LayerProps::raised`).
 #[allow(dead_code)] // Contract members that later phases read (P3's dev player feeds the pointer functions).
 pub struct WallpaperWindow {
     pub window: LayerWindow,
+    /// The desktop's window (its icons and input) above `window`, which draws the wallpaper only.
+    pub desktop_window: LayerWindow,
     pub profile: Rc<ScreenProfile>,
     /// `screenName`.
     pub screen_name: String,
-    /// `raised`: `ShellState.desktopRaised[screenName]`: in the overlay layer.
-    pub raised: Memo<bool>,
-    /// `raiseProgress`: `ShellState.raiseProgress[screenName] ?? 0`.
-    pub raise_progress: Memo<f64>,
     /// `takingKeyboard`.
     pub taking_keyboard: Prop<bool>,
     /// `home`: `ShellState.isHome(screen)`.
@@ -181,22 +186,55 @@ impl WallpaperWindow {
                 keyboard: KeyboardInteractivity::None,
                 namespace: NAMESPACE.to_owned(),
                 output: Some(screen_name.clone()),
+                role: ElementRole::Wallpaper,
                 ..LayerWindowOptions::default()
             },
         )?;
-        let content = WallpaperContent::new(shell, profile.clone(), &window.content_item());
-        let layer = content.layer.clone();
-        window.props().layer.bind(move || layer.get());
+        // The desktop's icons and input in a plain window above the wallpaper's (created after it: above it).
+        let desktop_window = {
+            let made = LayerWindow::new(
+                shell.app(),
+                LayerWindowOptions {
+                    layer: Layer::Background,
+                    anchors: Anchors::ALL,
+                    size: Size::new(0.0, 0.0),
+                    exclusive_zone: -1,
+                    keyboard: KeyboardInteractivity::None,
+                    namespace: DESKTOP_NAMESPACE.to_owned(),
+                    output: Some(screen_name.clone()),
+                    ..LayerWindowOptions::default()
+                },
+            );
+            match made {
+                Ok(desktop) => {
+                    desktop.color().set(Color::TRANSPARENT);
+                    desktop
+                }
+                Err(error) => {
+                    window.close();
+                    return Err(error);
+                }
+            }
+        };
+        let desktop_root = desktop_window.content_item();
+        let content = WallpaperContent::new(
+            shell,
+            profile.clone(),
+            &window.content_item(),
+            &desktop_root,
+        );
         let keyboard = content.keyboard.clone();
-        window.props().keyboard.bind(move || keyboard.get());
+        // The window that holds the desktop's input takes the keyboard.
+        desktop_window.props().keyboard.bind(move || keyboard.get());
         let color = content.color.clone();
         window.color().bind(move || color.get());
+        // The video's frames go to this window (`video::embedded`).
+        crate::wallpaper::video::embedded::register_window(Role::Wallpaper, &screen_name, &window);
         Ok(Rc::new(WallpaperWindow {
             window,
+            desktop_window,
             profile,
             screen_name,
-            raised: content.raised.clone(),
-            raise_progress: content.raise_progress.clone(),
             taking_keyboard: content.taking_keyboard.clone(),
             home: content.home.clone(),
             content,
@@ -234,6 +272,8 @@ impl WallpaperWindow {
     }
 
     pub fn close(&self) {
+        self.desktop_window.close();
+        crate::wallpaper::video::embedded::unregister_window(Role::Wallpaper, &self.screen_name);
         self.window.close();
     }
 }
@@ -262,25 +302,22 @@ struct WallpaperContent {
     press_touch: Cell<bool>,
     /// `pressButton === Qt.RightButton`.
     press_right: Cell<bool>,
-    /// `touchRecently`: a finger touched lately: no hover (Hyprland leaves its cursor where the finger was).
+    /// `touchRecently`: a finger touched lately: no hover (HyperWM leaves its cursor where the finger was).
     touch_recently: Prop<bool>,
     /// `feeding`: an icon of this desktop is lifted (this window feeds the drag).
     feeding: Memo<bool>,
-    raised: Memo<bool>,
-    raise_progress: Memo<f64>,
     taking_keyboard: Prop<bool>,
     /// `overlayHasKeyboard`.
     overlay_has_keyboard: Memo<bool>,
     home: Memo<bool>,
-    /// `WlrLayershell.layer`.
-    layer: Memo<Layer>,
+    /// Home with the windows gone (`ShellState::home_entered`).
+    home_entered: Memo<bool>,
     /// `WlrLayershell.keyboardFocus`.
     keyboard: Memo<KeyboardInteractivity>,
     /// `color`.
     color: Memo<Color>,
-    /// The wallpaper and the icons, which grow in and fade in as the desktop goes over the windows, and back.
+    /// The holder of the wallpaper's image and video.
     face: Item,
-    surface: Rectangle,
     loader: Loader,
     /// The video wallpaper's view, over the image and under the icons (docs/SHELL-P5.md, R5).
     video: Rc<VideoWallpaperView>,
@@ -294,9 +331,15 @@ struct WallpaperContent {
 }
 
 impl WallpaperContent {
-    fn new(shell: &Shell, profile: Rc<ScreenProfile>, root: &Item) -> Rc<WallpaperContent> {
-        let content =
-            Rc::new_cyclic(|this| WallpaperContent::build(shell, profile, root, this.clone()));
+    fn new(
+        shell: &Shell,
+        profile: Rc<ScreenProfile>,
+        root: &Item,
+        desktop_root: &Item,
+    ) -> Rc<WallpaperContent> {
+        let content = Rc::new_cyclic(|this| {
+            WallpaperContent::build(shell, profile, root, desktop_root, this.clone())
+        });
         content.connect();
         content
     }
@@ -305,8 +348,10 @@ impl WallpaperContent {
         shell: &Shell,
         profile: Rc<ScreenProfile>,
         root: &Item,
+        desktop_root: &Item,
         this: Weak<WallpaperContent>,
     ) -> Self {
+        // The desktop is a window of its own over the wallpaper's (`desktop_root`), and is never raised over the windows.
         let shell_state = shell.shell_state.clone();
         let drag_controller = shell.drag_controller.clone();
         let settings = shell.settings.clone();
@@ -337,45 +382,30 @@ impl WallpaperContent {
                         .is_some_and(|source| source.container == Container::Desktop && source.host == Container::Desktop)
                 })
         }));
-        // Over the windows (ShellState.raised: home, or over a fullscreen window while all apps or the shade is out),
-        // in the overlay layer, under the frame and the shell's other overlays (HyperDE's layer rules order them):
-        // from the start of the shell's way up to the end of its way down (ShellState.desktopRaised). On the way the
-        // desktop grows from the screen's middle as it becomes opaque, and back the same way, with the frame
-        // (ShellState.raiseProgress, Core/js/raise.js).
-        let raised = cloned!(shell_state, screen_name => Memo::new(move || {
-            shell_state
-                .desktop_raised
-                .with(|raised| raised.get(&screen_name).copied() == Some(true))
-        }));
-        let raise_progress = cloned!(shell_state, screen_name => Memo::new(move || {
-            shell_state
-                .raise_progress
-                .with(|progress| progress.get(&screen_name).copied().unwrap_or(0.0))
-        }));
-        // Going home, the desktop takes the keyboard from the window it covers: exclusively for a moment, then on
-        // demand, which keeps it until a window takes it back. Under an overlay that holds the keyboard it stays
+        // Going home, the desktop takes the keyboard from the windows that went under it: exclusively for a moment, then
+        // on demand, which keeps it until a window takes it back. Under an overlay that holds the keyboard it stays
         // exclusive, and a moment longer once the overlay has let go.
         let taking_keyboard = Prop::new(false);
         let overlay_has_keyboard = cloned!(shell_state, screen_name => Memo::new(move || shell_state.overlay_has_keyboard(&screen_name)));
         let home = cloned!(shell_state, screen_name => Memo::new(move || shell_state.is_home(&screen_name)));
+        // Home with the windows gone (HyperWM moved them): only then the desktop takes the keyboard exclusively.
+        let home_entered = cloned!(shell_state, screen_name => Memo::new(move || shell_state.home_entered(&screen_name)));
 
         // The video wallpaper's view (P5): while it covers this screen, the image is not needed.
         let video = shell.video_wallpaper().view(shell, &screen_name);
         let covering = video.covering.clone();
-        // Raised, the desktop draws its own surface, which grows in and fades.
-        let color = cloned!(settings, theme, raised, covering => Memo::new(move || {
+        let color = cloned!(settings, theme, covering => Memo::new(move || {
             // The video wallpaper's view draws its own black.
             if covering.get() {
                 Color::TRANSPARENT
-            } else if settings.draw_wallpaper.get() && !raised.get() {
+            } else if settings.draw_wallpaper.get() {
                 theme.surface.get()
             } else {
                 Color::TRANSPARENT
             }
         }));
-        let layer = cloned!(raised => Memo::new(move || if raised.get() { Layer::Overlay } else { Layer::Background }));
-        let keyboard = cloned!(raised, home, taking_keyboard, overlay_has_keyboard => Memo::new(move || {
-            if raised.get() && home.get() {
+        let keyboard = cloned!(home, taking_keyboard, overlay_has_keyboard => Memo::new(move || {
+            if home.get() {
                 if taking_keyboard.get() || overlay_has_keyboard.get() {
                     KeyboardInteractivity::Exclusive
                 } else {
@@ -394,38 +424,11 @@ impl WallpaperContent {
         let touch_recently = Prop::new(false);
         let touch_cooldown = Timer::with_interval(Duration::from_millis(TOUCH_COOLDOWN_MS));
 
-        // The wallpaper and the icons, which grow in from the screen's middle and fade in as the desktop goes over the
-        // windows, and back the same way. Raised, the wallpaper shows whether or not the settings draw it here: it
-        // covers the windows.
+        // The holder of the wallpaper's image and video.
         let face = Item::new();
         face.set_debug_name("Wallpaper.face");
         root.add_child(&face);
         face.anchors().fill(Some(root));
-        face.transform_origin.set(TransformOrigin::Center);
-        face.scale.bind(cloned!(raised, raise_progress => move || {
-            if raised.get() {
-                raise::scale_at(raise_progress.get()) as f32
-            } else {
-                1.0
-            }
-        }));
-        face.opacity
-            .bind(cloned!(raised, raise_progress => move || {
-                if raised.get() {
-                    raise::opacity_at(raise_progress.get()) as f32
-                } else {
-                    1.0
-                }
-            }));
-        let surface = Rectangle::new();
-        face.add_child(&surface);
-        surface.anchors().fill(Some(&face));
-        surface
-            .visible
-            .bind(cloned!(raised => move || raised.get()));
-        surface
-            .color
-            .bind(cloned!(theme => move || theme.surface.get()));
 
         let weak_shell = Rc::downgrade(shell);
         let loader = Loader::with_component(Component::new(move || {
@@ -441,17 +444,16 @@ impl WallpaperContent {
         loader.anchors().fill(Some(&face));
         face.add_child(&video.item);
         video.item.anchors().fill(Some(&face));
-        loader
-            .active
-            .bind(cloned!(settings, raised, covering => move || {
-                (settings.draw_wallpaper.get() || raised.get()) && !covering.get()
-            }));
+        loader.active.bind(cloned!(settings, covering => move || {
+            settings.draw_wallpaper.get() && !covering.get()
+        }));
 
         // The desktop's icons; they take no input themselves.
         let pressed_id = Prop::new(String::new());
         let grid = DesktopGrid::new(shell, profile.clone());
-        face.add_child(&grid.item);
-        grid.item.anchors().fill(Some(&face));
+        // In the desktop's own window, over the wallpaper's.
+        desktop_root.add_child(&grid.item);
+        grid.item.anchors().fill(Some(desktop_root));
         grid.mode.set(GridMode::Static);
         grid.pressed_item
             .bind(cloned!(pressed_id => move || pressed_id.get()));
@@ -463,12 +465,12 @@ impl WallpaperContent {
 
         let keyboard_timer = Timer::with_interval(Duration::from_millis(KEYBOARD_MS));
 
-        // Input reaches the wallpaper only where no window is: the desktop. Over the face, so that it hears every
-        // press first.
+        // Input reaches the wallpaper only where no window is: the desktop's window, over the icons, so that it hears
+        // every press first.
         let input = Item::new();
         input.set_debug_name("Wallpaper.input");
-        root.add_child(&input);
-        input.anchors().fill(Some(root));
+        desktop_root.add_child(&input);
+        input.anchors().fill(Some(desktop_root));
         let pointer = PointHandler::new(&input);
         pointer.exclusive.set(true);
         pointer.accepted_devices.set(DeviceSet::ALL);
@@ -495,16 +497,13 @@ impl WallpaperContent {
             press_right: Cell::new(false),
             touch_recently,
             feeding,
-            raised,
-            raise_progress,
             taking_keyboard,
             overlay_has_keyboard,
             home,
-            layer,
+            home_entered,
             keyboard,
             color,
             face,
-            surface,
             loader,
             video,
             grid,
@@ -532,28 +531,29 @@ impl WallpaperContent {
                 *content.pull.borrow_mut() = shade_pull::create(slop);
             }
         })));
-        // onRaisedChanged: back in its place, the desktop takes no keyboard.
-        scope.add(cloned!(this => self.raised.on_change(move |&raised| {
-            if let Some(content) = this.upgrade()
-                && !raised
-            {
-                content.taking_keyboard.set(false);
-            }
-        })));
-        // onHomeChanged: going home, the desktop takes the keyboard from the window it covers.
+        // onHomeChanged: once the windows have gone under it, the desktop takes the keyboard; leaving home, it lets the
+        // keyboard go at once (HyperWM gives no window the focus while a surface holds it exclusively).
+        scope.add(
+            cloned!(this => self.home_entered.on_change(move |&entered| {
+                if let Some(content) = this.upgrade()
+                    && entered
+                {
+                    content.take_keyboard();
+                }
+            })),
+        );
         scope.add(cloned!(this => self.home.on_change(move |&home| {
             if let Some(content) = this.upgrade()
-                && home
+                && !home
             {
-                content.take_keyboard();
+                content.taking_keyboard.set(false);
             }
         })));
         scope.add(
             cloned!(this => self.overlay_has_keyboard.on_change(move |&holds| {
                 if let Some(content) = this.upgrade()
                     && !holds
-                    && content.home.get_untracked()
-                    && content.raised.get_untracked()
+                    && content.home_entered.get_untracked()
                 {
                     content.take_keyboard();
                 }
@@ -591,12 +591,11 @@ impl WallpaperContent {
             let Some(content) = this.upgrade() else {
                 return;
             };
-            // HyperDE's Hyprland turns a finger resting half a second into a right click, cancelling the touch
-            // first: a slow drag, or a long press on an icon and the drag after it, would end there.
-            // hl.dsp.cancel_long_press keeps the touch (with a mouse there is no long press, and nothing happens); a
-            // Hyprland without it gets no_op.
+            // HyperWM turns a finger resting half a second into a right click, cancelling the touch first: a slow
+            // drag, or a long press on an icon and the drag after it, would end there. Its `cancellongpress`
+            // dispatcher keeps the touch (with a mouse there is no long press, and nothing happens).
             if let Some(shell) = content.shell.upgrade() {
-                shell.services.hyprland.dispatch(CANCEL_LONG_PRESS_DISPATCH);
+                shell.services.hyperwm.dispatch(CANCEL_LONG_PRESS_DISPATCH);
             }
             let touch = matches!(point.device, DeviceClass::TouchScreen | DeviceClass::Stylus);
             let right = point.buttons.contains(Button::Secondary) && !point.buttons.contains(Button::Primary);
@@ -753,7 +752,7 @@ impl WallpaperContent {
         let Some(entry) = shell.home_items.entry_of(&item.app) else {
             return;
         };
-        shell.home_items.launch(&entry, None);
+        shell.home_items.launch(&entry, None, &self.screen_name);
         self.shell_state.close_all();
     }
 
@@ -958,23 +957,34 @@ mod tests {
     struct Fixture {
         shell: Shell,
         profile: Rc<ScreenProfile>,
+        /// The wallpaper's window (the face: the image and the video).
+        wallpaper_window: HeadlessWindow,
+        /// The desktop's window above it (the icons and the input).
         window: HeadlessWindow,
         content: Rc<WallpaperContent>,
     }
 
-    /// The content of a 1280 × 720 screen's wallpaper window at 1 px/dp, a pointer and no touchscreen.
+    /// The content of a 1280 × 720 screen's two windows at 1 px/dp, a pointer and no touchscreen.
     fn fixture() -> Fixture {
         let shell = ShellContext::headless(HeadlessOptions {
             input: Some(POINTER.to_owned()),
             ..HeadlessOptions::default()
         });
         let profile = ScreenProfile::new(&shell, ScreenInfo::fixed(SCREEN, 1280.0, 720.0, 1.0));
+        let wallpaper_window = HeadlessWindow::new(Size::new(1280.0, 720.0));
         let window = HeadlessWindow::new(Size::new(1280.0, 720.0));
-        let content = WallpaperContent::new(&shell, profile.clone(), &window.content_item());
+        let content = WallpaperContent::new(
+            &shell,
+            profile.clone(),
+            &wallpaper_window.content_item(),
+            &window.content_item(),
+        );
+        wallpaper_window.frame(ms(1000));
         window.frame(ms(1000));
         Fixture {
             shell,
             profile,
+            wallpaper_window,
             window,
             content,
         }
@@ -982,6 +992,21 @@ mod tests {
 
     fn opacity(f: &Fixture) -> f32 {
         f.content.face.opacity.get()
+    }
+
+    /// HyperWM's Home event on the fixture's screen: home with the windows gone (`Entered`), or back (`Left`), as
+    /// embedded/events.rs writes it (a headless context has no compositor to ask).
+    fn compositor_home(f: &Fixture, home: bool) {
+        let state = &f.shell.shell_state;
+        for set in [&state.home_screens, &state.home_entered] {
+            set.update(|screens| {
+                if home {
+                    screens.insert(SCREEN.to_owned());
+                } else {
+                    screens.remove(SCREEN);
+                }
+            });
+        }
     }
 
     fn desktop_raised(f: &Fixture) -> bool {
@@ -1005,12 +1030,9 @@ mod tests {
     fn at_rest_it_is_the_background_drawing_the_surface() {
         let f = fixture();
         let content = &f.content;
-        assert!(!content.raised.get());
-        assert_eq!(content.layer.get(), Layer::Background);
         assert_eq!(content.keyboard.get(), KeyboardInteractivity::None);
         assert_eq!(content.color.get(), f.shell.theme.surface.get());
         assert_eq!(opacity(&f), 1.0);
-        assert!(!content.surface.visible.get());
         assert!(
             content.loader.loaded_item.get().is_some(),
             "drawWallpaper: the wallpaper is drawn"
@@ -1037,55 +1059,36 @@ mod tests {
         f.content.face.scale.get()
     }
 
+    /// docs/SHELL-P7.md section 7.4: the wallpaper's window draws the wallpaper only; the desktop's icons and input are
+    /// in the window above it, which is never raised over the windows.
     #[test]
-    fn the_face_follows_the_raise_progress_and_the_layer_follows_desktop_raised() {
+    fn the_icons_and_input_are_in_the_desktop_window_and_nothing_is_raised() {
         let f = fixture();
-        f.shell.settings.draw_wallpaper.set(false);
         let content = &f.content;
+        let parent_of = |item: &Item| item.parent().map(|parent| parent.id());
         assert_eq!(
-            content.face.transform_origin.get(),
-            TransformOrigin::Center,
-            "it grows from the screen's middle"
+            parent_of(&content.face),
+            Some(f.wallpaper_window.content_item().id()),
+            "the wallpaper's window holds the face"
         );
-        // Going home: desktopRaised from the start of the way up, the progress still 0 (raise.js: scale 0.9, opacity
-        // 0).
-        f.shell.shell_state.go_home(SCREEN);
-        assert!(desktop_raised(&f));
-        assert!(content.raised.get());
-        assert_eq!(content.layer.get(), Layer::Overlay);
-        assert_eq!(content.color.get(), Color::TRANSPARENT);
-        assert!(content.surface.visible.get());
-        assert!(
-            content.loader.loaded_item.get().is_some(),
-            "raised, the wallpaper shows"
+        assert_eq!(
+            parent_of(&content.grid.item),
+            Some(f.window.content_item().id()),
+            "the icons are in the desktop's window, not in the face"
         );
-        assert_eq!(content.raise_progress.get(), 0.0);
-        assert_eq!(scale(&f), 0.9);
-        assert_eq!(opacity(&f), 0.0);
-        // On the way: raise.js scaleAt and opacityAt of the progress.
-        for progress in [0.25, 0.5, 0.875, 1.0] {
-            set_raise(&f, true, progress);
-            assert_eq!(scale(&f), raise::scale_at(progress) as f32, "at {progress}");
-            assert_eq!(opacity(&f), raise::opacity_at(progress) as f32);
-        }
+        assert_eq!(
+            parent_of(&content.input),
+            Some(f.window.content_item().id()),
+            "the input is the desktop window's"
+        );
+        // The shell state says raised (a fullscreen window and the shade out): the desktop stays where it is, whole,
+        // and keeps drawing the wallpaper as at rest.
         set_raise(&f, true, 0.5);
-        assert!((scale(&f) - 0.95).abs() < 1e-6);
-        assert_eq!(opacity(&f), 0.5);
-        assert_eq!(content.layer.get(), Layer::Overlay);
-        // The way down settled: desktopRaised false, back in the background layer, the face whole whatever the
-        // progress says.
-        set_raise(&f, false, 0.0);
-        assert!(!content.raised.get());
-        assert_eq!(content.layer.get(), Layer::Background);
+        assert!(desktop_raised(&f));
         assert_eq!(scale(&f), 1.0);
         assert_eq!(opacity(&f), 1.0);
-        assert!(!content.surface.visible.get());
-        assert!(content.loader.loaded_item.get().is_none());
-        // Another screen's raise is not this one's.
-        f.shell.shell_state.desktop_raised.update(|raised| {
-            raised.insert("OTHER-1".to_owned(), true);
-        });
-        assert!(!content.raised.get());
+        assert_eq!(content.color.get(), f.shell.theme.surface.get());
+        assert_eq!(content.keyboard.get(), KeyboardInteractivity::None);
     }
 
     #[test]
@@ -1093,20 +1096,18 @@ mod tests {
         let event_loop = event_loop();
         let f = fixture();
         let content = &f.content;
-        // Home takes the keyboard (no longer only while raised): exclusively for a moment.
-        f.shell.shell_state.go_home(SCREEN);
+        // Home (HyperWM's) takes the keyboard, the desktop never raised: exclusively for a moment.
+        compositor_home(&f, true);
         assert!(content.home.get());
+        assert!(!desktop_raised(&f));
         assert!(content.taking_keyboard.get());
         assert_eq!(content.keyboard.get(), KeyboardInteractivity::Exclusive);
-        // The shell back in its place (the way down settled): the desktop takes nothing.
-        set_raise(&f, false, 0.0);
+        // The windows back: the desktop lets the keyboard go at once.
+        compositor_home(&f, false);
         assert!(!content.taking_keyboard.get());
         assert_eq!(content.keyboard.get(), KeyboardInteractivity::None);
-        // Up again while home: on demand after the moment (600 ms) is over.
-        set_raise(&f, true, 1.0);
-        assert_eq!(content.keyboard.get(), KeyboardInteractivity::OnDemand);
-        f.shell.shell_state.leave_home(SCREEN);
-        f.shell.shell_state.go_home(SCREEN);
+        // Home again: on demand after the moment (600 ms) is over.
+        compositor_home(&f, true);
         assert!(content.taking_keyboard.get());
         assert!(run_until(&event_loop, || !content.taking_keyboard.get()));
         assert_eq!(content.keyboard.get(), KeyboardInteractivity::OnDemand);
@@ -1120,11 +1121,11 @@ mod tests {
         let state = &f.shell.shell_state;
         // Raised but not home (a reveal over a fullscreen window): no keyboard.
         set_raise(&f, true, 1.0);
-        assert!(content.raised.get());
+        assert!(desktop_raised(&f));
         assert!(!content.home.get());
         assert_eq!(content.keyboard.get(), KeyboardInteractivity::None);
         // Home on a desktop already raised: it takes the keyboard all the same.
-        state.go_home(SCREEN);
+        compositor_home(&f, true);
         assert!(content.taking_keyboard.get());
         assert_eq!(content.keyboard.get(), KeyboardInteractivity::Exclusive);
         assert!(run_until(&event_loop, || !content.taking_keyboard.get()));
@@ -1205,11 +1206,17 @@ mod tests {
         let f = fixture();
         let content = &f.content;
         let video = f.shell.video_wallpaper();
-        // The view sits in the face, over the image's loader and under the icons (docs/SHELL-P5.md, R5).
+        // The view sits in the face, over the image's loader; the icons are in the desktop's window, which is over
+        // the wallpaper's (docs/SHELL-P5.md, R5).
         let children = content.face.children();
         let position = |item: &Item| children.iter().position(|child| child == item);
+        assert!(position(&content.video.item).is_some());
         assert!(position(&content.video.item) > position(&content.loader.item));
-        assert!(position(&content.video.item) < position(&content.grid.item));
+        assert_eq!(
+            position(&content.grid.item),
+            None,
+            "the icons are not in the face"
+        );
         // Off (the default): the image as before.
         assert!(!content.video.covering.get());
         assert!(content.loader.loaded_item.get().is_some());

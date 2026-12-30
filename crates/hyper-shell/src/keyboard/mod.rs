@@ -8,6 +8,7 @@
 
 pub mod at_spi_bridge;
 pub mod desktop_actions;
+mod embedded_gesture;
 pub mod floating_handle;
 pub mod key_action;
 pub mod key_item;
@@ -19,3 +20,6 @@ pub mod keyboard_window;
 pub mod more_keys_panel;
 pub mod runtime_bridge;
 pub mod shortcuts;
+
+/// The keyboard handle's drag hook (docs/SHELL-P7.md section 7.8).
+pub use embedded_gesture::embedded_gesture;

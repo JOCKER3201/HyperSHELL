@@ -2,10 +2,11 @@
 //   Modules/Shade/Tiles/ExtraDimTile.qml
 // See LICENSES/Apache-2.0.txt.
 //
-// SystemUI's ReduceBrightColorsTile ("Extra dim", reduce_bright_colors_feature_name): the screen dimmer than the
-// lowest backlight, by scaling every colour (ReduceBrightColorsTintController; half by default here), drawn by
-// Hyprland's screen shader (Core/ScreenEffects). No details, as AOSP's tile has none. Offered inside Hyprland, where a
-// monitor is in sRGB mode (the only ones it acts on; localEffect).
+// SystemUI's ReduceBrightColorsTile ("Extra dim", reduce_bright_colors_feature_name): the screen dimmer than the lowest
+// backlight, by scaling every colour (ReduceBrightColorsTintController; half by default here), drawn by the compositor
+// (Core/ScreenEffects). No details, as AOSP's tile has none. Offered inside HyperWM, where a monitor is in sRGB mode
+// (the only ones it acts on; localEffect). As HyperWM's client (no runtime screen shader) it is not drawn: while on,
+// the tile says so.
 //
 // Owner: p2-tiles-display.
 
@@ -23,6 +24,17 @@ pub fn new(shell: &Shell, key: &str) -> Rc<QsTileDef> {
     {
         let effects = effects.clone();
         def.active.bind(move || effects.extra_dim.get());
+    }
+    {
+        // Extra dim HyperWM does not draw (`ScreenEffects::limit_reason`) says so.
+        let effects = effects.clone();
+        def.secondary.bind(move || {
+            if effects.limits.get().contains(&"extraDim") {
+                super::color_inversion_tile::NOT_DRAWN.to_owned()
+            } else {
+                String::new()
+            }
+        });
     }
     {
         let effects = effects.clone();
@@ -56,13 +68,17 @@ mod tests {
         tile.activate();
         assert!(shell.settings.extra_dim.get());
         assert!(tile.active.get());
+        // Inside HyperWM extra dim is drawn through the output's colour matrix: no "not drawn" label.
+        assert_eq!(tile.secondary.get(), "");
+        assert!(!shell.screen_effects().limits.get().contains(&"extraDim"));
         tile.activate();
         assert!(!shell.settings.extra_dim.get());
         assert!(!tile.active.get());
+        assert_eq!(tile.secondary.get(), "");
     }
 
     #[test]
-    fn not_offered_outside_hyprland() {
+    fn not_offered_outside_hyperwm() {
         let (shell, _dir) = headless_in("tile-dim-hidden", |_, _| {});
         assert!(!new(&shell, "extraDim").shown.get());
     }

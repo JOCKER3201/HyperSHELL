@@ -81,7 +81,7 @@ use crate::core::now_ms;
 use crate::core::screen_profile::ScreenProfile;
 use crate::core::shell_state::{DrawerState, PlayedPointer, PointerPhase};
 use crate::services::desktop_entries::AppEntry;
-use crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH;
+use crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH;
 use crate::widgets::folder_icon::PreviewItem;
 use crate::widgets::folder_panel::FolderPanel;
 use crate::widgets::icon;
@@ -297,10 +297,11 @@ fn rect_at(top_left: ItemPoint, width: f64, height: f64) -> Rect {
     Rect::new(f64::from(top_left.x), f64::from(top_left.y), width, height)
 }
 
-/// All apps' layout input of a profile.
+/// All apps' layout of a profile: the grid takes the whole width of the area, and on a screen wider than 16:9 the width of
+/// a 16:9 screen of the same height, centred (`all_apps_layout::layout_for_screen`).
 fn layout_of(profile: &ScreenProfile, mode: Mode, area: &Rect) -> Layout {
     let dp = |value: f64| profile.dp(value);
-    all_apps_layout::layout(&all_apps_layout::Input {
+    all_apps_layout::layout_for_screen(&all_apps_layout::Input {
         mode,
         area_width: area.width,
         area_height: area.height,
@@ -630,18 +631,18 @@ impl DrawerContent {
             .opacity
             .behavior(Anim::duration_ms(SEARCH_FADE_MS));
 
-        // A line under the header once the apps have scrolled below it.
+        // A line under the header once the apps have scrolled below it, as wide as the grid's box.
         let header_line = Rectangle::new();
         sheet.add_child(&header_line);
         header_line
             .x
-            .bind(cloned!(metrics => move || metrics.with(|m| m.content.x) as f32));
+            .bind(cloned!(metrics => move || metrics.with(|m| m.grid_area_x) as f32));
         header_line.y.bind(cloned!(metrics, profile => move || {
             (metrics.with(|m| m.grid_y) - profile.dp(4.0)) as f32
         }));
         header_line
             .width
-            .bind(cloned!(metrics => move || metrics.with(|m| m.content.width) as f32));
+            .bind(cloned!(metrics => move || metrics.with(|m| m.grid_area_width) as f32));
         header_line.height.set(1.0);
         header_line
             .color
@@ -767,11 +768,14 @@ impl DrawerContent {
         let scroll_thumb = ScrollThumb::new(shell, profile.clone(), grid.flickable.clone());
         sheet.add_child(&scroll_thumb.item);
         {
+            // At the right edge of the grid's box: the sheet's right edge less the room the box leaves on the right.
             let (width, thumb_width) = (sheet.width.clone(), scroll_thumb.item.width.clone());
-            scroll_thumb
-                .item
-                .x
-                .bind(move || width.get() - thumb_width.get());
+            let metrics = metrics.clone();
+            scroll_thumb.item.x.bind(move || {
+                let right_room = metrics
+                    .with(|m| m.content.x + m.content.width - (m.grid_area_x + m.grid_area_width));
+                width.get() - right_room as f32 - thumb_width.get()
+            });
             let y = list_zone.item.y.clone();
             scroll_thumb.item.y.bind(move || y.get());
             let height = list_zone.item.height.clone();
@@ -1167,14 +1171,14 @@ impl DrawerContent {
         changed!(self.window_hover.point, |content, &at| content
             .hover_moved(f64::from(at.x), f64::from(at.y)));
 
-        // touchPoint and mousePoint. HyperDE's Hyprland turns a finger resting half a second into a right click,
-        // cancelling the touch first: hl.dsp.cancel_long_press keeps every touch on all apps (a long press and its drag
-        // are the shell's); a Hyprland without it gets no_op.
+        // touchPoint and mousePoint. HyperWM turns a finger resting half a second into a right click, cancelling the
+        // touch first: its `cancellongpress` dispatcher keeps every touch on all apps (a long press and its drag are
+        // the shell's).
         on!(self.touch_point.pressed, |content, point| {
             content
                 .shell
                 .services
-                .hyprland
+                .hyperwm
                 .dispatch(CANCEL_LONG_PRESS_DISPATCH);
             let at = point.window_position;
             content.pointer_press(f64::from(at.x), f64::from(at.y), now_ms(), true, false);
@@ -1360,8 +1364,15 @@ impl DrawerContent {
             self.open_folder(&entry.key);
             return;
         }
-        if let Some(app) = self.shell.home_items.entry_of(entry.id()) {
-            self.shell.home_items.launch(&app, None);
+        match self.shell.home_items.entry_of(entry.id()) {
+            Some(app) => {
+                log::info!("app drawer: launching {}", app.id());
+                self.shell.home_items.launch(&app, None, &self.screen_name);
+            }
+            None => log::warn!(
+                "app drawer: {} is not a known desktop entry; nothing starts",
+                entry.id()
+            ),
         }
         self.shell.shell_state.close_all();
     }
@@ -1464,7 +1475,7 @@ impl DrawerContent {
         let Some(entry) = entry else {
             return;
         };
-        home_items.launch(&entry, None);
+        home_items.launch(&entry, None, &self.screen_name);
         self.shell.shell_state.close_all();
     }
 
@@ -1899,20 +1910,7 @@ impl DrawerContent {
         if !is_press(event) {
             return false;
         }
-        // The uninstall dialog stands over all apps (Modules/Home) while all apps keeps the keyboard: it answers
-        // Escape and Enter, and takes every other key from the search field.
-        let dc = &self.shell.drag_controller;
-        let uninstalling = dc.pending_uninstall.with(|pending| {
-            pending
-                .as_ref()
-                .is_some_and(|pending| pending.screen == self.screen_name)
-        });
-        if uninstalling {
-            if event.keysym == Keysym::ESCAPE {
-                dc.confirm_uninstall(false);
-            } else if event.keysym == Keysym::RETURN || event.keysym == Keysym::KP_ENTER {
-                dc.confirm_uninstall(true);
-            }
+        if self.uninstall_key(event.keysym) {
             return true;
         }
         if self.folder_panel.open.get_untracked() {
@@ -1926,9 +1924,49 @@ impl DrawerContent {
             }
             return true;
         }
+        self.grid_key(event.keysym, event.modifiers.shift())
+    }
+
+    /// A key played by the dev hook `appdrawer key` on a window without a `wl_surface` to name in a `KeyEvent` (the
+    /// embedded shell's windows are HyperWM's elements): the keys `handle_key` answers itself, without the open folder
+    /// or menu, which take the event. Whether the key was taken; `None` while a folder or a menu has the keys.
+    pub fn handle_played_keysym(&self, keysym: Keysym) -> Option<bool> {
+        if self.uninstall_key(keysym) {
+            return Some(true);
+        }
+        if self.folder_panel.open.get_untracked() || self.menu.opened.get_untracked() {
+            return None;
+        }
+        Some(self.grid_key(keysym, false))
+    }
+
+    /// The uninstall dialog stands over all apps (Modules/Home) while all apps keeps the keyboard: it answers Escape
+    /// and Enter, and takes every other key from the search field. Whether the dialog stands on this screen (and so
+    /// took the key).
+    fn uninstall_key(&self, keysym: Keysym) -> bool {
+        let dc = &self.shell.drag_controller;
+        let uninstalling = dc.pending_uninstall.with(|pending| {
+            pending
+                .as_ref()
+                .is_some_and(|pending| pending.screen == self.screen_name)
+        });
+        if !uninstalling {
+            return false;
+        }
+        if keysym == Keysym::ESCAPE {
+            dc.confirm_uninstall(false);
+        } else if keysym == Keysym::RETURN || keysym == Keysym::KP_ENTER {
+            dc.confirm_uninstall(true);
+        }
+        true
+    }
+
+    /// The keys of the grid and the search (`Keys.onPressed` of the content): Escape, Enter, the arrows, the pages, Tab,
+    /// Menu and Shift+F10.
+    fn grid_key(&self, keysym: Keysym, shift: bool) -> bool {
         let text_empty = self.search.text.get_untracked().is_empty();
         let grid_keys = self.grid_keys.get_untracked();
-        match event.keysym {
+        match keysym {
             Keysym::ESCAPE => self.close(),
             Keysym::RETURN | Keysym::KP_ENTER => {
                 if !self.query.get_untracked().is_empty() || self.navigated.get_untracked() {
@@ -1979,7 +2017,7 @@ impl DrawerContent {
                 self.navigated.set(true);
                 self.open_menu(self.current_index.get_untracked(), true);
             }
-            F10 if event.modifiers.shift() => {
+            F10 if shift => {
                 self.navigated.set(true);
                 self.open_menu(self.current_index.get_untracked(), true);
             }

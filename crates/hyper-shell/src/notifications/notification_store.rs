@@ -219,6 +219,11 @@ impl NotificationStore {
             return;
         };
         let entry = NotificationEntry::new(&shell, source.clone());
+        // GNOME's `enable` of the application, off: its notification is dropped (the sender is told it was dismissed).
+        if !entry.policy(&shell.gnome_settings()).enable {
+            source.dismiss();
+            return;
+        }
         entry
             .seen
             .set(self.shade_open.get_untracked() || source.last_generation);

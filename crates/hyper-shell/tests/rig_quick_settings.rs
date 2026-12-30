@@ -2,8 +2,8 @@
 // QsTileGrid.qml, QsTile.qml, QsEditState.qml and the edit mode's IPC of Shade.qml) on the rig's first output: the edit
 // mode through the dev IPC (`edit on`, a tile lifted by a held finger and dropped after its neighbour, `qsLayout`
 // reflecting the move, `editAdd`, `editRemove`, `editReset`), the pages swiped (`swipePages`), and a tile's details
-// opened by a click (`hypertk-pointer`) on a large tile's body; checked by the layout in dconf (`qsLayout`'s `saved`)
-// and by pixels (docs/SHELL.md, "P2: tests").
+// opened by a click (`hypertk-pointer`) on a large tile's body; checked by the layout in the state file (`qsLayout`'s
+// `saved`) and by pixels (docs/SHELL.md, "P2: tests").
 //
 // Where the tiles are comes from the shell itself, as the QML's dev player finds them: in the edit mode `editTap x y`
 // answers what the press router hits (`tile <key>`), so the test probes the shade with it. In the split shade without a
@@ -11,18 +11,16 @@
 // tiles stand where they stand outside the edit mode too.
 //
 // Colours from `baseline.js` (dark, seed #6750A4, the default settings): the selected tile's outline is `primary`. The
-// rig's Hyprland gets HyperDE's layer rules for the shell first (tests/common applies them), so that the frame does
-// not cover the shade.
+// shell is the compositor of a rig of its own (tests/common); its windows are read from its `debug layers` listing.
 //
-// Run: HYPERTK_RIG_HYPRLAND=<the Hyprland binary> cargo xtask rig run --instance <name> -- cargo test --offline \
-//   -p hyper-shell --test rig_quick_settings -- --ignored --test-threads=1
+// Run: cargo test --offline -p hyper-shell --test rig_quick_settings -- --ignored --test-threads=1, with
+// HYPERTK_RIG_HYPERCTL set (every shell start is a rig of its own, tests/common).
 //
 // Owner: p2-quick-settings.
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -33,6 +31,17 @@ use serde_json::Value;
 const INPUT: &str = r#"{"touch": false, "pointer": true, "keyboard": true, "tabletMode": false}"#;
 /// The modules the tests need: the shade (and the wallpaper under it); the frame and its panel are always there.
 const MODULES: &str = "Wallpaper, Shade";
+
+/// What a page settle that only the screenshots advance means: the shell's window was rendered for each screenshot,
+/// but the frames its window clock asks for while the 250 ms settle runs (`Host::schedule_frame`, then
+/// `RenderOutcome::needs_frame`) produced no frame, so the pager's animation ticks once per screenshot and the first
+/// screenshot still shows the old page. Which side drops the request is not pinned: HyperWM's frame scheduling on the
+/// nested headless output, or HyperTK's embedded `frames_requested` bookkeeping (an output stays marked as requested
+/// after `needs_frame` until `Shell::render` runs, and no further `schedule_frame` is sent for it meanwhile).
+const NO_FRAMES: &str = "the shell's window was rendered only for the screenshots; its own frame requests \
+(Host::schedule_frame / RenderOutcome::needs_frame) produced no frame, so the page's 250 ms settle advanced only when a \
+second screenshot forced another render. The cause is in HyperWM's frame scheduling on the nested headless output or in \
+HyperTK's embedded frames_requested bookkeeping (not yet pinned)";
 /// The shade's namespace.
 const SHADE: &str = "hyper-shell:shade";
 
@@ -154,7 +163,7 @@ fn shade_layer(output: &str) -> Option<common::LayerInfo> {
 /// A left click at a point of an output (logical px) with `hypertk-pointer`.
 fn click(monitor: &Monitor, (x, y): (f64, f64)) {
     let (width, height) = monitor.logical();
-    let status = Command::new(common::hypertk_program(
+    let status = crate::common::rig_command(common::hypertk_program(
         "hypertk-pointer",
         "HYPERTK_POINTER",
     ))
@@ -244,7 +253,7 @@ fn open_quick_settings(monitor: &Monitor) -> common::LayerInfo {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_edit_mode_moves_adds_removes_and_resets() {
     let shell = common::start_shell(
         &[
@@ -364,7 +373,7 @@ fn the_edit_mode_moves_adds_removes_and_resets() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_pages_swipe_and_a_click_opens_details() {
     let shell = common::start_shell(
         &[
@@ -437,17 +446,40 @@ fn the_pages_swipe_and_a_click_opens_details() {
         })
         .count();
     assert!(changed >= 2, "the page changed under ({cx}, {cy})");
-    // Back to the first page by the IPC.
+    // Back to the first page by the IPC: Internet's tile is where it was.
     assert_eq!(shade(&["page", "1"]), format!("1/{count}"));
     sleep(Duration::from_millis(600));
+    let changed_in = |shot: &(u32, u32, Vec<u8>)| {
+        samples
+            .iter()
+            .filter(|(x, y)| {
+                distance(
+                    pixel_at(&before, monitor.scale, *x, *y),
+                    pixel_at(shot, monitor.scale, *x, *y),
+                ) > 8
+            })
+            .count()
+    };
+    let back = common::screenshot(&monitor.name);
+    if changed_in(&back) >= 2 {
+        // Not page 1 yet: a second screenshot tells a settle that got no frames from a page that is not drawn.
+        sleep(Duration::from_millis(400));
+        let again = common::screenshot(&monitor.name);
+        assert!(
+            changed_in(&again) >= 2,
+            "{NO_FRAMES} (page 1 under ({cx}, {cy}))"
+        );
+        panic!("page 1 is not under ({cx}, {cy}) after `page 1`");
+    }
 
     // A click on the large Internet tile's body (right of its icon target): its details, "wifi".
     click(&monitor, (internet.right - 12.0, cy));
     assert!(
         wait_for(Duration::from_secs(3), || shade(&["status"])
             .ends_with(" wifi")),
-        "{}",
-        shade(&["status"])
+        "{}\n{}",
+        shade(&["status"]),
+        shell.log_text()
     );
     sleep(Duration::from_millis(500));
     let details = common::screenshot(&monitor.name);

@@ -424,9 +424,10 @@ impl Shade {
         {
             let Some(event) = focused
                 .window()
-                .and_then(|window| played_key(&window, keysym, shift))
+                .and_then(|window| played_key(&window, screen.keyboard_surface(), keysym, shift))
             else {
-                return "not handled".to_owned();
+                return "not handled: the window has neither a surface nor the keyboard focus"
+                    .to_owned();
             };
             return if tile.edit_key(&event) {
                 screen.describe(screen.focus_item().as_ref())

@@ -46,6 +46,10 @@ impl RunningApps {
             Memo::new(move || {
                 let mut result: BTreeMap<String, AppRun> = BTreeMap::new();
                 for toplevel in toplevels.toplevels.get() {
+                    // A window in HyperWM's background shows no running indicator (docs/BACKGROUND.md there).
+                    if toplevel.background.get() {
+                        continue;
+                    }
                     let key = key_with(&home_items, &toplevel.app_id.get());
                     if key.is_empty() {
                         continue;
@@ -134,6 +138,11 @@ mod tests {
         );
         assert_eq!(running.key("Kitty"), "kitty");
         assert_eq!(running.key(""), "");
+        // A window in HyperWM's background is not running: it shows no indicator until it comes back.
+        kitty.background.set(true);
+        assert!(!running.apps.get().contains_key("kitty"));
+        kitty.background.set(false);
+        assert_eq!(running.apps.get()["kitty"].count, 1);
         assert!(running.any_running(&["org.mozilla.firefox".into()]));
         assert!(running.any_front(&["firefox".into()]));
         assert!(!running.any_front(&["kitty".into()]));

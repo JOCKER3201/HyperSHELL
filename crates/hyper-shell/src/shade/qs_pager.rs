@@ -231,7 +231,7 @@ impl QsPager {
             placement.with(|placement| pages::paginate(placement, rows.get()))
         }));
         let count = Memo::new(cloned!(page_list => move || page_list.with(Vec::len)));
-        let swipe = TouchDragHandler::new(&item, &shell.services.hyprland);
+        let swipe = TouchDragHandler::new(&item, &shell.services.hyperwm);
         let touchpad_paging = Prop::new(false);
         let settle =
             PropertyAnimation::new(&position, Anim::duration_ms(250).easing(fast_out_slow_in()));
@@ -865,10 +865,15 @@ mod tests {
                 .connect(move |page| changed.borrow_mut().push(*page))
                 .detach();
         }
+        let first = pager.grid_at(0).unwrap();
+        assert!(first.item.visible.get());
         pager.go_to(1, false);
         assert_eq!((pager.current_page.get(), pager.position.get()), (1, 1.0));
         assert!(second.item.visible.get());
         assert_eq!(second.item.x.get(), 0.0);
+        // At rest the page left is hidden and a stride off the view.
+        assert!(!first.item.visible.get());
+        assert_eq!(first.item.x.get(), -pager.stride.get() as f32);
         assert!(Rc::ptr_eq(&pager.current_grid().unwrap(), &second));
         pager.go_to(5, false);
         assert_eq!(pager.current_page.get(), 1);

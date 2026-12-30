@@ -42,9 +42,18 @@ fn locale_from_env() -> String {
         .unwrap_or_default()
 }
 
-/// `hours`: `Qt.formatTime(time, use24Hour ? "HH" : "h")`.
+/// `hours`: `Qt.formatTime(time, "HH")` for 24 hours. For 12 hours the hour 1 to 12 (the QML's `"h"` has no am/pm
+/// marker and so gives 0 to 23 in Qt; the lock screen shows no marker, and the 12-hour hour is what GNOME's `clock-format`
+/// asks for).
 pub(crate) fn hours_of(time: LocalTime, use_24_hour: bool) -> String {
-    format_time(if use_24_hour { "HH" } else { "h" }, time.hour, time.minute)
+    if use_24_hour {
+        return format_time("HH", time.hour, time.minute);
+    }
+    match time.hour % 12 {
+        0 => 12,
+        hour => hour,
+    }
+    .to_string()
 }
 
 /// `minutes`: `Qt.formatTime(time, "mm")`.
@@ -67,8 +76,8 @@ pub struct LockClock {
     pub text_size: Prop<f64>,
     /// `color` (default `Theme.surfaceText`).
     pub color: Prop<Color>,
-    /// `use24Hour`.
-    pub use_24_hour: bool,
+    /// `use24Hour`: GNOME's `clock-format` while it can be read, else the locale's habit (tracked).
+    pub use_24_hour: Memo<bool>,
     /// `hours`.
     pub hours: Memo<String>,
     /// `minutes`.
@@ -98,10 +107,14 @@ impl LockClock {
             let theme = shell.theme.clone();
             Prop::bound(move || theme.surface_text.get())
         };
-        let use_24_hour = use_24_hour(locale);
+        let locale_24_hour = use_24_hour(locale);
+        let use_24_hour = {
+            let gnome = shell.gnome_settings();
+            Memo::new(move || gnome.use_24_hour(locale_24_hour))
+        };
         let hours = {
-            let time = time.clone();
-            Memo::new(move || hours_of(time.get(), use_24_hour))
+            let (time, use_24_hour) = (time.clone(), use_24_hour.clone());
+            Memo::new(move || hours_of(time.get(), use_24_hour.get()))
         };
         let minutes = {
             let time = time.clone();
@@ -261,11 +274,13 @@ mod tests {
 
     #[test]
     fn hours_and_minutes_for_c_and_en_us() {
-        // C: "HH"; en_US: "h" without a marker, the hour 0-23 as Qt formats it.
+        // 24 hours: "HH"; 12 hours: the hour 1 to 12.
         assert_eq!(hours_of(at(14, 5), true), "14");
         assert_eq!(hours_of(at(9, 5), true), "09");
-        assert_eq!(hours_of(at(14, 5), false), "14");
+        assert_eq!(hours_of(at(14, 5), false), "2");
         assert_eq!(hours_of(at(9, 5), false), "9");
+        assert_eq!(hours_of(at(0, 5), false), "12");
+        assert_eq!(hours_of(at(12, 0), false), "12");
         assert_eq!(minutes_of(at(14, 5)), "05");
         assert_eq!(minutes_of(at(9, 59)), "59");
     }
@@ -275,7 +290,7 @@ mod tests {
         let shell = ShellContext::headless(HeadlessOptions::default());
         let parent = Item::new();
         let clock = LockClock::with_locale(&shell, &parent, "C");
-        assert!(clock.use_24_hour);
+        assert!(clock.use_24_hour.get());
         clock.time.set(at(9, 5));
         assert_eq!(clock.hours.get(), "09");
         assert_eq!(clock.minutes.get(), "05");
@@ -306,7 +321,7 @@ mod tests {
         );
         let clock = LockClock::with_locale(&shell, &parent, "en_US.UTF-8");
         clock.time.set(at(9, 5));
-        assert!(!clock.use_24_hour);
+        assert!(!clock.use_24_hour.get());
         assert_eq!(clock.line_text.text.get(), "9:05");
     }
 }

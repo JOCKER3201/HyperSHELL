@@ -17,90 +17,33 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hypertk::image::Pixmap;
-use hypertk_svc_wayland::{ImageDescription, NamedPrimaries, NamedTransfer, TransferFunction};
 
 use crate::config::Format;
 
 /// H.273 code points of a capture's encoding (`CICP`).
+///
+/// A tag describes the pixels in the file, never the output they came from: HyperWM tonemaps an HDR output's
+/// capture to sRGB (203 cd/m² become sRGB white) and delivers 8-bit sRGB for every output, so the one tag a capture
+/// ever gets is [`Cicp::SRGB`]. Tagging by the output's own description (PQ/BT.2020 on an HDR output) makes
+/// HDR-aware viewers read sRGB codes as PQ.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Cicp {
     pub primaries: u8,
     pub transfer: u8,
 }
 
-/// `cicpPrimaries`: a named primaries set → its H.273 code point (Adobe RGB has none).
-fn cicp_primaries(primaries: NamedPrimaries) -> Option<u8> {
-    Some(match primaries {
-        NamedPrimaries::Srgb => 1,
-        NamedPrimaries::PalM => 4,
-        NamedPrimaries::Pal => 5,
-        NamedPrimaries::Ntsc => 6,
-        NamedPrimaries::GenericFilm => 8,
-        NamedPrimaries::Bt2020 => 9,
-        NamedPrimaries::Cie1931Xyz => 10,
-        NamedPrimaries::DciP3 => 11,
-        NamedPrimaries::DisplayP3 => 12,
-        NamedPrimaries::AdobeRgb => return None,
-    })
-}
-
-/// `cicpTF`: a named transfer function → its H.273 code point (compound power 2.4 has none).
-fn cicp_transfer(transfer: NamedTransfer) -> Option<u8> {
-    Some(match transfer {
-        NamedTransfer::Bt1886 => 1,
-        NamedTransfer::Gamma22 => 4,
-        NamedTransfer::Gamma28 => 5,
-        NamedTransfer::St240 => 7,
-        NamedTransfer::ExtLinear => 8,
-        NamedTransfer::Log100 => 9,
-        NamedTransfer::Log316 => 10,
-        NamedTransfer::Xvycc => 11,
-        NamedTransfer::Srgb | NamedTransfer::ExtSrgb => 13,
-        NamedTransfer::St2084Pq => 16,
-        NamedTransfer::St428 => 17,
-        NamedTransfer::Hlg => 18,
-        NamedTransfer::CompoundPower24 => return None,
-    })
-}
-
 impl Cicp {
-    /// `cicpFromNamed` on raw `wp_color_manager_v1` enum values; `None` for plain SDR or unnamed encodings.
-    #[allow(
-        dead_code,
-        reason = "the contract's form of cicpFromNamed; the program reads typed descriptions"
-    )]
-    pub fn from_named(primaries: u32, transfer: u32) -> Option<Cicp> {
-        Cicp::from_parts(
-            NamedPrimaries::from_raw(primaries)?,
-            NamedTransfer::from_raw(transfer)?,
-        )
-    }
-
-    /// The same from HyperTK's description (`named_primaries` and a named `transfer_function`).
-    pub fn from_description(description: &ImageDescription) -> Option<Cicp> {
-        let primaries = description.named_primaries?;
-        let Some(TransferFunction::Named(transfer)) = description.transfer_function else {
-            return None;
-        };
-        Cicp::from_parts(primaries, transfer)
-    }
-
-    fn from_parts(primaries: NamedPrimaries, transfer: NamedTransfer) -> Option<Cicp> {
-        let p = cicp_primaries(primaries)?;
-        let t = cicp_transfer(transfer)?;
-        let hdr = matches!(transfer, NamedTransfer::St2084Pq | NamedTransfer::Hlg);
-        let wide = matches!(
-            primaries,
-            NamedPrimaries::Bt2020
-                | NamedPrimaries::Cie1931Xyz
-                | NamedPrimaries::DciP3
-                | NamedPrimaries::DisplayP3
-        );
-        (hdr || wide).then_some(Cicp {
-            primaries: p,
-            transfer: t,
-        })
-    }
+    /// BT.709/sRGB primaries (1) with the sRGB transfer function (13): what every HyperWM capture is.
+    ///
+    /// The tag is written explicitly rather than leaving the file untagged. A `cICP` chunk is ancillary, so viewers
+    /// that do not know it ignore it and show an untagged sRGB image, and the ones that do (browsers, image viewers
+    /// and editors with HDR support) get an explicit statement instead of having to guess for an untagged file on
+    /// an HDR display. The `sRGB` chunk is not used: it is a rendering intent and `cICP` already carries the
+    /// colour space.
+    pub const SRGB: Cicp = Cicp {
+        primaries: 1,
+        transfer: 13,
+    };
 
     /// The `cICP` payload: primaries, transfer, matrix 0 (RGB), full range 1.
     fn payload(&self) -> [u8; 4] {
@@ -397,79 +340,43 @@ mod tests {
         (info, buffer)
     }
 
-    // cicp_test.go TestCICPFromNamed.
+    // An HDR output's capture is tagged sRGB (cICP 1/13/0/1), never PQ/BT.2020 (audit finding
+    // capture-shell-screenshot-cicp-mislabel).
     #[test]
-    fn cicp_from_named() {
-        let cases = [
-            (6, 11, Some((9, 16))),
-            (6, 13, Some((9, 18))),
-            (9, 9, Some((12, 13))),
-            (1, 9, None),
-            (10, 9, None),
-        ];
-        for (primaries, transfer, want) in cases {
-            assert_eq!(
-                Cicp::from_named(primaries, transfer),
-                want.map(|(p, t)| Cicp {
-                    primaries: p,
-                    transfer: t
-                }),
-                "{primaries} {transfer}"
-            );
-        }
-        // Unknown values and SDR wide/narrow combinations.
-        assert_eq!(Cicp::from_named(0, 9), None);
-        assert_eq!(
-            Cicp::from_named(1, 11),
-            Some(Cicp {
-                primaries: 1,
-                transfer: 16
-            })
+    fn capture_tag_is_srgb() {
+        assert_eq!(Cicp::SRGB.payload(), [1, 13, 0, 1]);
+        let bytes = encode_png(&opaque_noise(2, 2, 1), Some(Cicp::SRGB)).unwrap();
+        const OFF: usize = 33;
+        assert_eq!(&bytes[OFF + 4..OFF + 8], b"cICP");
+        assert_eq!(&bytes[OFF + 8..OFF + 12], &[1, 13, 0, 1]);
+        assert_ne!(
+            &bytes[OFF + 8..OFF + 10],
+            &[9, 16],
+            "never PQ/BT.2020 for a capture"
         );
-        assert_eq!(
-            Cicp::from_named(8, 2),
-            Some(Cicp {
-                primaries: 11,
-                transfer: 4
-            })
-        );
-        let description = ImageDescription {
-            named_primaries: Some(NamedPrimaries::Bt2020),
-            transfer_function: Some(TransferFunction::Named(NamedTransfer::St2084Pq)),
-            ..ImageDescription::default()
-        };
-        assert_eq!(
-            Cicp::from_description(&description),
-            Some(Cicp {
-                primaries: 9,
-                transfer: 16
-            })
-        );
-        let power = ImageDescription {
-            named_primaries: Some(NamedPrimaries::Bt2020),
-            transfer_function: Some(TransferFunction::Power(2.2)),
-            ..ImageDescription::default()
-        };
-        assert_eq!(Cicp::from_description(&power), None);
-        assert_eq!(Cicp::from_description(&ImageDescription::default()), None);
+        // The CRC of "cICP" + payload.
+        assert_eq!(&bytes[OFF..OFF + 16], &Cicp::SRGB.chunk());
+        let check: [u8; 4] = Cicp::SRGB.chunk()[12..16].try_into().unwrap();
+        assert_eq!(u32::from_be_bytes(check), crc32(b"cICP\x01\x0d\x00\x01"));
     }
 
-    // png_test.go TestEncodePNGTagged: the chunk right after the signature (8) and IHDR (25).
+    // png_test.go TestEncodePNGTagged (an arbitrary tag, Display P3 here): the chunk right after the signature (8)
+    // and IHDR (25).
     #[test]
     fn png_tagged() {
         let cicp = Cicp {
-            primaries: 9,
-            transfer: 16,
+            primaries: 12,
+            transfer: 13,
         };
         let bytes = encode_png(&opaque_noise(2, 2, 1), Some(cicp)).unwrap();
         const OFF: usize = 33;
         assert_eq!(&bytes[OFF..OFF + 4], &[0, 0, 0, 4]);
         assert_eq!(&bytes[OFF + 4..OFF + 8], b"cICP");
-        assert_eq!(&bytes[OFF + 8..OFF + 12], &[9, 16, 0, 1]);
+        assert_eq!(&bytes[OFF + 8..OFF + 12], &[12, 13, 0, 1]);
         // The CRC of "cICP" + payload (PNG specification, CRC-32 of ISO 3309), the whole chunk as `chunk()` has it.
         assert_eq!(&bytes[OFF..OFF + 16], &cicp.chunk());
         let check: [u8; 4] = cicp.chunk()[12..16].try_into().unwrap();
-        assert_eq!(u32::from_be_bytes(check), crc32(b"cICP\x09\x10\x00\x01"));
+        assert_eq!(u32::from_be_bytes(check), crc32(b"cICP\x0c\x0d\x00\x01"));
         // The CRC-32 check value of the specification's test vector.
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         // Still decodable.

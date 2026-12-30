@@ -2,9 +2,9 @@
 //   crates/svc-bluetooth/tests/support/fake_bluez.rs (the raw message handler, the object store, the recorded calls)
 // See LICENSES/Apache-2.0.txt.
 //
-// A fake system service on the rig's bus (which the shell under test uses as its system bus; the real NetworkManager,
-// bluetoothd and the machine's network and Bluetooth are never touched): either NetworkManager or bluetoothd, with the
-// objects the network tiles read.
+// A fake system service on the shell's private system bus (tests/common's `system_bus_address`; the real
+// NetworkManager, bluetoothd and the machine's network and Bluetooth are never touched): either NetworkManager or
+// bluetoothd, with the objects the network tiles read.
 //
 // Written from NetworkManager's D-Bus interface descriptions (`/usr/share/dbus-1/interfaces/
 // org.freedesktop.NetworkManager*.xml`: property names and types, method signatures; `nm-settings-dbus(5)` for the
@@ -341,17 +341,20 @@ impl Shared {
     }
 }
 
-/// A fake service owning its name on the rig's bus.
+/// A fake service owning its name on the shell's system bus.
 pub struct FakeService {
     shared: Arc<Shared>,
+    /// The test's private system bus ([`crate::common::system_bus`]), held while the fake lives.
+    _bus: Arc<hypertk_dbus::testing::PrivateBus>,
 }
 
 impl FakeService {
-    /// Owns the service's name on `DBUS_SESSION_BUS_ADDRESS` (the rig's bus) with these objects.
+    /// Owns the service's name on the shell's system bus ([`crate::common::system_bus_address`]) with these objects;
+    /// may start before the shell.
     pub fn start(kind: Kind, objects: BTreeMap<String, Interfaces>) -> FakeService {
-        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus");
-        let connection = zbus::blocking::connection::Builder::address(address.as_str())
-            .expect("the rig's bus address")
+        let bus = crate::common::system_bus();
+        let connection = zbus::blocking::connection::Builder::address(bus.address())
+            .expect("the system bus's address")
             .build()
             .expect("connect the fake service");
         let shared = Arc::new(Shared {
@@ -375,7 +378,7 @@ impl FakeService {
                 }
             }
         });
-        FakeService { shared }
+        FakeService { shared, _bus: bus }
     }
 
     /// The calls so far (`Member path args`), in order.

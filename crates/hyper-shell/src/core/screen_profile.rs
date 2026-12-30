@@ -12,15 +12,16 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use hyper_shell_logic::core::density::{self, Metrics};
-use hyper_shell_logic::core::hyprland_decoration as decoration;
 use hyper_shell_logic::core::profile::{self, Bands, DrawerGeometry, Edge, Profile};
+use hyper_shell_logic::core::window_decoration as decoration;
 use hyper_shell_logic::geometry::Rect;
 use hyper_shell_logic::js;
+use hypertk::shape;
 use hypertk::{Memo, Prop, Screen, Subscription};
 use serde_json::Value;
 
 use crate::context::Shell;
-use crate::services::hyprland::MonitorInfo;
+use crate::services::hyperwm::MonitorInfo;
 
 /// `ShellScreen` as the shell reads it: its name and its logical size and device pixel ratio (tracked).
 #[derive(Clone)]
@@ -72,7 +73,7 @@ impl ScreenInfo {
 pub struct ScreenProfile {
     /// `screen`.
     pub screen: ScreenInfo,
-    /// `monitor?.lastIpcObject` (`ipc`): Hyprland's monitor of this screen.
+    /// `monitor?.lastIpcObject` (`ipc`): HyperWM's monitor of this screen.
     pub ipc: Memo<Option<MonitorInfo>>,
     /// `override`: `Overrides.display(name) ?? Settings.displays?.[name] ?? null`.
     pub display_override: Memo<Option<Value>>,
@@ -81,24 +82,36 @@ pub struct ScreenProfile {
     /// `layout`: `Profile.profile(metrics, Inputs.state)`.
     pub layout: Memo<Profile>,
     pub px_per_dp: Memo<f64>,
-    /// `phoneSized`: seven inches and less (`Profile.phoneSized(metrics.diagonal)`): one window at a time and no gaps
-    /// there (`frame::small_screen_layout`).
+    /// `phoneSized`: seven inches and less (`Profile.phoneSized(metrics.diagonal)`). Such a screen is laid out one
+    /// window at a time with no gaps: HyperWM's output overrides (`frame::small_screen_layout`).
     pub phone_sized: Memo<bool>,
     pub large_screen: Memo<bool>,
     pub touch_first: Memo<bool>,
     pub panel_height: Memo<f64>,
+    /// The dock strip's thickness across its edge: the layout's dock thickness plus the frame's band there
+    /// ([`ScreenProfile::dock_band`]), so that the dock's icons have the same space on the windows' side as on the
+    /// screen's edge (`profile::dock_strip_thickness`). The work area, the dock's strip and all apps' geometry take it.
     pub dock_thickness: Memo<f64>,
+    /// The frame's own thickness, which the dock strip adds on its window side; 0 on a screen with no frame (the
+    /// gesture handle's band under a dock at the bottom does not count).
+    pub dock_band: Memo<f64>,
     pub dock_icon_size: Memo<f64>,
     pub dock_spacing: Memo<f64>,
     /// `frameThickness`: `Profile.snap(layout.frameThickness * Settings.frameScale, metrics.scale)`.
     pub frame_thickness: Memo<f64>,
     /// `decorationRadius` (a QML `int`): `Decoration.cutoutRadius(rounding, borderSize, phoneSized ? 0 : gapsOut)`
-    /// of Hyprland's decoration, -1 while unknown.
+    /// of HyperWM's decoration, -1 while unknown: `rounding + gaps_out + border_size`, the radius concentric with the
+    /// windows' outer (border) corners, so that the frame is as far from a window at the corners as along the sides
+    /// (`window_decoration::cutout_radius` has the derivation from HyperWM's layout).
+    /// No gaps on a phone-sized screen, as in the QML: the shell's output overrides take them away there
+    /// (frame/small_screen_layout.rs, `Host::set_output_overrides`); a refusal of those overrides is logged there.
     pub decoration_radius: Memo<f64>,
-    /// `frameRadius`: the cutout's corners, concentric with the windows' corners in Hyprland, from this screen's gaps
-    /// (Hyprland's own, none on a phone-sized screen: `profile::phone_workspace_rule`); always rounded, never less than
-    /// the frame's own rounding where Hyprland does not round the windows, or outside Hyprland
-    /// (`profile::cutout_corner_radius`).
+    /// HyperWM's `decoration:rounding` (logical px, -1 while unknown): the one corner radius the shell follows
+    /// ([`ScreenProfile::radius`], [`ScreenProfile::pill`]).
+    pub rounding: Prop<f64>,
+    /// `frameRadius`: the cutout's corners, concentric with the windows' corners in HyperWM, from HyperWM's gaps on
+    /// this screen; always rounded, never less than the frame's own rounding where HyperWM does not round the windows,
+    /// or outside HyperWM (`profile::cutout_corner_radius`).
     pub frame_radius: Memo<f64>,
     /// `dockEdge`: right or bottom; it stays where it was on a nearly square screen (`update_dock_edge`).
     pub dock_edge: Prop<Edge>,
@@ -160,13 +173,13 @@ fn geometry_of(
 }
 
 impl ScreenProfile {
-    /// The profile of a screen. A change of the screen's width or height refreshes Hyprland's monitors and updates the
+    /// The profile of a screen. A change of the screen's width or height refreshes HyperWM's monitors and updates the
     /// dock's edge.
     pub fn new(shell: &Shell, screen: ScreenInfo) -> Rc<ScreenProfile> {
         let name = screen.name.clone();
         let ipc = {
-            let (hyprland, name) = (shell.services.hyprland.clone(), name.clone());
-            Memo::new(move || hyprland.monitor(&name))
+            let (hyperwm, name) = (shell.services.hyperwm.clone(), name.clone());
+            Memo::new(move || hyperwm.monitor(&name))
         };
         let display_override = {
             let (overrides, settings, name) = (
@@ -236,7 +249,6 @@ impl ScreenProfile {
             Memo::new(move || layout.with(|layout| layout.touch_first))
         };
         let panel_height = of_layout(|layout| layout.panel_height);
-        let dock_thickness = of_layout(|layout| layout.dock_thickness);
         let dock_icon_size = of_layout(|layout| layout.dock_icon_size);
         let dock_spacing = of_layout(|layout| layout.dock_spacing);
         let frame_thickness = {
@@ -250,10 +262,11 @@ impl ScreenProfile {
             })
         };
         let decoration_radius = {
-            let (decoration, phone_sized) =
-                (shell.hyprland_decoration.clone(), phone_sized.clone());
+            let (decoration, phone_sized) = (shell.window_decoration.clone(), phone_sized.clone());
             Memo::new(move || {
-                let gaps = if phone_sized.get() {
+                // `phoneSized ? 0 : gapsOut`: the phone layout's output overrides take the gaps away
+                // (frame/small_screen_layout.rs).
+                let gaps_out = if phone_sized.get() {
                     0.0
                 } else {
                     decoration.gaps_out.get()
@@ -261,7 +274,7 @@ impl ScreenProfile {
                 let radius = decoration::cutout_radius(
                     decoration.rounding.get(),
                     decoration.border_size.get(),
-                    gaps,
+                    gaps_out,
                 );
                 // A QML int property.
                 if radius.is_finite() {
@@ -272,16 +285,11 @@ impl ScreenProfile {
             })
         };
         let frame_radius = {
-            let (layout, metrics, decoration, decoration_radius) = (
-                layout.clone(),
-                metrics.clone(),
-                shell.hyprland_decoration.clone(),
-                decoration_radius.clone(),
-            );
+            let (layout, metrics, decoration_radius) =
+                (layout.clone(), metrics.clone(), decoration_radius.clone());
             Memo::new(move || {
                 profile::cutout_corner_radius(
                     decoration_radius.get(),
-                    decoration.rounding.get(),
                     layout.with(|layout| layout.frame_radius),
                     metrics.with(|metrics| metrics.scale),
                 )
@@ -296,6 +304,19 @@ impl ScreenProfile {
         let dock_vertical = {
             let dock_edge = dock_edge.clone();
             Memo::new(move || dock_edge.get() == Edge::Right)
+        };
+        let dock_band = {
+            let frame_thickness = frame_thickness.clone();
+            Memo::new(move || frame_thickness.get())
+        };
+        let dock_thickness = {
+            let (layout, dock_band) = (layout.clone(), dock_band.clone());
+            Memo::new(move || {
+                profile::dock_strip_thickness(
+                    layout.with(|layout| layout.dock_thickness),
+                    dock_band.get(),
+                )
+            })
         };
         let top_band = {
             let (frame_thickness, panel_height) = (frame_thickness.clone(), panel_height.clone());
@@ -451,10 +472,12 @@ impl ScreenProfile {
             touch_first,
             panel_height,
             dock_thickness,
+            dock_band,
             dock_icon_size,
             dock_spacing,
             frame_thickness,
             decoration_radius,
+            rounding: shell.window_decoration.rounding.clone(),
             frame_radius,
             dock_edge,
             dock_vertical,
@@ -477,9 +500,9 @@ impl ScreenProfile {
         // onWidthChanged, onHeightChanged: Hyprland.refreshMonitors(), updateDockEdge().
         let mut subscriptions = Vec::new();
         for size in [&profile.screen.width, &profile.screen.height] {
-            let (weak, hyprland) = (Rc::downgrade(&profile), shell.services.hyprland.clone());
+            let (weak, hyperwm) = (Rc::downgrade(&profile), shell.services.hyperwm.clone());
             subscriptions.push(size.on_change(move |_| {
-                hyprland.refresh_monitors();
+                hyperwm.refresh_monitors();
                 if let Some(profile) = weak.upgrade() {
                     profile.update_dock_edge();
                 }
@@ -495,6 +518,57 @@ impl ScreenProfile {
             value * self.px_per_dp.get(),
             self.metrics.with(|metrics| metrics.scale),
         )
+    }
+
+    /// The corner radius of a surface whose shorter side is `shorter_side` px and whose designed radius is `own_dp` dp:
+    /// HyperWM's rounding up to half the shorter side, the designed radius while the rounding is unknown (tracked;
+    /// `hypertk::shape::radius`).
+    pub fn radius(&self, own_dp: f64, shorter_side: f64) -> f64 {
+        shape::radius(self.rounding.get(), self.dp(own_dp), shorter_side)
+    }
+
+    /// The corner radius of a surface with no size to cap by, or one whose radius is already bounded by its size (a
+    /// panel, a sheet, a card): HyperWM's rounding, the designed `own_dp` while it is unknown (tracked).
+    pub fn surface_radius(&self, own_dp: f64) -> f64 {
+        self.radius(own_dp, f64::INFINITY)
+    }
+
+    /// The corner radius of a row in a grouped list (settings-style rows joined into one card): the outer corners of
+    /// the first and last row are 20 dp, the corners the rows share 4 dp; HyperWM's rounding replaces the outer radius
+    /// while it is known, and the shared corners become a quarter of it (`hypertk::shape::group_inner`, the one rule
+    /// of every group; 16 gives 4, 0 is square) (tracked).
+    pub fn group_radius(&self, outer: bool) -> f64 {
+        if outer {
+            return self.surface_radius(20.0);
+        }
+        let rounding = self.rounding.get();
+        if shape::is_known(rounding) {
+            shape::group_inner(rounding, 1.0, f64::INFINITY)
+        } else {
+            self.dp(4.0)
+        }
+    }
+
+    /// The corner radius of a pill or capsule `height` px tall: HyperWM's rounding up to half the height, half the
+    /// height while the rounding is unknown (tracked; `hypertk::shape::pill`).
+    pub fn pill(&self, height: f64) -> f64 {
+        shape::pill(self.rounding.get(), height)
+    }
+
+    /// The screen's diagonal in inches as the metrics know it: the display override's, else the one of the
+    /// monitor's physical size, else the diagonal the metrics assume (tracked).
+    pub fn diagonal_inches(&self) -> f64 {
+        self.metrics.with(|metrics| metrics.diagonal)
+    }
+
+    /// Whether the monitor reports no physical size (the contract's `physical_size_mm` of (0, 0), as on nested and
+    /// headless outputs), or HyperWM does not list the monitor (tracked).
+    pub fn physical_size_unknown(&self) -> bool {
+        self.ipc.with(|ipc| {
+            ipc.as_ref().is_none_or(|monitor| {
+                monitor.physical_width <= 0.0 && monitor.physical_height <= 0.0
+            })
+        })
     }
 
     /// `drawerGeometry(progress)` (tracked).
@@ -530,7 +604,7 @@ mod tests {
 
     use super::*;
     use crate::context::{HeadlessOptions, ShellContext};
-    use crate::services::hyprland::MonitorInfo;
+    use crate::services::hyperwm::MonitorInfo;
 
     const MOUSE_AND_KEYBOARD: &str =
         r#"{"touch": false, "pointer": true, "keyboard": true, "tabletMode": false}"#;
@@ -577,7 +651,11 @@ mod tests {
         assert_eq!(profile.layout.get(), layout);
         assert_eq!(profile.px_per_dp.get(), metrics.px_per_dp);
         assert_eq!(profile.panel_height.get(), layout.panel_height);
-        assert_eq!(profile.dock_thickness.get(), layout.dock_thickness);
+        assert_eq!(
+            profile.dock_thickness.get(),
+            profile::dock_strip_thickness(layout.dock_thickness, profile.frame_thickness.get())
+        );
+        assert_eq!(profile.dock_band.get(), profile.frame_thickness.get());
         assert_eq!(
             profile.frame_thickness.get(),
             profile::snap(layout.frame_thickness, metrics.scale)
@@ -585,7 +663,7 @@ mod tests {
         assert_eq!(
             profile.frame_radius.get(),
             layout.frame_radius,
-            "outside Hyprland"
+            "outside HyperWM"
         );
         assert_eq!(profile.dock_edge.get(), Edge::Right);
         let bands = profile::Bands {
@@ -600,7 +678,7 @@ mod tests {
             720.0,
             &bands,
             Edge::Right,
-            layout.dock_thickness,
+            profile.dock_thickness.get(),
             Some(0.0),
         );
         assert_eq!(profile.work_area.get(), area);
@@ -611,7 +689,7 @@ mod tests {
                 720.0,
                 &bands,
                 Edge::Right,
-                layout.dock_thickness,
+                profile.dock_thickness.get(),
                 Some(0.0)
             )
         );
@@ -624,7 +702,7 @@ mod tests {
             720.0,
             &bands,
             Edge::Right,
-            layout.dock_thickness,
+            profile.dock_thickness.get(),
             1.0,
             1.0,
             Some(0.0),
@@ -637,7 +715,7 @@ mod tests {
                 720.0,
                 &bands,
                 Edge::Right,
-                layout.dock_thickness,
+                profile.dock_thickness.get(),
                 0.5,
                 1.0,
                 Some(0.0)
@@ -653,9 +731,39 @@ mod tests {
     }
 
     #[test]
+    fn the_diagonal_and_an_unknown_physical_size_are_exposed() {
+        let shell = shell(TOUCH_ONLY, None);
+        let profile = ScreenProfile::new(&shell, ScreenInfo::fixed("A", 1280.0, 720.0, 1.0));
+        // Not listed: the size is unknown.
+        assert!(profile.physical_size_unknown());
+        let monitor = |width: f64, height: f64| MonitorInfo {
+            name: "A".into(),
+            width: 1920.0,
+            height: 1080.0,
+            physical_width: width,
+            physical_height: height,
+            scale: 1.5,
+        };
+        shell.services.hyperwm.monitors.set(vec![monitor(0.0, 0.0)]);
+        assert!(profile.physical_size_unknown());
+        shell
+            .services
+            .hyperwm
+            .monitors
+            .set(vec![monitor(300.0, 170.0)]);
+        assert!(!profile.physical_size_unknown());
+        assert_eq!(
+            profile.diagonal_inches(),
+            300.0_f64.hypot(170.0) / 25.4,
+            "the monitor's diagonal"
+        );
+        assert_eq!(profile.diagonal_inches(), profile.metrics.get().diagonal);
+    }
+
+    #[test]
     fn monitor_data_and_diagonal_overrides_reach_the_metrics() {
         let shell = shell(TOUCH_ONLY, None);
-        shell.services.hyprland.monitors.set(vec![MonitorInfo {
+        shell.services.hyperwm.monitors.set(vec![MonitorInfo {
             name: "A".into(),
             width: 1920.0,
             height: 1080.0,
@@ -719,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_scale_and_hyprland_corners_shape_the_frame() {
+    fn frame_scale_and_hyperwm_corners_shape_the_frame() {
         let shell = shell(TOUCH_ONLY, Some(r#"{"A": {"diagonal": 13.3}}"#));
         let profile = ScreenProfile::new(&shell, ScreenInfo::fixed("A", 1280.0, 800.0, 1.0));
         let layout = profile.layout.get();
@@ -729,57 +837,159 @@ mod tests {
             profile.frame_thickness.get(),
             profile::snap(layout.frame_thickness * 0.5, scale)
         );
-        // Outside Hyprland (every value -1): the frame's own rounding.
+        // Outside HyperWM (every value -1): the frame's own rounding.
         assert_eq!(profile.decoration_radius.get(), -1.0);
         assert_eq!(profile.frame_radius.get(), layout.frame_radius);
         // Rounded windows: concentric with them (rounding + border + gaps), snapped to the screen's pixels.
-        shell.hyprland_decoration.rounding.set(10.0);
-        shell.hyprland_decoration.border_size.set(2.0);
-        shell.hyprland_decoration.gaps_out.set(5.0);
+        shell.window_decoration.rounding.set(10.0);
+        shell.window_decoration.border_size.set(2.0);
+        shell.window_decoration.gaps_out.set(5.0);
         assert_eq!(profile.decoration_radius.get(), 17.0);
         assert_eq!(profile.frame_radius.get(), profile::snap(17.0, scale));
-        // Square windows: never less round than the frame's own rounding.
-        shell.hyprland_decoration.rounding.set(0.0);
+        // The rule: rounding + gaps_out + border_size; with no border it is rounding + gaps_out.
+        shell.window_decoration.border_size.set(0.0);
+        assert_eq!(profile.decoration_radius.get(), 15.0);
+        shell.window_decoration.border_size.set(2.0);
+        // Square windows: concentric with them, so square corners plus the border and the gaps.
+        shell.window_decoration.rounding.set(0.0);
         assert_eq!(profile.decoration_radius.get(), 7.0);
-        assert_eq!(
-            profile.frame_radius.get(),
-            profile::snap(7.0, scale).max(layout.frame_radius)
-        );
-        assert!(
-            layout.frame_radius > 7.0,
-            "the frame's own rounding wins here"
-        );
-        // Square windows with wide gaps: concentric is rounder.
-        shell.hyprland_decoration.gaps_out.set(40.0);
+        assert_eq!(profile.frame_radius.get(), profile::snap(7.0, scale));
+        // Square windows with wide gaps.
+        shell.window_decoration.gaps_out.set(40.0);
         assert_eq!(profile.frame_radius.get(), profile::snap(42.0, scale));
     }
 
+    // HyperWM's settings write hyperwm.lua and it reloads: the cutout's corners follow the new rounding and gaps at
+    // once, without a restart, in the frame's radius, the cutout's and the radius the compositor is told.
     #[test]
-    fn a_phone_sized_screen_has_no_gaps_in_its_corners() {
+    fn a_configuration_reload_with_a_new_rounding_changes_the_cutout_radius() {
+        use crate::core::window_decoration::{
+            BORDER_SIZE_OPTION, GAPS_OUT_OPTION, ROUNDING_OPTION, WindowDecoration,
+        };
+        use crate::embedded::host_calls::testing;
+        use crate::services::hyperwm::HyperwmState;
+        use hypertk::embedded::contract::Event as EmbedEvent;
+        use hypertk::embedded::contract::options::{Gaps, OptionValue};
+
+        let shell = shell(TOUCH_ONLY, Some(r#"{"A": {"diagonal": 13.3}}"#));
+        // The shell's decoration follows an embedded one, which re-reads on a reload as it does inside HyperWM.
+        let (host, compositor) = testing::compositor(vec![testing::output(1, "DP-1", false)]);
+        let set = |rounding: i64, border: i64, gaps: i64| {
+            let mut options = host.options.borrow_mut();
+            options.insert(ROUNDING_OPTION.to_owned(), OptionValue::Int(rounding));
+            options.insert(BORDER_SIZE_OPTION.to_owned(), OptionValue::Int(border));
+            options.insert(
+                GAPS_OUT_OPTION.to_owned(),
+                OptionValue::Gaps(Gaps::uniform(gaps)),
+            );
+        };
+        set(10, 2, 5);
+        let hyperwm = HyperwmState::embedded(compositor.clone());
+        let decoration = WindowDecoration::new(&hyperwm);
+        for (own, followed) in [
+            (&shell.window_decoration.rounding, &decoration.rounding),
+            (
+                &shell.window_decoration.border_size,
+                &decoration.border_size,
+            ),
+            (&shell.window_decoration.gaps_out, &decoration.gaps_out),
+        ] {
+            let followed = followed.clone();
+            own.bind(move || followed.get());
+        }
+        let profile = ScreenProfile::new(&shell, ScreenInfo::fixed("A", 1280.0, 800.0, 1.0));
+        let scale = profile.metrics.get().scale;
+        assert_eq!(profile.decoration_radius.get(), 17.0);
+        assert_eq!(profile.cutout_radius.get(), profile::snap(17.0, scale));
+        // A new rounding and a new gap in the settings, then HyperWM's reload.
+        set(24, 2, 8);
+        assert_eq!(profile.cutout_radius.get(), profile::snap(17.0, scale));
+        compositor.handle_event(&EmbedEvent::ConfigReloaded);
+        assert_eq!(profile.decoration_radius.get(), 34.0);
+        assert_eq!(profile.frame_radius.get(), profile::snap(34.0, scale));
+        assert_eq!(profile.cutout_radius.get(), profile::snap(34.0, scale));
+        // And back.
+        set(0, 0, 0);
+        compositor.handle_event(&EmbedEvent::ConfigReloaded);
+        assert_eq!(profile.decoration_radius.get(), 0.0);
+    }
+
+    #[test]
+    fn a_phone_sized_screen_leaves_the_gaps_out_of_its_corners() {
         let shell = shell(TOUCH_ONLY, Some(r#"{"A": {"diagonal": 6.1}}"#));
         let profile = ScreenProfile::new(&shell, ScreenInfo::fixed("A", 400.0, 860.0, 3.0));
         assert!(profile.phone_sized.get());
         let layout = profile.layout.get();
         let scale = profile.metrics.get().scale;
-        shell.hyprland_decoration.rounding.set(10.0);
-        shell.hyprland_decoration.border_size.set(2.0);
-        shell.hyprland_decoration.gaps_out.set(5.0);
-        // Profile.phoneWorkspaceRule takes the gaps away: rounding + border only.
+        shell.window_decoration.rounding.set(10.0);
+        shell.window_decoration.border_size.set(2.0);
+        shell.window_decoration.gaps_out.set(5.0);
+        // The phone layout's output overrides take HyperWM's gaps away on this screen (`phoneSized ? 0 : gapsOut`):
+        // rounding + border only.
         assert_eq!(profile.decoration_radius.get(), 12.0);
         assert_eq!(profile.frame_radius.get(), profile::snap(12.0, scale));
-        // Square windows and no gaps: the frame's own rounding keeps the corners round.
-        shell.hyprland_decoration.rounding.set(0.0);
+        // Square windows and no gaps: the border only.
+        shell.window_decoration.rounding.set(0.0);
+        shell.window_decoration.gaps_out.set(0.0);
         assert_eq!(profile.decoration_radius.get(), 2.0);
+        assert_eq!(profile.frame_radius.get(), profile::snap(2.0, scale));
+        // Outside HyperWM the frame keeps its own rounding.
+        shell.window_decoration.rounding.set(-1.0);
         assert_eq!(profile.frame_radius.get(), layout.frame_radius);
-        assert!(profile.frame_radius.get() > 0.0);
-        // A larger screen keeps Hyprland's gaps.
+        // A larger screen keeps HyperWM's gaps in its corners: rounding + border + gaps.
         let tablet = shell_with(TOUCH_ONLY, r#"{"A": {"diagonal": 10.1}}"#);
         let profile = ScreenProfile::new(&tablet, ScreenInfo::fixed("A", 1280.0, 800.0, 1.0));
         assert!(!profile.phone_sized.get());
-        tablet.hyprland_decoration.rounding.set(10.0);
-        tablet.hyprland_decoration.border_size.set(2.0);
-        tablet.hyprland_decoration.gaps_out.set(5.0);
+        tablet.window_decoration.rounding.set(10.0);
+        tablet.window_decoration.border_size.set(2.0);
+        tablet.window_decoration.gaps_out.set(5.0);
         assert_eq!(profile.decoration_radius.get(), 17.0);
+    }
+
+    #[test]
+    fn the_rounding_is_the_one_radius_and_unknown_keeps_the_designed_ones() {
+        let shell = shell(MOUSE_AND_KEYBOARD, None);
+        let profile = ScreenProfile::new(&shell, ScreenInfo::fixed("A", 1920.0, 1080.0, 1.0));
+        // Unknown: the designed radius (in dp) and fully round pills.
+        assert_eq!(profile.rounding.get(), -1.0);
+        assert_eq!(profile.radius(16.0, 100.0), profile.dp(16.0));
+        assert_eq!(profile.surface_radius(28.0), profile.dp(28.0));
+        assert_eq!(profile.pill(40.0), 20.0);
+        // Known: the rounding, up to half the shorter side.
+        shell.window_decoration.rounding.set(10.0);
+        assert_eq!(profile.radius(16.0, 100.0), 10.0);
+        assert_eq!(profile.radius(16.0, 12.0), 6.0);
+        assert_eq!(profile.surface_radius(28.0), 10.0);
+        assert_eq!(profile.pill(40.0), 10.0);
+        assert_eq!(profile.pill(12.0), 6.0);
+        shell.window_decoration.rounding.set(0.0);
+        assert_eq!(profile.pill(40.0), 0.0);
+    }
+
+    // The inner corners of a group are a quarter of the rounding (hypertk::shape::group_inner, the rule of the settings
+    // window too); the outer ones are the rounding.
+    #[test]
+    fn the_inner_corners_of_a_group_are_a_quarter_of_the_rounding() {
+        let shell = shell(MOUSE_AND_KEYBOARD, None);
+        let profile = ScreenProfile::new(&shell, ScreenInfo::fixed("A", 1920.0, 1080.0, 1.0));
+        // Unknown: the designed 20 and 4 dp.
+        assert_eq!(profile.group_radius(true), profile.dp(20.0));
+        assert_eq!(profile.group_radius(false), profile.dp(4.0));
+        for (rounding, outer, inner) in [(0.0, 0.0, 0.0), (16.0, 16.0, 4.0), (24.0, 24.0, 6.0)] {
+            shell.window_decoration.rounding.set(rounding);
+            assert_eq!(profile.group_radius(true), outer, "outer at {rounding}");
+            assert_eq!(profile.group_radius(false), inner, "inner at {rounding}");
+            // The shell and HyperTK are one rule.
+            assert_eq!(
+                profile.group_radius(false),
+                hypertk::shape::group_inner(rounding, 1.0, 1000.0)
+            );
+            assert_eq!(
+                profile.radius(16.0, 100.0),
+                hypertk::shape::radius(rounding, 16.0, 100.0)
+            );
+            assert_eq!(profile.pill(40.0), hypertk::shape::pill(rounding, 40.0));
+        }
     }
 
     fn shell_with(input: &str, displays: &str) -> crate::context::Shell {

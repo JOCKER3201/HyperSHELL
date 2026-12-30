@@ -1,4 +1,8 @@
-// hyper-shell, no QML counterpart: an outlined text field for a string key, written on Return or focus loss (docs/SETTINGS.md section 9.4).
+// Ported from DankMaterialShell (MIT):
+//   quickshell/Modules/Settings/Widgets/SettingsTextFieldRow.qml (and DCommon/Widgets/DTextField.qml)
+// See LICENSES/MIT-DankMaterialShell.txt.
+//
+// PORT: a text field for a string value, written on Return or focus loss. Kept from the build of 26 December (its text_field.rs).
 //
 // Owner: settings-core.
 
@@ -32,7 +36,7 @@ pub struct TextControl {
 impl TextControl {
     /// Builds the control on the context's key.
     pub fn new(context: &ControlContext, placeholder: &str) -> Rc<TextControl> {
-        let kit = context.kit();
+        let kit = context.parts();
         let field = kit.field(false, None);
         let root = field.item.clone();
         {

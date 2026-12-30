@@ -184,7 +184,7 @@ fn a_screen_that_appears_while_the_displays_are_off_is_turned_off_too() {
     assert!(harness.calls().is_empty());
     harness.until("the displays off", || policy.displays_off.get());
     assert_eq!(harness.calls(), ["off"]);
-    // A monitor appears while they are off: the displays are turned off again (Hyprland's dpms acts on every output).
+    // A monitor appears while they are off: the displays are turned off again (HyperWM's dpms acts on every output).
     harness
         .screens
         .set(vec!["HEADLESS-1".to_owned(), "HEADLESS-2".to_owned()]);
@@ -760,7 +760,7 @@ fn a_policy_without_a_source_arms_nothing() {
     assert!(policy.is_started());
     assert!(policy.watch_names().is_empty());
     assert_eq!(policy.status()["idle_source"], false);
-    // Headless, Hyprland is not connected: the display power is not available.
+    // Headless, HyperWM is not connected: the display power is not available.
     assert_eq!(policy.status()["display_power"], false);
     // Its settings are the schema's defaults.
     assert_eq!(policy.timeouts.get().displays_off, 600);
@@ -881,4 +881,263 @@ fn org_freedesktop_screensaver_is_served_only_while_the_policy_runs() {
         assert!(has_owner());
         policy.stop();
     });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Embedded in HyperWM (docs/SHELL-P7.md section 7.6): the same policy on the compositor's own idle timeouts, display
+// power and inhibitors, over a recording host.
+
+mod embedded {
+    use hypertk::embedded::contract::Event;
+    use hypertk::embedded::contract::OutputId;
+    use hypertk::embedded::contract::idle::IdleTimeoutState;
+
+    use super::*;
+    use crate::idle::recording_host::{Call, RecordingHost};
+    use crate::idle::source::{EmbeddedDisplayPower, EmbeddedIdleSource};
+
+    struct Embedded {
+        event_loop: EventLoop,
+        _shell: Shell,
+        host: Rc<RecordingHost>,
+        compositor: hypertk::embedded::services::Compositor,
+        service: Rc<ScreenSaverService>,
+        policy: Rc<IdlePolicy>,
+        lock_requests: Rc<Cell<u32>>,
+    }
+
+    fn embedded(configure: impl FnOnce(&IdleSettings)) -> Embedded {
+        let event_loop = event_loop();
+        let (shell, _screens) = headless_with_screens(&["HEADLESS-1"]);
+        let settings = IdleSettings::in_memory();
+        for prop in [
+            &settings.dim_ac,
+            &settings.dim_battery,
+            &settings.screensaver_ac,
+            &settings.screensaver_battery,
+            &settings.lock_ac,
+            &settings.lock_battery,
+            &settings.displays_off_ac,
+            &settings.displays_off_battery,
+            &settings.suspend_ac,
+            &settings.suspend_battery,
+            &settings.locked_displays_off,
+            &settings.fade_seconds,
+        ] {
+            prop.set(0);
+        }
+        settings.lock_before_suspend.set(false);
+        configure(&settings);
+        let host = RecordingHost::with_outputs(&[(0, "DP-1", 0, false), (1, "DP-2", 0, false)]);
+        let compositor = host.compositor();
+        let service = ScreenSaverService::headless();
+        let lock_requests = Rc::new(Cell::new(0));
+        let locked = Prop::new(false);
+        let policy = IdlePolicy::with_parts(
+            &shell,
+            IdleParts {
+                settings,
+                source: Some(EmbeddedIdleSource::new(compositor.clone()) as Rc<dyn IdleSource>),
+                display_power: EmbeddedDisplayPower::new(compositor.clone())
+                    as Rc<dyn DisplayPower>,
+                system: IdleSystem::headless(),
+                screensaver_service: service.clone(),
+                gamepads: GamepadActivity::headless(),
+                lock: {
+                    let requests = lock_requests.clone();
+                    LockLink::new(locked.read_only(), move || requests.set(requests.get() + 1))
+                },
+                keep_awake: Prop::new(false).read_only(),
+            },
+        );
+        policy.set_time_unit(Duration::from_millis(1));
+        Embedded {
+            event_loop,
+            _shell: shell,
+            host,
+            compositor,
+            service,
+            policy,
+            lock_requests,
+        }
+    }
+
+    impl Embedded {
+        /// The host's event: timeout number `index` (in the order registered) turned idle or active.
+        fn timeout(&self, index: usize, idle: bool) {
+            let id = self.host.timeouts()[index];
+            self.compositor
+                .handle_event(&Event::IdleTimeout(IdleTimeoutState::new(id, idle)));
+        }
+
+        fn powers(&self) -> Vec<(i64, bool)> {
+            self.host
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    Call::SetOutputPower(OutputId(output), on) => Some((output, on)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn every_stage_is_a_timeout_of_the_compositor_and_its_events_run_the_timeline() {
+        let embedded = embedded(|settings| {
+            settings.dim_ac.set(50);
+            settings.displays_off_ac.set(150);
+            settings.lock_ac.set(100);
+        });
+        let policy = &embedded.policy;
+        policy.start();
+        assert_eq!(
+            policy.watch_names(),
+            ["dim:50", "lock:100", "displays-off:150"]
+        );
+        let timeouts: Vec<_> = embedded
+            .host
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::AddIdleTimeout(options) => {
+                    Some((options.timeout, options.respect_inhibitors))
+                }
+                _ => None,
+            })
+            .collect();
+        // Seconds of the settings are milliseconds here; every stage honours the compositor's inhibitors.
+        assert_eq!(
+            timeouts,
+            [
+                (Duration::from_millis(50), true),
+                (Duration::from_millis(100), true),
+                (Duration::from_millis(150), true)
+            ]
+        );
+        let stages = embedded.host.timeouts();
+        embedded
+            .compositor
+            .handle_event(&Event::IdleTimeout(IdleTimeoutState::new(stages[0], true)));
+        assert!(policy.dimmed.get());
+        embedded
+            .compositor
+            .handle_event(&Event::IdleTimeout(IdleTimeoutState::new(stages[1], true)));
+        assert_eq!(
+            embedded.lock_requests.get(),
+            1,
+            "the lock stage asks the lock screen"
+        );
+        // The displays go off through the compositor, every output.
+        embedded
+            .compositor
+            .handle_event(&Event::IdleTimeout(IdleTimeoutState::new(stages[2], true)));
+        assert_eq!(embedded.powers(), [(0, false), (1, false)]);
+        assert!(policy.displays_off.get());
+        // The wake watch is the compositor's newest timeout: it fires after its timeout without input, and input
+        // after that is what turns the displays on.
+        let wake = *embedded.host.timeouts().last().expect("the wake timeout");
+        assert!(!stages.contains(&wake));
+        embedded.host.clear_calls();
+        embedded
+            .compositor
+            .handle_event(&Event::IdleTimeout(IdleTimeoutState::new(wake, true)));
+        embedded
+            .compositor
+            .handle_event(&Event::IdleTimeout(IdleTimeoutState::new(wake, false)));
+        assert!(!policy.displays_off.get());
+        assert_eq!(embedded.powers(), [(0, true), (1, true)]);
+        // Stopping gives every timeout back to the compositor.
+        policy.stop();
+        assert!(embedded.host.timeouts().is_empty());
+        drop(embedded.event_loop);
+    }
+
+    #[test]
+    fn the_compositors_inhibitors_are_listed_and_hyperdes_hold_the_gate() {
+        let embedded = embedded(|settings| settings.dim_ac.set(50));
+        let policy = &embedded.policy;
+        policy.start();
+        assert!(!policy.inhibited.get());
+        // A client's idle inhibitor: the compositor honours it itself, the status lists it.
+        embedded.host.add_client_inhibitor(4242);
+        embedded
+            .compositor
+            .handle_event(&Event::IdleChanged(embedded.host.idle()));
+        assert!(!policy.inhibited.get());
+        let sources: Vec<_> = policy
+            .inhibitors
+            .get()
+            .iter()
+            .map(|inhibitor| (inhibitor.source, inhibitor.app.clone()))
+            .collect();
+        assert_eq!(sources, [("compositor", "pid 4242".to_owned())]);
+        // HyperDE's inhibitor of the idle flag: the policy's own gate (the compositor does not know it).
+        embedded
+            .service
+            .hyperde_inhibitors
+            .set(vec![screensaver_service::Inhibitor {
+                cookie: 9,
+                app: "mpv".into(),
+                reason: "Playing a video".into(),
+                peer: "/org/hyperde/SessionManager/Inhibitor9".into(),
+            }]);
+        assert!(policy.inhibited.get());
+        assert_eq!(policy.screensaver_timeout.get(), 0);
+        let list = policy.status()["inhibitors"].clone();
+        assert!(
+            list.to_string().contains("\"source\":\"hyperde\""),
+            "{list}"
+        );
+        embedded.service.hyperde_inhibitors.set(Vec::new());
+        assert!(!policy.inhibited.get());
+        drop(embedded.event_loop);
+    }
+
+    #[test]
+    fn the_idle_time_is_tracked_and_activity_can_be_simulated() {
+        let embedded = embedded(|settings| settings.dim_ac.set(60));
+        let policy = &embedded.policy;
+        policy.start();
+        assert_eq!(policy.idle_seconds(), 0);
+        // Asking for it arms one more timeout (a millisecond here, a second of the settings' unit).
+        policy.track_idle_time();
+        assert_eq!(embedded.host.timeouts().len(), 2);
+        let probe = 1;
+        embedded.timeout(probe, true);
+        assert!(policy.idle_since.get().is_some());
+        embedded.timeout(probe, false);
+        assert_eq!(policy.idle_since.get(), None);
+        assert_eq!(policy.idle_seconds(), 0);
+        // SimulateUserActivity: the compositor is told, the stages resume, the screensaver goes.
+        embedded.timeout(0, true);
+        assert!(policy.dimmed.get());
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let _commands = {
+            let commands = commands.clone();
+            policy
+                .screensaver_commands
+                .connect(move |command| commands.borrow_mut().push(*command))
+        };
+        embedded.host.clear_calls();
+        policy.simulate_activity();
+        assert!(embedded.host.calls().contains(&Call::NotifyActivity));
+        assert!(!policy.dimmed.get());
+        assert_eq!(
+            *commands.borrow(),
+            [ScreensaverCommand::Hide("SimulateUserActivity")]
+        );
+        drop(embedded.event_loop);
+    }
+
+    #[test]
+    fn a_compositor_without_idle_timeouts_arms_nothing_and_says_so() {
+        let embedded = embedded(|settings| settings.dim_ac.set(50));
+        embedded.host.make_unsupported("add_idle_timeout");
+        embedded.policy.start();
+        assert!(embedded.policy.is_started());
+        assert!(embedded.policy.watch_names().is_empty());
+        assert!(embedded.host.timeouts().is_empty());
+        drop(embedded.event_loop);
+    }
 }

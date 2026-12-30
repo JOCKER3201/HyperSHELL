@@ -4,7 +4,7 @@
 //
 // Owner: shell-core.
 
-/// The shell's version (`Version.version`; `hyper-shell --version`, `hyper-shell ipc shell version`).
+/// The shell's version (`Version.version`; `hyper-shell ipc shell version`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]

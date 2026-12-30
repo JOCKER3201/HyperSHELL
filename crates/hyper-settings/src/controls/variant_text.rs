@@ -1,4 +1,4 @@
-// hyper-shell, no QML counterpart: any value as GVariant text, parsed with the key's type; an error shows under the field and nothing is written (docs/SETTINGS.md section 9.4).
+// hyper-shell, no QML counterpart: any value as GVariant text, parsed with the key's type; an error shows under the field and nothing is written (docs/SETTINGS.md section 6.4; kept from the build of 26 December).
 //
 // Owner: settings-core.
 
@@ -23,7 +23,7 @@ pub struct VariantTextControl {
 impl VariantTextControl {
     /// Builds the control on the context's key.
     pub fn new(context: &ControlContext) -> Rc<VariantTextControl> {
-        let kit = context.kit();
+        let kit = context.parts();
         let root = Item::new();
         {
             let enabled = context.enabled.clone();

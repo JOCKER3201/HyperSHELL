@@ -141,18 +141,18 @@ impl QsSlider {
         active
             .color
             .bind(cloned!(theme => move || theme.primary.get()));
-        active
-            .top_left_radius
-            .bind(cloned!(track_height => move || (track_height.get() / 2.0) as f32));
-        active
-            .bottom_left_radius
-            .bind(cloned!(track_height => move || (track_height.get() / 2.0) as f32));
+        active.top_left_radius.bind(
+            cloned!(track_height, profile => move || profile.pill(track_height.get()) as f32),
+        );
+        active.bottom_left_radius.bind(
+            cloned!(track_height, profile => move || profile.pill(track_height.get()) as f32),
+        );
         active
             .top_right_radius
-            .bind(cloned!(profile => move || profile.dp(4.0) as f32));
+            .bind(cloned!(profile => move || profile.group_radius(false) as f32));
         active
             .bottom_right_radius
-            .bind(cloned!(profile => move || profile.dp(4.0) as f32));
+            .bind(cloned!(profile => move || profile.group_radius(false) as f32));
 
         let rest = Rectangle::new();
         item.add_child(&rest);
@@ -168,14 +168,16 @@ impl QsSlider {
             .bind(cloned!(track_height => move || track_height.get() as f32));
         rest.color
             .bind(cloned!(theme => move || theme.secondary_container.get()));
-        rest.top_right_radius
-            .bind(cloned!(track_height => move || (track_height.get() / 2.0) as f32));
-        rest.bottom_right_radius
-            .bind(cloned!(track_height => move || (track_height.get() / 2.0) as f32));
+        rest.top_right_radius.bind(
+            cloned!(track_height, profile => move || profile.pill(track_height.get()) as f32),
+        );
+        rest.bottom_right_radius.bind(
+            cloned!(track_height, profile => move || profile.pill(track_height.get()) as f32),
+        );
         rest.top_left_radius
-            .bind(cloned!(profile => move || profile.dp(4.0) as f32));
+            .bind(cloned!(profile => move || profile.group_radius(false) as f32));
         rest.bottom_left_radius
-            .bind(cloned!(profile => move || profile.dp(4.0) as f32));
+            .bind(cloned!(profile => move || profile.group_radius(false) as f32));
 
         let thumb = Rectangle::new();
         item.add_child(&thumb);
@@ -193,7 +195,7 @@ impl QsSlider {
             .bind(cloned!(thumb_height => move || thumb_height.get() as f32));
         thumb
             .radius
-            .bind(cloned!(thumb_width => move || (thumb_width.get() / 2.0) as f32));
+            .bind(cloned!(thumb_width, profile => move || profile.pill(thumb_width.get()) as f32));
         thumb
             .color
             .bind(cloned!(theme => move || theme.primary.get()));
@@ -229,8 +231,9 @@ impl QsSlider {
             margins.bind(move || -profile.dp(3.0) as f32);
         }
         {
-            let height = ring.height.clone();
-            ring.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (ring.height.clone(), profile.clone());
+            ring.radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         ring.color.set(Color::TRANSPARENT);
         ring.border_width

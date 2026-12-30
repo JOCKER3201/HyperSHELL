@@ -1,32 +1,61 @@
 [package]
 name = "hyper-settings"
-description = "hyper-settings, HyperDE's settings application (the shell's and the compositor's settings), on HyperTK"
+description = "hyper-settings, HyperDE's settings application on HyperTK"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[lib]
+path = "src/lib.rs"
+
+# The settings application: its own window and services, a single instance behind its IPC (docs/SETTINGS.md section 12).
 [[bin]]
 name = "hyper-settings"
 path = "src/main.rs"
 
 [dependencies]
-# The density model (Core/js/density.js), the baseline colour roles (Core/js/baseline.js) and the search's text
-# normalisation (js::normalize_text).
+# The density model, the baseline colour roles, the search's text normalisation, CUPS's lpstat parsing.
 hyper-shell-logic.workspace = true
-# The window, its items, the App's dconf client, fonts, IPC; HyperTK's layer-B crates re-exported (dconf, gvariant).
+# The application and its window, items, the dconf client, IPC; HyperTK's layer-B crates re-exported.
 hypertk.workspace = true
-# The theme's colour roles, computed as hyper-shell computes them.
+# HCT distances (the nearest named accent colour), colour conversions.
 hypertk-color.workspace = true
-# Hyprland's monitors (the screen the window opens on, the outputs the display pages list).
-hypertk-svc-hyprland.workspace = true
+# The system and session buses (private ones in tests), secrets.
+hypertk-dbus.workspace = true
+# The audio model of the Sound page.
+hypertk-pipewire.workspace = true
+# BlueZ for the Bluetooth page.
+hypertk-svc-bluetooth.workspace = true
+# Desktop entries for default apps, autostart, notifications, pinned apps.
+hypertk-svc-desktop.workspace = true
+# rfkill for airplane mode.
+hypertk-svc-hardware.workspace = true
+# HyperWM's IPC: the compositor helper (live values, outputs, devices, configerrors).
+hypertk-svc-hyperwm.workspace = true
+# NetworkManager for the network pages.
+hypertk-svc-network.workspace = true
+# UPower and power-profiles-daemon for the Power page.
+hypertk-svc-system.workspace = true
+# The settings files: evaluation, reports, lossless edits, dconf values (the proxy secret), the watcher.
+hypertk-luaconf = { workspace = true, features = ["serde", "edit", "gvariant", "core-loop"] }
+hypertk-luaedit.workspace = true
+hyperwm-config.workspace = true
+hyperde-config.workspace = true
+futures-lite.workspace = true
 log.workspace = true
-# The development layout report over IPC (docs/SETTINGS.md section 10).
+# uname, statvfs and the user's ids for About, Users and the housekeeping task.
+rustix = { workspace = true, features = ["system"] }
+serde.workspace = true
 serde_json.workspace = true
+# AccountsService (HyperTK has no service for it), with the workspace's zbus.
+zbus.workspace = true
 
 [dev-dependencies]
-# Headless windows for the item tests (`hypertk::testing::HeadlessWindow`).
+# Headless windows for the item tests.
 hypertk = { workspace = true, features = ["testing"] }
-# The rig tests find the rig's programs (`rig::find_program`).
-hypertk-xtask.workspace = true
+# Private buses for the fake services.
+hypertk-dbus = { workspace = true, features = ["testing"] }
+# The fake services run on async-io, as HyperTK's service tests do.
+async-io.workspace = true

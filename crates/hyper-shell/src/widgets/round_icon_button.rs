@@ -17,6 +17,7 @@ use hypertk::{HoverHandler, Item, Prop, Rectangle, Signal, TapHandler};
 
 use crate::context::Shell;
 use crate::core::screen_profile::ScreenProfile;
+use crate::widgets::close_button::{CLOSE_BUTTON_DP, CLOSE_ICON_DP};
 use crate::widgets::icon::Icon;
 
 /// A round icon button (SystemUI's TileDetails): 48 dp for fingers, 40 dp for a pointer, transparent or filled with
@@ -29,6 +30,9 @@ pub struct RoundIconButton {
     pub label: Prop<String>,
     /// `filledButton`.
     pub filled_button: Prop<bool>,
+    /// The button is a close button (a cross): [`CLOSE_BUTTON_DP`] across with a [`CLOSE_ICON_DP`] icon whatever the
+    /// input devices, as every close button of the shell.
+    pub close_button: Prop<bool>,
     /// `clicked`.
     pub clicked: Signal<()>,
     /// `buttonTap`.
@@ -49,11 +53,14 @@ impl RoundIconButton {
         let icon = Prop::new(String::new());
         let label = Prop::new(String::new());
         let filled_button = Prop::new(false);
+        let close_button = Prop::new(false);
         let clicked: Signal<()> = Signal::new();
         {
-            let profile = profile.clone();
+            let (profile, close_button) = (profile.clone(), close_button.clone());
             item.width.bind(move || {
-                profile.dp(if profile.touch_first.get() {
+                profile.dp(if close_button.get() {
+                    CLOSE_BUTTON_DP
+                } else if profile.touch_first.get() {
                     48.0
                 } else {
                     40.0
@@ -89,8 +96,14 @@ impl RoundIconButton {
         item.add_child(&background);
         background.anchors().fill(Some(&item));
         {
-            let width = background.width.clone();
-            background.radius.bind(move || width.get() / 2.0);
+            let (width, profile, close_button) = (
+                background.width.clone(),
+                profile.clone(),
+                close_button.clone(),
+            );
+            background
+                .radius
+                .bind(move || corner_radius(&profile, close_button.get(), width.get()));
         }
         {
             let (theme, filled) = (theme.clone(), filled_button.clone());
@@ -107,8 +120,14 @@ impl RoundIconButton {
         item.add_child(&state_layer);
         state_layer.anchors().fill(Some(&item));
         {
-            let width = state_layer.width.clone();
-            state_layer.radius.bind(move || width.get() / 2.0);
+            let (width, profile, close_button) = (
+                state_layer.width.clone(),
+                profile.clone(),
+                close_button.clone(),
+            );
+            state_layer
+                .radius
+                .bind(move || corner_radius(&profile, close_button.get(), width.get()));
         }
         {
             let (theme, filled) = (theme.clone(), filled_button.clone());
@@ -125,8 +144,10 @@ impl RoundIconButton {
         item.add_child(&ring);
         ring.anchors().fill(Some(&item));
         {
-            let width = ring.width.clone();
-            ring.radius.bind(move || width.get() / 2.0);
+            let (width, profile, close_button) =
+                (ring.width.clone(), profile.clone(), close_button.clone());
+            ring.radius
+                .bind(move || corner_radius(&profile, close_button.get(), width.get()));
         }
         ring.color.set(Color::TRANSPARENT);
         {
@@ -150,8 +171,14 @@ impl RoundIconButton {
             glyph.name.bind(move || icon.get());
         }
         {
-            let profile = profile.clone();
-            glyph.size.bind(move || profile.dp(24.0));
+            let (profile, close_button) = (profile.clone(), close_button.clone());
+            glyph.size.bind(move || {
+                profile.dp(if close_button.get() {
+                    CLOSE_ICON_DP
+                } else {
+                    24.0
+                })
+            });
         }
         {
             let (theme, filled) = (theme.clone(), filled_button.clone());
@@ -190,6 +217,7 @@ impl RoundIconButton {
             icon,
             label,
             filled_button,
+            close_button,
             clicked,
             tap,
             hover,
@@ -197,6 +225,16 @@ impl RoundIconButton {
             ring,
             glyph,
         })
+    }
+}
+
+/// The corner radius of the button, `width` px wide: a close button (X) stays a circle, every other button follows
+/// HyperWM's rounding as a pill does (`ScreenProfile::pill`: a circle while the rounding is unknown).
+fn corner_radius(profile: &ScreenProfile, close_button: bool, width: f32) -> f32 {
+    if close_button {
+        width / 2.0
+    } else {
+        profile.pill(f64::from(width)) as f32
     }
 }
 
@@ -238,6 +276,47 @@ mod tests {
         let button = RoundIconButton::new(&shell, profile.clone());
         assert!(!profile.touch_first.get());
         assert_eq!(button.item.width.get() as f64, profile.dp(40.0));
+    }
+
+    #[test]
+    fn a_button_follows_the_rounding_and_a_close_button_stays_a_circle() {
+        let (shell, profile) = setup(r#"{"pointer": true}"#);
+        let window = HeadlessWindow::new(Size::new(200.0, 200.0));
+        let button = RoundIconButton::new(&shell, profile);
+        window.content_item().add_child(&button.item);
+        for rounding in [0.0, 8.0, 24.0] {
+            shell.window_decoration.rounding.set(rounding);
+            button.close_button.set(false);
+            let width = button.item.width.get();
+            let expected = rounding.min(f64::from(width) / 2.0) as f32;
+            assert_eq!(button.state_layer.radius.get(), expected);
+            assert_eq!(button.ring.radius.get(), expected);
+            button.close_button.set(true);
+            let width = button.item.width.get();
+            assert_eq!(button.state_layer.radius.get(), width / 2.0);
+            assert_eq!(button.ring.radius.get(), width / 2.0);
+        }
+    }
+
+    #[test]
+    fn a_close_button_is_the_shells_close_size_whatever_the_devices() {
+        for input in [
+            r#"{"pointer": true}"#,
+            r#"{"touch": true, "tabletMode": true}"#,
+        ] {
+            let (shell, profile) = setup(input);
+            let button = RoundIconButton::new(&shell, profile.clone());
+            button.icon.set("close".into());
+            button.close_button.set(true);
+            assert_eq!(
+                f64::from(button.item.width.get()),
+                profile.dp(CLOSE_BUTTON_DP)
+            );
+            assert_eq!(button.item.height.get(), button.item.width.get());
+            assert_eq!(button.glyph.size.get(), profile.dp(CLOSE_ICON_DP));
+            button.close_button.set(false);
+            assert_eq!(button.glyph.size.get(), profile.dp(24.0));
+        }
     }
 
     #[test]

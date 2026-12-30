@@ -17,6 +17,8 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 hyper-shell-logic = { path = "crates/hyper-shell-logic" }
+# HyperDE's settings, a library the shell links (docs/SETTINGS.md).
+hyper-settings = { path = "crates/hyper-settings" }
 # HyperTK, from the sibling repository: the toolkit (it re-exports hypertk-core, -dconf, -gvariant, -image, -input,
 # -scene, -text and the others as `hypertk::core`, ...), the colour schemes, the shader tables and the services.
 hypertk = { path = "../hypertk/crates/hypertk" }
@@ -27,7 +29,7 @@ hypertk-shaders = { path = "../hypertk/crates/shaders" }
 hypertk-svc-bluetooth = { path = "../hypertk/crates/svc-bluetooth" }
 hypertk-svc-desktop = { path = "../hypertk/crates/svc-desktop" }
 hypertk-svc-hardware = { path = "../hypertk/crates/svc-hardware" }
-hypertk-svc-hyprland = { path = "../hypertk/crates/svc-hyprland" }
+hypertk-svc-hyperwm = { path = "../hypertk/crates/svc-hyperwm" }
 hypertk-svc-network = { path = "../hypertk/crates/svc-network" }
 hypertk-svc-polkit = { path = "../hypertk/crates/svc-polkit" }
 hypertk-svc-system = { path = "../hypertk/crates/svc-system" }
@@ -36,6 +38,19 @@ hypertk-video = { path = "../hypertk/crates/video" }
 hypertk-svc-pam = { path = "../hypertk/crates/svc-pam" }
 hypertk-gestures = { path = "../hypertk/crates/gestures" }
 hypertk-a11y = { path = "../hypertk/crates/a11y" }
+# The desktop's layered Lua settings files and their lossless editor (HyperTK's docs/api/hypertk-luaconf.md and
+# docs/api/hypertk-luaedit.md).
+hypertk-luaconf = { path = "../hypertk/crates/luaconf" }
+hypertk-luaedit = { path = "../hypertk/crates/luaedit" }
+# HyperWM, from the sibling repository: the compositor the hyper-shell binary is (docs/SHELL-P7.md section 4), and
+# the D-Bus interfaces between HyperDE and the shell (section 8). Only crate hyper-shell links the compositor.
+hyperwm-compositor = { path = "../hyperwm/crates/compositor" }
+hyperde-dbus = { path = "../hyperwm/crates/hyperde-dbus" }
+# HyperWM's option table and list layouts, which the settings app shows (frozen names: values::all_config_values,
+# schema::lists).
+hyperwm-config = { path = "../hyperwm/crates/config" }
+# HyperDE's settings catalogue (hyperde.lua), which the settings app shows.
+hyperde-config = { path = "../hyperwm/crates/hyperde-config" }
 # HyperTK's workspace tasks (license gate, glibc check, the test rig), from the sibling repository
 hypertk-xtask = { path = "../hypertk/xtask" }
 # Third party: permissive only, checked by `cargo xtask license-check`.
@@ -49,26 +64,19 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 libc = "0.2"
 log = "0.4"
 png = "0.18"
-# mpvbackground's config.ron, read once by the screensaver's migration (docs/SHELL-P5.md section 6).
-ron = { version = "0.12", default-features = false, features = ["std"] }
 # statvfs for the disk usage (in place of df); signals and process ids (the pid files, the uninstaller's user).
 rustix = { version = "1.1", features = ["fs", "process"] }
 # HyperTK's D-Bus stack: the same zbus as HyperTK's services (default features off, on async-io).
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
-# `cargo xtask compare` measures dozens of full-size screenshots: its own loops and the PNG codec optimised in the
-# development profile (they compile in seconds; nothing else changes).
+# `cargo xtask shell start --settle` compares full-size screenshots: its own loops are optimised in the development
+# profile (they compile in seconds; nothing else changes).
+# The embedded shell survives its own panics only by unwinding (docs/SHELL-P7.md section 10): stated for every profile.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+
 [profile.dev.package.xtask]
 opt-level = 2
-
-[profile.dev.package.png]
-opt-level = 3
-
-[profile.dev.package.fdeflate]
-opt-level = 3
-
-[profile.dev.package.miniz_oxide]
-opt-level = 3
-
-[profile.dev.package.crc32fast]
-opt-level = 3

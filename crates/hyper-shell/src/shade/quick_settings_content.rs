@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use hyper_shell_logic::core::profile;
 use hyper_shell_logic::shade::qs_pages as pages;
 use hyper_shell_logic::shade::shade_layout::Dimensions;
 use hyper_shell_logic::shade::tiles::tile_catalog::{TileSize, TileSpec};
@@ -148,10 +149,7 @@ impl QuickSettingsContent {
             );
             Memo::new(move || {
                 available.get()
-                    && (["eDP", "LVDS", "DSI"]
-                        .iter()
-                        .any(|prefix| name.starts_with(prefix))
-                        || screen_names.with(Vec::len) == 1)
+                    && (profile::is_built_in_panel(&name) || screen_names.with(Vec::len) == 1)
             })
         };
         let editing = {

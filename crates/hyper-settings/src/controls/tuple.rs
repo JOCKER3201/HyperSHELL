@@ -1,4 +1,4 @@
-// hyper-shell, no QML counterpart: the numbers of a tuple (gaps: top, right, bottom, left with a link toggle; vec2: x, y) (docs/SETTINGS.md section 9.4).
+// hyper-shell, no QML counterpart: the numbers of a tuple (gaps: top, right, bottom, left with a link toggle; vec2: x, y) (docs/SETTINGS.md section 6.4; kept from the build of 26 December).
 //
 // Owner: settings-core.
 
@@ -51,7 +51,7 @@ impl TupleControl {
         fields: Vec<TupleField>,
         linked: bool,
     ) -> Rc<TupleControl> {
-        let kit = context.kit();
+        let kit = context.parts();
         let root = Item::new();
         {
             let enabled = context.enabled.clone();
@@ -141,6 +141,21 @@ impl TupleControl {
             root.add_child(&cell);
             let label = kit.text(style::BODY_SMALL, roles::ON_SURFACE_VARIANT, &field.label);
             cell.add_child(&label);
+            if link.is_some() {
+                // Linked, one field stands for every side: the first cell says so and the others are hidden.
+                let state = link_state.clone();
+                label.visible.bind({
+                    let state = state.clone();
+                    move || !(index == 0 && state.get())
+                });
+                if index == 0 {
+                    let all = kit.text(style::BODY_SMALL, roles::ON_SURFACE_VARIANT, "All sides");
+                    cell.add_child(&all);
+                    all.visible.bind(move || state.get());
+                } else {
+                    cell.visible.bind(move || !state.get());
+                }
+            }
             let value = {
                 let numbers = numbers.clone();
                 Memo::new(move || numbers.get().get(index).copied().unwrap_or(0.0))
@@ -238,14 +253,17 @@ impl TupleControl {
             });
         }
         {
-            let (columns, count, height, gap) = (
+            let (columns, count, height, gap, state, linkable) = (
                 columns.clone(),
                 cells.len(),
                 cells.first().map(|cell| cell.height.clone()),
                 kit.px(8.0),
+                link_state.clone(),
+                link.is_some(),
             );
             root.implicit_height.bind(move || {
-                let rows = count.div_ceil(columns.get());
+                let shown = if linkable && state.get() { 1 } else { count };
+                let rows = shown.div_ceil(columns.get());
                 let cell = height.as_ref().map_or(0.0, Prop::get);
                 rows as f32 * cell + rows.saturating_sub(1) as f32 * gap.get()
             });

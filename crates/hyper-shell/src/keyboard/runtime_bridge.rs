@@ -17,6 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use hypertk::embedded::contract::geometry::Rect;
 use hypertk::{Memo, Prop, Signal, Subscription};
 
 use crate::context::Shell;
@@ -44,6 +45,15 @@ pub struct RuntimeBridge {
     pub text_change_cause: Memo<i32>,
     /// `serial`.
     pub serial: Memo<u32>,
+    /// The screen the focused text field is on: the compositor says it when embedded (docs/SHELL-P7.md section 7.3),
+    /// else empty (the keyboard then takes the focused screen).
+    pub screen: Memo<String>,
+    /// The focused text field's cursor rectangle in global logical coordinates, when the compositor says it.
+    #[allow(
+        dead_code,
+        reason = "the field's place, which the embedded input method reports (docs/SHELL-P7.md section 7.3)"
+    )]
+    pub cursor_rect: Memo<Option<Rect>>,
     /// `virtualKeyboardAvailable`.
     pub virtual_keyboard_available: Memo<bool>,
     /// `virtualKeyboardReason` ("runtime" when not present).
@@ -115,6 +125,8 @@ impl RuntimeBridge {
         let cursor = adapter.cursor.read_only();
         let text_change_cause = adapter.text_change_cause.read_only();
         let serial = adapter.serial.read_only();
+        let screen = adapter.screen.read_only();
+        let cursor_rect = adapter.cursor_rect.read_only();
         let virtual_keyboard_available = memo(&adapter.virtual_keyboard_available);
         let virtual_keyboard_reason = {
             let (present, reason) = (
@@ -149,6 +161,8 @@ impl RuntimeBridge {
             cursor,
             text_change_cause,
             serial,
+            screen,
+            cursor_rect,
             virtual_keyboard_available,
             virtual_keyboard_reason,
             modifiers_available,

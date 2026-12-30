@@ -5,7 +5,8 @@
 // The ring, the scales and the line follow Launcher3 (AOSP android17-qpr2-release: PreviewBackground,
 // FastBitmapDrawable, the taskbar's running line) as the QML file describes them.
 //
-// PORT: `qsTr` texts are English; the `QtObject` holding the hover's bounce is a free prop with its Behavior; the
+// PORT: `qsTr` texts are English; the hover's jump of the icon towards the screen's middle is left out (a dock icon
+// never moves; a launch pulses its opacity in place, `AppIcon::launching`); the
 // button's press scale takes its easing from the press (`root.pressed ? InQuad : OutQuad`) by setting the Behavior's
 // motion before the new scale, so the easing in use is always the one of the change that starts the motion.
 //
@@ -18,7 +19,7 @@ use hyper_shell_logic::core::home_items::Kind;
 use hyper_shell_logic::dock::dock_model;
 use hyper_shell_logic::geometry::Rect;
 use hypertk::anim::Easing;
-use hypertk::core::geom::{Point, Transform};
+use hypertk::core::geom::Point;
 use hypertk::input::{Button, Buttons, CursorShape, DeviceSet};
 use hypertk::{Anim, HoverHandler, Item, Memo, Prop, Rectangle, Signal, TapHandler};
 
@@ -53,10 +54,6 @@ const CONSUMPTION_ANIMATION_MS: u64 = 100;
 /// The pressed button's scale (FastBitmapDrawable's pressed scale) and its time, ms.
 const PRESSED_SCALE: f32 = 1.1;
 const PRESS_SCALE_MS: u64 = 200;
-/// The hover's jump towards the screen's middle: a share of the icon, with its motion.
-const BOUNCE_SHARE: f64 = 0.12;
-const BOUNCE_MS: u64 = 350;
-const BOUNCE_OVERSHOOT: f32 = 2.2;
 /// The line's length (front, not front), thickness, dp, and its motion, ms.
 const LINE_FRONT_DP: f64 = 16.0;
 const LINE_DP: f64 = 6.0;
@@ -85,8 +82,6 @@ pub struct DockButton {
     pub hidden: Prop<bool>,
     /// `accepting`: an icon held over this item would fold onto it.
     pub accepting: Prop<bool>,
-    /// `hoverEnabled` (default true).
-    pub hover_enabled: Prop<bool>,
     /// `tapBlocked`: the press was the dock's long press.
     pub tap_blocked: Prop<bool>,
     /// `action`: without an app.
@@ -116,10 +111,8 @@ pub struct DockButton {
     window_count: Memo<usize>,
     /// `active`: one of its windows is the active one.
     active: Memo<bool>,
-    /// `face`: everything but the line; it jumps while hovered.
+    /// `face`: everything but the line.
     face: Item,
-    /// `bounce.offset`.
-    bounce: Prop<f64>,
     /// The folder creation ring behind an app.
     ring: Rectangle,
     icon: Rc<AppIcon>,
@@ -146,7 +139,6 @@ impl DockButton {
         let pressed = Prop::new(false);
         let hidden = Prop::new(false);
         let accepting = Prop::new(false);
-        let hover_enabled = Prop::new(true);
         let tap_blocked = Prop::new(false);
         let action = Prop::new(DockAction::AllApps);
         let screen_name = profile.screen.name.clone();
@@ -289,7 +281,7 @@ impl DockButton {
 
         let theme = shell.theme.clone();
 
-        // The face: pointed at, the icon jumps a little towards the screen's middle.
+        // The face: the icon and its ring, which stay where they are (the line stands outside it).
         let face = Item::new();
         face.set_debug_name("DockButton.face");
         {
@@ -306,37 +298,6 @@ impl DockButton {
         let hover = HoverHandler::new(&item);
         hover.accepted_devices.set(DeviceSet::POINTER);
         hover.cursor_shape.set(Some(CursorShape::Pointer));
-        let bounce = {
-            let (hovered, hover_enabled, root) = (
-                hover.hovered.clone(),
-                hover_enabled.clone(),
-                item.downgrade(),
-            );
-            Prop::bound(move || {
-                if hovered.get() && hover_enabled.get() {
-                    root.upgrade()
-                        .map_or(0.0, |root| f64::from(root.width.get()) * BOUNCE_SHARE)
-                } else {
-                    0.0
-                }
-            })
-        };
-        let _ = bounce.behavior(Anim::duration_ms(BOUNCE_MS).easing(Easing::OutBack {
-            overshoot: BOUNCE_OVERSHOOT,
-        }));
-        {
-            {
-                let (bounce, vertical) = (bounce.clone(), vertical.clone());
-                face.transform.bind(move || {
-                    let offset = bounce.get() as f32;
-                    if vertical.get() {
-                        Transform::translate(-offset, 0.0)
-                    } else {
-                        Transform::translate(0.0, -offset)
-                    }
-                });
-            }
-        }
 
         // CellLayout's folder creation ring behind an app (PreviewBackground.animateToAccept): the folder's circle
         // (ICON_VISIBLE_AREA_FACTOR 0.92 of the icon) grows to ACCEPT_SCALE_FACTOR 1.2 in
@@ -404,6 +365,7 @@ impl DockButton {
         {
             face.add_child(&icon.item);
             icon.item.anchors().fill(Some(&face));
+            let launch_app = app.clone();
             let app = app.clone();
             icon.item.visible.bind(move || app.with(Option::is_some));
             let entry = entry.clone();
@@ -421,6 +383,20 @@ impl DockButton {
                     .map_or(0.0, |root| f64::from(root.width.get()))
             });
             icon.show_label.set(false);
+            // A launch from the dock (or anywhere) pulses the icon until the program has a window: the apps the icon
+            // stands for, the folder's members for a folder. The icon draws no line of its own (no label).
+            {
+                let (member_apps, is_folder) = (member_apps.clone(), is_folder.clone());
+                icon.running_apps.bind(move || {
+                    if is_folder.get() {
+                        member_apps.get()
+                    } else {
+                        launch_app
+                            .with(|app| app.as_ref().map(|app| vec![app.app_id.clone()]))
+                            .unwrap_or_default()
+                    }
+                });
+            }
             let folder_items = folder_items.clone();
             icon.folder_items.bind(move || folder_items.get());
             let pressed = pressed.clone();
@@ -438,10 +414,12 @@ impl DockButton {
             button.anchors().fill(Some(&face));
             let app = app.clone();
             button.visible.bind(move || app.with(Option::is_none));
-            let weak = button.item.downgrade();
+            // The navigation buttons follow HyperWM's rounding as a pill does (a circle while it is unknown).
+            let (weak, profile) = (button.item.downgrade(), profile.clone());
             button.radius.bind(move || {
-                weak.upgrade()
-                    .map_or(0.0, |button| button.width.get() / 2.0)
+                weak.upgrade().map_or(0.0, |button| {
+                    profile.pill(f64::from(button.width.get())) as f32
+                })
             });
             let theme = theme.clone();
             button.color.bind(move || theme.secondary_container.get());
@@ -670,7 +648,6 @@ impl DockButton {
             pressed,
             hidden,
             accepting,
-            hover_enabled,
             tap_blocked,
             action,
             is_folder,
@@ -687,7 +664,6 @@ impl DockButton {
             window_count,
             active,
             face,
-            bounce,
             ring,
             icon,
             button,
@@ -747,18 +723,17 @@ impl DockButton {
         shell.folder_state.close();
         if self.window_count.get_untracked() == 0 {
             if let Some(entry) = self.entry.get_untracked() {
-                shell.home_items.launch(&entry, None);
+                shell.home_items.launch(&entry, None, &self.screen_name);
             }
         } else if shell.shell_state.is_home(&self.screen_name)
             && app.windows.iter().any(|window| window.activated)
         {
             // Its window is in front under the desktop: home ends and it shows, without going on to the next one.
             shell.shell_state.leave_home(&self.screen_name);
-        } else {
-            shell.shell_state.leave_home(&self.screen_name);
-            if let Some(window) = dock_model::next_window(&app.windows) {
-                window.toplevel.activate();
-            }
+        } else if let Some(window) = dock_model::next_window(&app.windows) {
+            // Home is not left here: HyperWM brings back the hidden windows when one of them is activated (its home
+            // dispatcher, docs/SHELL-P7.md).
+            window.toplevel.activate();
         }
     }
 
@@ -773,8 +748,9 @@ impl DockButton {
                 return;
             };
             shell.folder_state.close();
+            // Asking for a new window always starts one, also when the app has windows in the background.
             if let Some(entry) = self.entry.get_untracked() {
-                shell.home_items.launch(&entry, None);
+                shell.home_items.launch_new(&entry, None, &self.screen_name);
             }
         }
     }
@@ -1148,13 +1124,17 @@ mod tests {
         assert!(button.marked_front.get());
         button.open();
         assert_eq!((first.get(), second.get()), (1, 0));
-        // Home with its window in front under the desktop: home ends, nothing is activated.
-        shell.shell_state.go_home("HEADLESS-1");
-        assert!(shell.shell_state.is_home("HEADLESS-1"));
+        // Home (HyperWM's Home event says so) with its window in front under the desktop: home ends through the
+        // compositor's `home hide` (core/shell_state.rs tests the dispatch; a headless context has no compositor),
+        // nothing is activated.
+        shell
+            .shell_state
+            .home_screens
+            .set(["HEADLESS-1".to_owned()].into());
         button.open();
-        assert!(!shell.shell_state.is_home("HEADLESS-1"));
         assert_eq!((first.get(), second.get()), (1, 0));
-        // Home without its window in front: home ends and the next window comes.
+        // Home without its window in front: the next window is activated. The shell does not end home itself: HyperWM
+        // brings the hidden windows back when one of them is activated (tests/rig_wallpaper_dock.rs).
         button.app.set(Some(app_entry(
             "a",
             "org.example.Files",
@@ -1163,10 +1143,12 @@ mod tests {
                 window_of(2, "org.example.Files", false, &second),
             ],
         )));
-        shell.shell_state.go_home("HEADLESS-1");
         button.open();
-        assert!(!shell.shell_state.is_home("HEADLESS-1"));
         assert_eq!((first.get(), second.get()), (2, 0));
+        assert!(
+            shell.shell_state.is_home("HEADLESS-1"),
+            "the home state is HyperWM's"
+        );
     }
 
     #[test]
@@ -1404,7 +1386,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pointer_over_it_makes_the_icon_jump_towards_the_middle() {
+    fn a_pointer_over_it_leaves_the_icon_where_it_is() {
         let (shell, profile, window) = setup();
         let button = button(&shell, &profile, &window);
         window.frame(ms(1000));
@@ -1412,26 +1394,16 @@ mod tests {
         window.motion(MotionAction::HoverEnter, DeviceClass::Mouse, at, ms(1000));
         window.motion(MotionAction::HoverMove, DeviceClass::Mouse, at, ms(1010));
         assert!(button.hover.hovered.get());
-        // 0.12 of the icon, in 350 ms OutBack (overshoot 2.2), away from the dock's edge (up at the bottom).
         window.frames(ms(1016), ms(1400), ms(16));
-        let offset = 48.0 * 0.12;
-        assert!(
-            (button.bounce.get() - offset).abs() < 1e-3,
-            "{}",
-            button.bounce.get()
-        );
         assert_eq!(
             button.face.transform.get(),
-            Transform::translate(0.0, -(offset as f32))
+            hypertk::core::geom::Transform::IDENTITY
         );
         button.vertical.set(true);
+        window.frames(ms(1416), ms(1800), ms(16));
         assert_eq!(
             button.face.transform.get(),
-            Transform::translate(-(offset as f32), 0.0)
+            hypertk::core::geom::Transform::IDENTITY
         );
-        // Not while an icon is dragged.
-        button.hover_enabled.set(false);
-        window.frames(ms(1500), ms(1900), ms(16));
-        assert_eq!(button.bounce.get(), 0.0);
     }
 }

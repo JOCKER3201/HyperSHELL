@@ -367,6 +367,8 @@ fn entry_row(
     }
     let button = |action: RowAction| {
         let button = RoundIconButton::new(shell, profile.clone());
+        // Cancelling a job is a cross: a close button.
+        button.close_button.set(action == RowAction::CancelJob);
         row.trailing.add_child(&button.item);
         {
             let row_height = row.trailing.height.clone();

@@ -1,4 +1,4 @@
-// hyper-shell, no QML counterpart: HyperWM's lists (`aa{sv}`): entries that expand to their fields' controls; add, remove, move (docs/SETTINGS.md section 9.4).
+// hyper-shell, no QML counterpart: HyperWM's lists (`aa{sv}`): entries that expand to their fields' controls; add, remove, move (docs/SETTINGS.md section 6.4; kept from the build of 26 December).
 //
 // Owner: settings-core.
 
@@ -11,13 +11,13 @@ use hypertk::dconf::{Variant, VariantType};
 use hypertk::text::Elide;
 use hypertk::{Item, Memo, Prop, Rectangle, TextInput, VAlign};
 
-use super::kit::{ButtonKind, Kit, clickable};
+use super::parts::{ButtonKind, Parts, clickable};
 use super::spin_box::number_box;
 use super::text_field::string_of_type;
 use super::tuple::{numbers_of, tuple_value};
 use super::{Control, ControlContext, NumberParams, Placement, Unit, number_of, number_of_type};
-use crate::schema::{FieldInfo, integer_bounds};
-use crate::store::KeyValue;
+use crate::data::BoundValue;
+use crate::data::schema::{FieldInfo, integer_bounds};
 use crate::style;
 use crate::theme::roles;
 
@@ -94,13 +94,31 @@ pub(crate) struct FieldWidgets {
 struct Card {
     item: Item,
     target: Target,
+    /// The header's remove button (the layout report's `remove<index>` of a stored entry).
+    delete: Item,
     fields: RefCell<HashMap<String, FieldWidgets>>,
+}
+
+/// The layout report's name of the remove button of stored entry `index`: `remove0`, `remove1`, ... (interned, since
+/// a control's parts are named by `&'static str`).
+fn remove_part(index: usize) -> &'static str {
+    thread_local! {
+        static NAMES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+    NAMES.with(|names| {
+        let mut names = names.borrow_mut();
+        while names.len() <= index {
+            let name = format!("remove{}", names.len());
+            names.push(Box::leak(name.into_boxed_str()));
+        }
+        names[index]
+    })
 }
 
 /// What the list's handlers share.
 struct State {
-    key: KeyValue,
-    kit: Kit,
+    key: BoundValue,
+    kit: Parts,
     enabled: Memo<bool>,
     fields: Vec<FieldInfo>,
     summary_field: Option<String>,
@@ -252,7 +270,7 @@ impl State {
         let kit = &self.kit;
         let item = Rectangle::new();
         kit.bind_color(&item.color, roles::SURFACE_CONTAINER_HIGH, None);
-        kit.bind_px(&item.radius, 12.0);
+        kit.bind_shape(&item, 12.0);
         let header = Item::new();
         item.add_child(&header);
         kit.bind_px(&header.height, 56.0);
@@ -435,6 +453,7 @@ impl State {
         let card = Rc::new(Card {
             item: item.item.clone(),
             target,
+            delete: delete.clone(),
             fields: RefCell::new(HashMap::new()),
         });
         // The fields, built at the first expansion.
@@ -861,7 +880,6 @@ pub struct DictListControl {
     root: Item,
     text: Memo<String>,
     add: Item,
-    #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests"))]
     state: Rc<State>,
 }
 
@@ -872,7 +890,7 @@ impl DictListControl {
         fields: Vec<FieldInfo>,
         summary_field: Option<String>,
     ) -> Rc<DictListControl> {
-        let kit = context.kit();
+        let kit = context.parts();
         let root = Item::new();
         {
             let enabled = context.enabled.clone();
@@ -984,7 +1002,14 @@ impl Control for DictListControl {
         self.text.clone()
     }
 
+    /// `add`, then the remove button of every stored entry (`remove0`, `remove1`, ...).
     fn parts(&self) -> Vec<(&'static str, Item)> {
-        vec![("add", self.add.clone())]
+        let mut parts = vec![("add", self.add.clone())];
+        for card in self.state.cards.borrow().iter() {
+            if let Target::Stored(index) = card.target {
+                parts.push((remove_part(index), card.delete.clone()));
+            }
+        }
+        parts
     }
 }

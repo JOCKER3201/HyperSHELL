@@ -68,8 +68,9 @@ impl FloatingHandle {
             pill.height.bind(move || profile.dp(PILL_HEIGHT_DP) as f32);
         }
         {
-            let height = pill.height.clone();
-            pill.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (pill.height.clone(), profile.clone());
+            pill.radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let dragging = dragging.clone();

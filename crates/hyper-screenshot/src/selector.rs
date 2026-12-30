@@ -28,6 +28,7 @@ use hypertk_svc_wayland::{CaptureSource, ScreenshotOptions};
 use crate::canvas::CanvasWindow;
 use crate::capture::{CaptureResult, geometry_result};
 use crate::config::{Config, CursorMode, Mode, Region};
+use crate::scroll::binds::ScrollBinds;
 use crate::scroll::{MAX_FAILURES, ScrollLayout, ScrollStitch, layout_with_frame};
 use crate::selector::model::{
     Phase, Reaction, Selector, SurfaceGeometry, logical_region_from_device_pixels,
@@ -102,7 +103,6 @@ struct ScrollState {
     stitch: ScrollStitch,
     frame_size: Option<(u32, u32)>,
     failures: u32,
-    keys_bound: Rc<Cell<bool>>,
 }
 
 /// The signals the interactive phase handles itself: each ends the run as an error through its clean-up.
@@ -125,8 +125,10 @@ struct Run {
     style: Cell<OverlayStyle>,
     style_final: Cell<bool>,
     scroll: RefCell<Option<ScrollState>>,
-    /// The task that focuses the window under the hole and binds Return/Escape (Hyprland).
-    bind: RefCell<Option<Task<()>>>,
+    /// The task that focuses the window under the hole (HyperWM).
+    focus: RefCell<Option<Task<()>>>,
+    /// The scroll phase's global Return/Escape binds (HyperWM), reset when the phase ends whichever way it ends.
+    binds: RefCell<Option<ScrollBinds>>,
 }
 
 impl Run {
@@ -407,14 +409,14 @@ impl<'a> RegionSelector<'a> {
             style: Cell::new(style),
             style_final: Cell::new(style_final),
             scroll: RefCell::new(None),
-            bind: RefCell::new(None),
+            focus: RefCell::new(None),
+            binds: RefCell::new(None),
         });
 
         // SIGTERM, SIGINT and SIGHUP end the run as an error through the clean-up below (the windows closed, the
-        // scroll phase's global Return/Escape binds removed). Without a handler the loop only records a quit request
-        // (SIGHUP: the session's handler does, outside this phase), and that request fails every later `block_on` at
-        // once, the unbinding included: the binds would stay in Hyprland, running `kill -USR1 <pid>` for every Return
-        // typed after this process is gone.
+        // error reported). Without a handler the loop only records a quit request (SIGHUP: the session's handler does,
+        // outside this phase), and that request fails every later `block_on` at once, so the run would end without
+        // its clean-up and with a loop error instead of the signal's name.
         let hangup = crate::session::HangupGuard::take();
         let mut termination: Vec<Registration> = Vec::new();
         for (signal, name) in TERMINATION_SIGNALS {
@@ -498,20 +500,20 @@ impl<'a> RegionSelector<'a> {
             run.flush();
             Poll::Pending
         }));
+        // Every way out of the phase (confirm, cancel, an error, SIGTERM/SIGINT/SIGHUP) comes here: the global
+        // Return/Escape binds are reset first, while SIGUSR1/SIGUSR2 still have their handlers (a key pressed during the
+        // reset only repeats the end) and before a termination signal may end the process the default way.
+        let binds = run.binds.borrow_mut().take();
+        if let Some(binds) = binds
+            && let Err(error) = session.block_on(binds.end())
+        {
+            log::warn!("the scroll phase's global Return/Escape binds were not reset: {error}");
+        }
         drop(style_task);
-        // The capture task ends with the phase; the bind task finishes so the binds can be removed.
+        // The capture task and the focus task end with the phase.
         drop(scroll_tasks);
         drop(signals);
-        let bind = run.bind.borrow_mut().take();
-        if let Some(task) = bind
-            && !task.is_finished()
-        {
-            let _ = session.block_on(task);
-        }
-        let keys_bound = run.scroll.borrow().as_ref().map(|s| s.keys_bound.clone());
-        if let Some(bound) = keys_bound {
-            unbind_scroll_keys(session, &bound);
-        }
+        drop(run.focus.borrow_mut().take());
         close_windows(&run);
         drop(subscriptions);
         // Only now may a termination signal end the process the default way (the loop's quit request).
@@ -692,7 +694,6 @@ fn enter_scroll_phase(
         )
     };
     let layout = crate::scroll::layout(hole, canvas_w, canvas_h, scale, 0);
-    let keys_bound = Rc::new(Cell::new(false));
     {
         let mut selector = run.selector.borrow_mut();
         selector.scroll = Some(layout.clone());
@@ -706,19 +707,48 @@ fn enter_scroll_phase(
         stitch: ScrollStitch::default(),
         frame_size: None,
         failures: 0,
-        keys_bound: keys_bound.clone(),
     });
     set_input_passthrough(run, surface, &layout);
 
-    // Hyprland routes pointer input to exclusive-keyboard layers: the keyboard goes back to the application, and
-    // Enter/Escape come back through temporary global binds that signal this process.
-    if let Some(hyprland) = &session.hyprland {
-        for s in run.surfaces.borrow().iter() {
-            if let Some(window) = &s.window {
-                window.set_keyboard(KeyboardInteractivity::None);
+    // DMS (`enterHyprlandScrollInput`) hands the keyboard back to the application, since the compositor routes pointer
+    // input to exclusive-keyboard layers, and takes Enter/Escape back through temporary global binds that signal this
+    // process. Here the windows take the keyboard on demand and the application under the hole is focused; Return and
+    // Escape are bound globally for the phase through HyperWM's `keyword` (scroll/binds.rs: they run this program's
+    // `scroll-confirm`/`scroll-cancel`, which send SIGUSR1/SIGUSR2) and reset when it ends (`select`). When HyperWM
+    // refuses the binds, Return/Escape reach the selector only while one of its windows has the keyboard (after a
+    // click on the bar). SIGUSR1 and SIGUSR2 finish and cancel the phase for whoever sends them.
+    log::info!("{}", crate::scroll::PHASE_STARTED_LOG);
+    if let Some(hyperwm) = &session.hyperwm {
+        let event_loop = session.app.event_loop();
+        let program = std::env::current_exe();
+        match program
+            .as_ref()
+            .ok()
+            .and_then(|program| crate::scroll::binds::bind_requests(program, std::process::id()))
+        {
+            Some(requests) => {
+                *run.binds.borrow_mut() = Some(ScrollBinds::start(
+                    &event_loop,
+                    Rc::new(hyperwm.ipc()),
+                    requests,
+                ));
+            }
+            None => {
+                let program = match &program {
+                    Ok(path) => format!("{path:?} cannot be bound"),
+                    Err(error) => format!("unknown: {error}"),
+                };
+                log::warn!(
+                    "the scroll phase's global Return/Escape binds were not set (this program's path {program}); \
+                     Return and Escape work only while a capture window has the keyboard"
+                );
             }
         }
-        let event_loop = session.app.event_loop();
+        for s in run.surfaces.borrow().iter() {
+            if let Some(window) = &s.window {
+                window.set_keyboard(KeyboardInteractivity::OnDemand);
+            }
+        }
         for (signal, outcome) in [(Signal::Usr1, true), (Signal::Usr2, false)] {
             let weak = Rc::downgrade(run);
             match event_loop.add_signal(signal, move |_| {
@@ -732,26 +762,21 @@ fn enter_scroll_phase(
                 }
             }) {
                 Ok(registration) => signals.push(registration),
-                Err(error) => log::warn!("scroll keys: {error}"),
+                Err(error) => log::warn!("scroll signals: {error}"),
             }
         }
         let centre_x = (f64::from(info.x) + f64::from(x + w / 2) / scale) as i32;
         let centre_y = (f64::from(info.y) + f64::from(y + h / 2) / scale) as i32;
-        let hyprland = hyprland.clone();
-        *run.bind.borrow_mut() = Some(event_loop.spawn_local(async move {
-            let ipc = hyprland.ipc();
+        let hyperwm = hyperwm.clone();
+        *run.focus.borrow_mut() = Some(event_loop.spawn_local(async move {
+            let ipc = hyperwm.ipc();
             if let Ok(clients) = ipc.clients().await
-                && let Some(client) = crate::hyprland::window_at(&clients, centre_x, centre_y)
+                && let Some(client) = crate::hyperwm::window_at(&clients, centre_x, centre_y)
             {
-                let args = crate::hyprland::focus_args(&client.address.to_string());
-                if let Err(error) = hyprland.dispatch(&args).await {
+                let args = crate::hyperwm::focus_args(&client.address.to_string());
+                if let Err(error) = hyperwm.dispatch(&args).await {
                     log::debug!("focus for scrolling: {error}");
                 }
-            }
-            let code = crate::hyprland::bind_scroll_keys_code(std::process::id());
-            match hyprland.eval(&code).await {
-                Ok(()) => keys_bound.set(true),
-                Err(error) => log::warn!("scroll keys not bound: {error}"),
             }
         }));
     }
@@ -897,19 +922,6 @@ fn set_input_passthrough(run: &Run, selection_surface: usize, layout: &ScrollLay
             region.push(logical(preview));
         }
         window.set_input_region(Some(&region));
-    }
-}
-
-/// `cleanupScroll`'s unbinding of the global keys.
-fn unbind_scroll_keys(session: &Session, bound: &Cell<bool>) {
-    if !bound.get() {
-        return;
-    }
-    if let Some(hyprland) = &session.hyprland {
-        let code = crate::hyprland::unbind_scroll_keys_code();
-        if let Ok(Err(error)) = session.block_on(hyprland.eval(&code)) {
-            log::warn!("scroll keys not unbound: {error}");
-        }
     }
 }
 
@@ -1108,8 +1120,8 @@ fn blit_piece(
 mod tests {
     use super::*;
 
-    /// Every signal that ends the process by default, and that the user or the session may send while the scroll
-    /// phase's binds exist, is handled by the phase (its clean-up removes the binds).
+    /// Every signal that ends the process by default, and that the user or the session may send during the
+    /// interactive phase, is handled by the phase (its clean-up closes the windows and reports the signal).
     #[test]
     fn the_phase_handles_sighup_sigterm_and_sigint() {
         let signals: Vec<Signal> = TERMINATION_SIGNALS

@@ -1,60 +1,129 @@
-// hyper-shell, no QML counterpart: what the rig tests share: the shell started in the rig with a private dconf writer,
-// the data directory of the source tree, screenshots and Hyprland's layer list; the safety defaults every shell under
-// test gets (a stand-in rfkill, never the machine's /dev/rfkill, and empty LED and backlight trees, unless a test
-// gives its own), HyperDE's layer rules (applied before every shell starts), and HyperTK's helper programs
-// (`hypertk_program`).
+// hyper-shell, no QML counterpart: what the rig tests share. Every shell start is a fresh rig of its own: the shell
+// binary is HyperWM with the shell inside, so the test process starts HyperTK's rig (a private bus, a headless labwc)
+// with `hyper-shell` nested in labwc in place of plain HyperWM, with the outputs HTK-1 (1280x720, scale 1) and HTK-2
+// (1920x1080, scale 1.5). The settings files are the test's own: `HYPERDE_CONFIG_DIR` is `<test dir>/config` (where
+// the rig writes HyperWM's `hyperwm.lua` at every start, and where `hyper-shell.lua` lives), `HYPERDE_STATE_DIR` is
+// `<test dir>/state` (the shell's state file) and `HYPERDE_DEFAULTS_DIR` is `<test dir>/defaults` (the source tree's
+// packaged `hyper-shell.lua` and an empty `hyperwm.lua`), so no rig reads or writes a settings file of the machine. No
+// dconf writer runs unless a test asks for one ([`ShellStart::dconf`], for the rigs that check what the shell's GTK
+// bridge writes, read back with [`dconf_client`]).
+//
+// The helpers here talk to the rig of the running shell ([`CURRENT`]): the shell's IPC (`ipc`), the settings
+// application's IPC (`settings_ipc`), hyperctl, HyperWM's `hyperwm.lua` (`set_hyperwm_option`, `reset_hyperwm_option`,
+// `append_hyperwm_lua`, `MonitorRule`; each waits for HyperWM's reload and checks `hyperctl configerrors`), the shell's
+// settings and state keys (`shell_setting`, `set_shell_setting`, `reset_shell_setting`, by the key's Lua path or its
+// former dconf id), dispatchers (`dispatch`), screenshots, the monitors and the shell's elements (`layers`, read from
+// the shell's `debug layers` listing, since the embedded shell's windows are scene elements, not layer surfaces). The
+// safety defaults every shell under test gets (a stand-in rfkill, never the machine's /dev/rfkill, empty LED and
+// backlight trees, CUPS stand-ins, unless a test gives its own) and HyperTK's helper programs (`hypertk_program`) are
+// here too.
 //
 // Owner: shell-core. The other builders' rig tests use these functions; their signatures are part of the contract
 // (docs/SHELL.md, "Tests").
 
 #![allow(dead_code)]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::JoinHandle;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use hyper_shell_logic::catalogue;
 use hypertk::dconf::{Bus, Client, ClientOptions, DconfPaths, Profile};
-use hypertk::gvariant::ToVariant;
+use hypertk::gvariant::{Variant, VariantType};
+use hypertk::settings::{LuaSettings, LuaSettingsOptions, Provenance, coerce_variant};
+use hypertk_dbus::testing::PrivateBus;
+use hypertk_luaconf::data::DataApi;
+use hypertk_luaconf::paths::Locations;
+use hypertk_luaconf::value::{KeyPath, Value as LuaValue};
+use hypertk_xtask::rig::{Rig, RigOptions};
+pub use hypertk_xtask::rig::{RigOutput, lua_string};
 use serde_json::Value;
 
 /// The ignore reason every rig test carries.
-pub const RIG: &str = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1";
+pub const RIG: &str = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set";
 
 /// The source tree's data directory (`HYPER_SHELL_DATA_DIR` for the shell under test).
 pub fn data_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
 }
 
-/// The shell under test, killed and reaped on drop; the dconf writer runs on a thread of the test until then.
+/// The environments of the running shell's rig: the client environment ([`Rig::client_env`]) every helper runs its
+/// programs with, and the parent environment ([`Rig::parent_env`]) a second nested compositor needs. Set by a shell
+/// start, cleared when that shell is dropped; the rig tests run one at a time (`--test-threads=1`).
+struct Current {
+    /// Which start this is (so that dropping an older shell does not clear a newer one's).
+    id: usize,
+    client_env: Vec<(OsString, OsString)>,
+    parent_env: Vec<(OsString, OsString)>,
+    /// The shell's system bus ([`system_bus_address`]).
+    system_bus: String,
+    /// The test's directory (its settings directories are [`config_dir`] and [`settings_state_dir`] of it).
+    dir: PathBuf,
+}
+
+/// The test's private system bus while anything holds it ([`system_bus`]): the running shell, and a test's fake system
+/// services (polkit, logind, NetworkManager, BlueZ), which own their names before a shell starts and keep the bus
+/// across every shell the test starts after them.
+static SYSTEM_BUS: Mutex<Weak<PrivateBus>> = Mutex::new(Weak::new());
+
+/// The running shell's rig ([`Current`]).
+static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
+
+/// The shell under test: the compositor nested in a rig of its own, stopped (and the rig torn down) on drop.
 pub struct RunningShell {
-    pub child: Child,
-    /// The test's directory (`HOME`, `XDG_CONFIG_HOME`, the dconf database, the log).
+    /// The rig the shell runs in as its compositor ([`Rig::compositor_pid`], [`Rig::signal_compositor`],
+    /// [`Rig::wait_compositor`], [`Rig::compositor_log`], [`Rig::hyperwm_log`], [`Rig::client_env`]).
+    pub rig: Rig,
+    /// The test's directory (the rig's state under `rig/`, the safety defaults under `safety/`, the test's files).
     pub dir: PathBuf,
-    /// The shell's stderr (its log).
+    /// The compositor's stdout and stderr (the shell's and HyperTK's log, HyperWM's stderr).
     pub log: PathBuf,
-    stop: Arc<AtomicBool>,
-    writer: Option<JoinHandle<std::io::Result<()>>>,
+    /// The start's id in [`CURRENT`].
+    id: usize,
+    /// The shell's system bus ([`system_bus`]), held until the rig has stopped (declared after `rig`, so it drops after
+    /// it); the bus itself goes when nothing else of the test holds it either.
+    _system_bus: Arc<PrivateBus>,
 }
 
 impl RunningShell {
-    /// What the shell logged so far.
+    /// What the compositor logged so far: its stdout and stderr (the shell's and HyperTK's log lines), then HyperWM's
+    /// own log file.
     pub fn log_text(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        let mut text = std::fs::read_to_string(&self.log).unwrap_or_default();
+        if let Some(hyperwm) = self.rig.hyperwm_log() {
+            text.push_str(&std::fs::read_to_string(hyperwm).unwrap_or_default());
+        }
+        text
+    }
+
+    /// The compositor's process id (for `/proc` readings).
+    pub fn pid(&self) -> u32 {
+        self.rig
+            .compositor_pid()
+            .expect("the rig runs the shell as its compositor")
+    }
+
+    /// The rig's client environment (what [`passed_env`] gives while this shell runs).
+    pub fn client_env(&self) -> Vec<(OsString, OsString)> {
+        self.rig.client_env()
     }
 }
 
 impl Drop for RunningShell {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+        let mut current = CURRENT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current
+            .as_ref()
+            .is_some_and(|current| current.id == self.id)
+        {
+            *current = None;
         }
+        // The rig itself stops when the field drops.
     }
 }
 
@@ -71,21 +140,318 @@ pub fn test_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// The variables of the test's environment (the rig's) the shell needs.
-fn passed_env() -> Vec<(OsString, OsString)> {
-    const NAMES: &[&str] = &[
-        "PATH",
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "HYPRLAND_INSTANCE_SIGNATURE",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "XDG_DATA_DIRS",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "LD_LIBRARY_PATH",
-        "RUST_BACKTRACE",
-    ];
+/// The client environment of the running shell's rig (`XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`,
+/// `HYPERWM_INSTANCE_SIGNATURE`, `DBUS_SESSION_BUS_ADDRESS`, the rig's `HOME` and XDG directories, `PATH` with
+/// hyperctl's directory first, and the variables the rig passes through); panics when no shell runs.
+pub fn passed_env() -> Vec<(OsString, OsString)> {
+    CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|current| current.client_env.clone())
+        .expect("no shell runs: start one first (common::start_shell)")
+}
+
+/// A variable of the running shell's rig ([`passed_env`]).
+pub fn rig_var(name: &str) -> Option<OsString> {
+    passed_env()
+        .into_iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
+}
+
+/// A variable of the running shell's rig as text; panics when the rig does not set it.
+pub fn rig_text(name: &str) -> String {
+    rig_var(name)
+        .unwrap_or_else(|| panic!("the rig sets no {name}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The rig's private bus (`DBUS_SESSION_BUS_ADDRESS`: the shell's session bus and the dconf writer's); exists only
+/// while a shell runs. The shell's system bus is [`system_bus_address`].
+pub fn rig_bus() -> String {
+    rig_text("DBUS_SESSION_BUS_ADDRESS")
+}
+
+/// A private `dbus-daemon` for the shell's system bus; panics when none can be started.
+fn new_system_bus() -> PrivateBus {
+    PrivateBus::start("hssys").expect("dbus-daemon in PATH for the shell's private system bus")
+}
+
+/// The test's private system bus (`DBUS_SYSTEM_BUS_ADDRESS` of every shell it starts): the one the running shell or a
+/// fake of the test holds, else a new one. It lives while anything holds it, so a fake system service holds it (a field
+/// of the fake) from before the first start until the fake is dropped, and every shell started meanwhile finds the
+/// fake there, as it finds the real services.
+pub fn system_bus() -> Arc<PrivateBus> {
+    let mut slot = SYSTEM_BUS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(bus) = slot.upgrade() {
+        return bus;
+    }
+    let bus = Arc::new(new_system_bus());
+    *slot = Arc::downgrade(&bus);
+    bus
+}
+
+/// The address of the shell's system bus ([`system_bus`]) while a shell runs or a fake holds the bus; panics otherwise
+/// (an address nothing holds would name a bus that is gone).
+pub fn system_bus_address() -> String {
+    if let Some(current) = CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        return current.system_bus.clone();
+    }
+    SYSTEM_BUS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .upgrade()
+        .map(|bus| bus.address().to_owned())
+        .expect("no system bus: hold common::system_bus() (as the fakes do) or start a shell first")
+}
+
+/// Whether a shell runs (its rig is [`CURRENT`]).
+pub fn shell_runs() -> bool {
+    CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
+/// The rig's runtime directory (`XDG_RUNTIME_DIR`).
+pub fn rig_runtime_dir() -> PathBuf {
+    PathBuf::from(rig_text("XDG_RUNTIME_DIR"))
+}
+
+/// The dconf paths of a bridge rig ([`ShellStart::dconf`]): the rig's `XDG_CONFIG_HOME` (whose `dconf/user` is the
+/// database the rig's dconf writer keeps) and runtime directory.
+fn dconf_paths(dir: &Path) -> DconfPaths {
+    DconfPaths {
+        config_home: PathBuf::from(rig_text("XDG_CONFIG_HOME")),
+        runtime_dir: rig_runtime_dir(),
+        sysconf_dir: dir.join("etc"),
+        data_dirs: vec![dir.join("share")],
+    }
+}
+
+/// A dconf client of the running shell's rig database on the rig's bus, for the GTK bridge's rigs only: the shell must
+/// have been started with [`ShellStart::dconf`] (the rig's dconf writer); `dir` is the test's directory. Every other
+/// setting lives in the test's Lua files ([`shell_setting`], [`set_hyperwm_option`]).
+pub fn dconf_client(dir: &Path) -> Client {
+    Client::new(ClientOptions {
+        profile: Some(Profile::default_profile()),
+        paths: Some(dconf_paths(dir)),
+        bus: Bus::Address(rig_bus()),
+    })
+    .expect("a dconf client")
+}
+
+/// The test's settings directory (`HYPERDE_CONFIG_DIR` of the shell under test): `<dir>/config`.
+pub fn config_dir(dir: &Path) -> PathBuf {
+    dir.join("config")
+}
+
+/// The test's settings state directory (`HYPERDE_STATE_DIR`: the shell's state file): `<dir>/state`.
+pub fn settings_state_dir(dir: &Path) -> PathBuf {
+    dir.join("state")
+}
+
+/// The test's packaged defaults directory (`HYPERDE_DEFAULTS_DIR`): `<dir>/defaults`, made by [`prepare_defaults`].
+pub fn defaults_dir(dir: &Path) -> PathBuf {
+    dir.join("defaults")
+}
+
+/// Makes [`defaults_dir`] of the test's directory afresh: the source tree's packaged defaults (`data/defaults`, the
+/// shell's `hyper-shell.lua`), never those installed on the machine, and a comments-only `hyperwm.lua` (HyperWM reports
+/// missing defaults as an error, and its built-in values apply below the rig's `hyperwm.lua` as they did before).
+pub fn prepare_defaults(dir: &Path) -> PathBuf {
+    let defaults = defaults_dir(dir);
+    let _ = std::fs::remove_dir_all(&defaults);
+    copy_tree(&data_dir().join("defaults"), &defaults);
+    std::fs::write(
+        defaults.join("hyperwm.lua"),
+        "-- The rig's packaged defaults for HyperWM: none, so the built-in values apply.\n",
+    )
+    .expect("the defaults' hyperwm.lua");
+    defaults
+}
+
+/// Copies the files of `from` into `to` (made when missing), sub-directories included.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("a directory");
+    for entry in
+        std::fs::read_dir(from).unwrap_or_else(|error| panic!("{}: {error}", from.display()))
+    {
+        let entry = entry.expect("a directory entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("a file type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("a copy");
+        }
+    }
+}
+
+/// The outputs every shell starts on unless a test names its own: HTK-1 1280x720 at scale 1 and HTK-2 1920x1080 at
+/// scale 1.5, left to right.
+pub fn default_outputs() -> Vec<RigOutput> {
+    vec![
+        RigOutput {
+            width: 1280,
+            height: 720,
+            scale: 1.0,
+        },
+        RigOutput {
+            width: 1920,
+            height: 1080,
+            scale: 1.5,
+        },
+    ]
+}
+
+/// How [`start_shell_with`] starts a shell.
+pub struct ShellStart {
+    /// The test's directory (default: a fresh [`test_dir`] named `shell`).
+    pub dir: Option<PathBuf>,
+    /// The shell's extra variables (`HYPER_SHELL_MODULES`, `HYPER_SHELL_DEBUG`, a stand-in, ...), given last.
+    pub env: Vec<(String, String)>,
+    /// Lua appended to the rig's `hyperwm.lua` before the compositor starts (HyperWM's API:
+    /// `hyperwm.config{ misc = { allow_session_lock_restore = true } }`).
+    pub hyperwm: String,
+    /// Settings files written into the test's [`config_dir`] before the start: the path below it and the text
+    /// (`("hyper-shell.lua", "hypershell.config{ dark_mode = false }\n")`). Files already there stay.
+    pub files: Vec<(String, String)>,
+    /// Start the rig's dconf writer (`hypertk-dconf-service`) on its bus, for the GTK bridge's rigs.
+    pub dconf: bool,
+    /// The rig's outputs (default: [`default_outputs`]).
+    pub outputs: Vec<RigOutput>,
+    /// How long to wait for the shell's IPC (default: 30 s).
+    pub timeout: Duration,
+}
+
+impl Default for ShellStart {
+    fn default() -> ShellStart {
+        ShellStart {
+            dir: None,
+            env: Vec::new(),
+            hyperwm: String::new(),
+            files: Vec::new(),
+            dconf: false,
+            outputs: default_outputs(),
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Starts the shell ([`start_shell_in`]) in a fresh test directory.
+pub fn start_shell(extra_env: &[(&str, &str)], timeout: Duration) -> RunningShell {
+    start_shell_in(&test_dir("shell"), extra_env, timeout)
+}
+
+/// Starts the shell in a rig of its own with the test's directory `dir` (the rig's state in `dir/rig`, the settings
+/// files in `dir/config`, `dir/state` and `dir/defaults`), the compositor environment of [`compositor_env`] and the
+/// extra variables given, on the default outputs; waits until `hyper-shell ipc shell version` answers "0.0.1" (bounded
+/// by `timeout`). Settings files of an earlier start in the same directory stay (HyperWM's `hyperwm.lua` is written
+/// anew).
+pub fn start_shell_in(dir: &Path, extra_env: &[(&str, &str)], timeout: Duration) -> RunningShell {
+    start_shell_with(ShellStart {
+        dir: Some(dir.to_owned()),
+        env: extra_env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        timeout,
+        ..ShellStart::default()
+    })
+}
+
+/// Starts the shell as [`start_shell_in`] does, with HyperWM's Lua, settings files and outputs of the test's choice
+/// ([`ShellStart`]).
+pub fn start_shell_with(start: ShellStart) -> RunningShell {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let dir = start.dir.clone().unwrap_or_else(|| test_dir("shell"));
+    std::fs::create_dir_all(&dir).expect("the test's directory");
+    for (relative, text) in &start.files {
+        let path = config_dir(&dir).join(relative);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+        std::fs::write(&path, text).expect("a settings file");
+    }
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut options = RigOptions::new(&workspace);
+    options.outputs = start.outputs.clone();
+    options.hyperwm = true;
+    options.dbus = true;
+    options.dconf = start.dconf;
+    options.instance = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "shell".to_owned());
+    options.state_dir = Some(dir.join("rig"));
+    options.config_dir = Some(config_dir(&dir));
+    options.settings_state_dir = Some(settings_state_dir(&dir));
+    options.defaults_dir = Some(prepare_defaults(&dir));
+    options.compositor = Some(PathBuf::from(env!("CARGO_BIN_EXE_hyper-shell")));
+    options.hyperwm_lua = start.hyperwm.clone();
+    // The shell's system bus is a private bus of the test (the one a fake system service already holds, or a new
+    // one): its system-bus services (UPower, logind, polkit, NetworkManager, BlueZ) look there, never at the machine's.
+    let system_bus = system_bus();
+    let system_address = system_bus.address().to_owned();
+    let extra: Vec<(&str, &str)> = start
+        .env
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    options.compositor_env = compositor_env(&dir, &extra, Some(OsStr::new(&system_address)));
+    let rig = Rig::start(&options).unwrap_or_else(|error| {
+        panic!("the rig with hyper-shell as its compositor did not start: {error}")
+    });
+    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    *CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Current {
+        id,
+        client_env: rig.client_env(),
+        parent_env: rig.parent_env(),
+        system_bus: system_address,
+        dir: dir.clone(),
+    });
+    let log = rig.compositor_log();
+    let mut shell = RunningShell {
+        rig,
+        dir,
+        log,
+        id,
+        _system_bus: system_bus,
+    };
+    let deadline = Instant::now() + start.timeout;
+    loop {
+        if ipc(&["shell", "version"]) == (0, "0.0.1\n".to_owned()) {
+            return shell;
+        }
+        if let Ok(Some(status)) = shell.rig.wait_compositor(Duration::ZERO) {
+            panic!(
+                "hyper-shell exited ({status}) before it answered:\n{}",
+                shell.log_text()
+            );
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "hyper-shell did not answer within {:?}:\n{}",
+                start.timeout,
+                shell.log_text()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The variables of the caller passed on to the shell: Vulkan and Mesa selection, the GL vendor switches, the library
+/// path, backtraces, the data directories and HyperTK's own switches (not the rig's program overrides).
+fn caller_env() -> Vec<(OsString, OsString)> {
+    const NAMES: &[&str] = &["LD_LIBRARY_PATH", "RUST_BACKTRACE", "XDG_DATA_DIRS"];
     std::env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
@@ -99,122 +465,89 @@ fn passed_env() -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-/// The dconf paths the shell under test uses (its `XDG_CONFIG_HOME`, the rig's runtime directory).
-fn dconf_paths(dir: &Path) -> DconfPaths {
-    DconfPaths {
-        config_home: dir.join("config"),
-        runtime_dir: PathBuf::from(
-            std::env::var_os("XDG_RUNTIME_DIR").expect("the rig's XDG_RUNTIME_DIR"),
-        ),
-        sysconf_dir: dir.join("etc"),
-        data_dirs: vec![dir.join("share")],
+/// The compositor environment of a shell under test in the test directory `dir` (the rig adds its own base
+/// environment and protection variables): `HYPER_SHELL_DATA_DIR` = [`data_dir`], the safety defaults
+/// ([`safety_defaults`]) for every one of [`SAFETY_VARIABLES`] that `extra_env` does not give,
+/// `HYPER_SHELL_SETTINGS_PROGRAM` = [`settings_program_path`], `DBUS_SYSTEM_BUS_ADDRESS` = `system_bus` (the test's
+/// private system bus, [`system_bus_address`]), `HYPERTK_LOG=info`, the caller's Vulkan, Mesa and HyperTK variables,
+/// then `extra_env`.
+pub fn compositor_env(
+    dir: &Path,
+    extra_env: &[(&str, &str)],
+    system_bus: Option<&OsStr>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = caller_env();
+    for (name, value) in safety_defaults(dir) {
+        if !extra_env.iter().any(|(given, _)| *given == name) {
+            env.push((name.into(), value.into()));
+        }
     }
+    if let Some(bus) = system_bus {
+        env.push(("DBUS_SYSTEM_BUS_ADDRESS".into(), bus.to_owned()));
+    }
+    env.push(("HYPER_SHELL_DATA_DIR".into(), data_dir().into()));
+    env.push((
+        "HYPER_SHELL_SETTINGS_PROGRAM".into(),
+        settings_program_path().into(),
+    ));
+    env.push(("HYPERTK_LOG".into(), "info".into()));
+    for (name, value) in extra_env {
+        env.retain(|(given, _)| given != name);
+        env.push(((*name).into(), (*value).into()));
+    }
+    env
 }
 
-/// A dconf client of the test's database on the rig's bus.
-pub fn dconf_client(dir: &Path) -> Client {
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus");
-    Client::new(ClientOptions {
-        profile: Some(Profile::default_profile()),
-        paths: Some(dconf_paths(dir)),
-        bus: Bus::Address(address),
-    })
-    .expect("a dconf client")
+/// Where the settings application lies: `hyper-settings` next to the shell under test
+/// (`env!("CARGO_BIN_EXE_hyper-shell")`; the rig command builds `-p hyper-settings` into the same target directory).
+pub fn settings_program_path() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_hyper-shell"))
+        .parent()
+        .expect("the shell's directory")
+        .join("hyper-settings")
 }
 
-/// hypertk-dconf's service on a thread, on the rig's bus, writing the test's database; returns once it answers.
-fn start_writer(dir: &Path) -> (Arc<AtomicBool>, JoinHandle<std::io::Result<()>>) {
-    let paths = dconf_paths(dir);
-    std::fs::create_dir_all(&paths.config_home).expect("the config home");
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus");
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer = {
-        let (paths, address, stop) = (paths.clone(), address.clone(), stop.clone());
-        std::thread::spawn(move || {
-            hypertk::dconf::service::run(
-                hypertk::dconf::service::ServiceOptions {
-                    paths,
-                    bus: Bus::Address(address),
-                },
-                Some(stop),
-            )
-        })
-    };
-    // Until the service writes: a fresh client reads a probe back from the database.
-    let client = dconf_client(dir);
+/// [`settings_program_path`]; panics when it was not built.
+pub fn settings_program() -> PathBuf {
+    let path = settings_program_path();
+    assert!(
+        path.is_file(),
+        "{} is missing: build -p hyper-settings first (cargo build --offline -p hyper-settings)",
+        path.display()
+    );
+    path
+}
+
+/// `hyper-settings ipc settings ARGS...` against the settings application of the running shell's rig: (exit code,
+/// stdout).
+pub fn settings_ipc(args: &[&str]) -> (i32, String) {
+    let output = Command::new(settings_program())
+        .args(["ipc", "settings"])
+        .args(args)
+        .env_clear()
+        .envs(
+            passed_env()
+                .into_iter()
+                .filter(|(name, _)| name == "XDG_RUNTIME_DIR" || name == "PATH"),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .expect("hyper-settings ipc runs");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// [`settings_ipc`] once the settings application answers: retried every 100 ms for up to 20 s while it exits non-zero
+/// (the shell's `settings open` answers '' once the request is sent, and the application starts after that); the last
+/// answer then.
+pub fn settings_app_ipc(args: &[&str]) -> (i32, String) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        client
-            .write("/org/hyperde/test-probe", Some(true.to_variant()))
-            .expect("a probe write");
-        let _ = client.sync();
-        if dconf_client(dir)
-            .read("/org/hyperde/test-probe")
-            .and_then(|value| value.as_bool())
-            == Some(true)
-        {
-            break;
-        }
-        assert!(
-            !writer.is_finished() && Instant::now() < deadline,
-            "the dconf writer did not start"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    client
-        .write("/org/hyperde/test-probe", None)
-        .expect("a reset");
-    let _ = client.sync();
-    (stop, writer)
-}
-
-/// Starts `hyper-shell` (`env!("CARGO_BIN_EXE_hyper-shell")`) in the rig's environment (`WAYLAND_DISPLAY`,
-/// `XDG_RUNTIME_DIR`, `HYPRLAND_INSTANCE_SIGNATURE`, `DBUS_SESSION_BUS_ADDRESS` from the test's environment, which
-/// `cargo xtask rig run` sets), with `HOME` and `XDG_CONFIG_HOME` under `CARGO_TARGET_TMPDIR`, `HYPER_SHELL_DATA_DIR`
-/// = [`data_dir`], the safety defaults ([`safety_defaults`]), HyperDE's layer rules applied first
-/// ([`hyperde_layer_rules`]), the extra variables given (`HYPER_SHELL_MODULES`, `HYPER_SHELL_DEBUG`, ...), and a dconf writer
-/// (hypertk-dconf's service on a thread of the test, on the rig's bus); waits until `hyper-shell ipc shell version`
-/// answers "0.0.1" (bounded by `timeout`).
-pub fn start_shell(extra_env: &[(&str, &str)], timeout: Duration) -> RunningShell {
-    start_shell_in(&test_dir("shell"), extra_env, timeout)
-}
-
-/// [`start_shell`] in a given test directory (its `config/` is the shell's `XDG_CONFIG_HOME`, so a test can put a
-/// settings.json there first).
-pub fn start_shell_in(dir: &Path, extra_env: &[(&str, &str)], timeout: Duration) -> RunningShell {
-    hyperde_layer_rules();
-    let (stop, writer) = start_writer(dir);
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).expect("the home directory");
-    let log = dir.join("hyper-shell.log");
-    let mut command = spawn_command(dir, extra_env);
-    command.stderr(Stdio::from(
-        std::fs::File::create(&log).expect("the log file"),
-    ));
-    let child = command.spawn().expect("hyper-shell starts");
-    let mut shell = RunningShell {
-        child,
-        dir: dir.to_owned(),
-        log,
-        stop,
-        writer: Some(writer),
-    };
-    let deadline = Instant::now() + timeout;
-    loop {
-        if ipc(&["shell", "version"]) == (0, "0.0.1\n".to_owned()) {
-            return shell;
-        }
-        if let Ok(Some(status)) = shell.child.try_wait() {
-            panic!(
-                "hyper-shell exited ({status}) before it answered:\n{}",
-                shell.log_text()
-            );
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "hyper-shell did not answer within {timeout:?}:\n{}",
-                shell.log_text()
-            );
+        let answer = settings_ipc(args);
+        if answer.0 == 0 || Instant::now() >= deadline {
+            return answer;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -233,20 +566,18 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
-/// The variables of the safety defaults: the shell's radios, torch and backlight act on stand-ins, never on the
-/// machine (`HYPER_SHELL_RFKILL`: a stand-in rfkill whose `-J` prints a Bluetooth and a Wi-Fi radio and whose `block
-/// all` / `unblock all` change that listing; `HYPER_SHELL_LEDS_DIR` and `HYPER_SHELL_BACKLIGHT_DIR`: empty trees).
-pub const SAFETY_VARIABLES: [&str; 3] = [
+/// The variables of the safety defaults: the shell's radios, torch, backlight and printers act on stand-ins, never on
+/// the machine (`HYPER_SHELL_RFKILL`: a stand-in rfkill whose `-J` prints a Bluetooth and a Wi-Fi radio and whose
+/// `block all` / `unblock all` change that listing; `HYPER_SHELL_LEDS_DIR` and `HYPER_SHELL_BACKLIGHT_DIR`: empty
+/// trees; `HYPER_SHELL_CUPS_BIN` and `HYPER_SHELL_LPSTAT`: CUPS's user programs as stand-ins that know no printer, so
+/// neither the shell's printers nor the settings' Printers page reach the machine's CUPS).
+pub const SAFETY_VARIABLES: [&str; 5] = [
     "HYPER_SHELL_RFKILL",
     "HYPER_SHELL_LEDS_DIR",
     "HYPER_SHELL_BACKLIGHT_DIR",
+    "HYPER_SHELL_CUPS_BIN",
+    "HYPER_SHELL_LPSTAT",
 ];
-
-/// The directory of the safety defaults' programs (a `brightnessctl` that finds no device), written by
-/// [`safety_defaults`].
-pub fn safety_bin(dir: &Path) -> PathBuf {
-    dir.join("safety").join("bin")
-}
 
 /// Writes the safety defaults under `<dir>/safety` and returns their variables ([`SAFETY_VARIABLES`]).
 pub fn safety_defaults(dir: &Path) -> Vec<(&'static str, String)> {
@@ -276,94 +607,497 @@ exit 0
     );
     std::fs::write(&rfkill, script).expect("the stand-in rfkill");
     std::fs::set_permissions(&rfkill, std::fs::Permissions::from_mode(0o755)).expect("its mode");
-    // A `brightnessctl` that finds no backlight: the QML shell looks for its device and sets it with the program of
-    // that name in `PATH` (the Rust shell writes the tree above).
-    let brightnessctl = safety_bin(dir).join("brightnessctl");
-    std::fs::create_dir_all(safety_bin(dir)).expect("the stand-ins' directory");
-    std::fs::write(&brightnessctl, "#!/bin/sh\nexit 1\n").expect("the stand-in brightnessctl");
-    std::fs::set_permissions(&brightnessctl, std::fs::Permissions::from_mode(0o755))
-        .expect("its mode");
+    // CUPS's user programs that know no printer (`lpstat` prints nothing, the others do nothing).
+    let cups = safety.join("cups");
+    std::fs::create_dir_all(&cups).expect("the CUPS stand-ins' directory");
+    for name in ["lpstat", "lpoptions", "cancel", "lp", "lpr"] {
+        let program = cups.join(name);
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("a CUPS stand-in");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("its mode");
+    }
     let text = |path: &Path| path.display().to_string();
     vec![
         (SAFETY_VARIABLES[0], text(&rfkill)),
         (SAFETY_VARIABLES[1], text(&leds)),
         (SAFETY_VARIABLES[2], text(&backlight)),
+        (SAFETY_VARIABLES[3], text(&cups)),
+        (SAFETY_VARIABLES[4], text(&cups.join("lpstat"))),
     ]
 }
 
-/// HyperDE's layer rules for hyper-shell (its Hyprland configuration's `layer_rule`s, with hyper-shell as the shell;
-/// the same list as xtask's `shells::HYPERDE_LAYER_RULES`): no compositor animation of the shell's surfaces, the
-/// desktop under the frame, both under the shell's other overlays, the on-screen keyboard above them; and HyperDE's
-/// layer setting for hyper-shell sessions, new Top-layer surfaces kept under an existing fullscreen window
-/// (`layers:allow_new_top_layers_over_existing_fullscreen`, the owner's notes on the changes, entry 3). The rig's
-/// Hyprland has no configuration of its own.
-pub const HYPERDE_LAYER_RULES: [&str; 5] = [
-    r#"hl.layer_rule({ name = "hyper-shell-no-anim", match = { namespace = "^hyper-shell:.*$" }, no_anim = true })"#,
-    r#"hl.layer_rule({ name = "hyper-shell-desktop-order", match = { namespace = "^hyper-shell:wallpaper$" }, order = 2 })"#,
-    r#"hl.layer_rule({ name = "hyper-shell-frame-order", match = { namespace = "^hyper-shell:frame$" }, order = 1 })"#,
-    r#"hl.layer_rule({ name = "hyper-shell-keyboard-order", match = { namespace = "^hyper-shell:keyboard$" }, order = -1 })"#,
-    "hl.config({ layers = { allow_new_top_layers_over_existing_fullscreen = false } })",
-];
+/// The test directory of the running shell; panics when no shell runs.
+fn current_dir() -> PathBuf {
+    CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|current| current.dir.clone())
+        .expect("no shell runs: start one first (common::start_shell)")
+}
 
-/// Applies [`HYPERDE_LAYER_RULES`] in the rig (`hyprctl eval`); every shell start does it first.
-pub fn hyperde_layer_rules() {
-    for rule in HYPERDE_LAYER_RULES {
-        let output = Command::new(program("hyprctl", "HYPERTK_RIG_HYPRCTL"))
-            .args(["eval", rule])
-            .env_clear()
-            .envs(passed_env())
-            .stdin(Stdio::null())
-            .output()
-            .expect("hyprctl runs");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "ok",
-            "hyprctl eval {rule}"
+/// HyperWM's main settings file in the running shell's rig: `hyperwm.lua` in the test's [`config_dir`], which the rig
+/// writes at every start (its options and monitor rules, then [`ShellStart::hyperwm`]).
+pub fn hyperwm_config_path() -> PathBuf {
+    config_dir(&current_dir()).join("hyperwm.lua")
+}
+
+/// The text of [`hyperwm_config_path`] ('' when missing).
+pub fn hyperwm_config_text() -> String {
+    std::fs::read_to_string(hyperwm_config_path()).unwrap_or_default()
+}
+
+/// Writes `text` to `path` through a temporary file next to it and a rename (HyperWM's and the shell's watchers follow
+/// only their own file names, so the temporary file is never read).
+pub fn write_atomic(path: &Path, text: &str) {
+    let name = path.file_name().expect("a file name").to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.test-tmp"));
+    std::fs::write(&temporary, text).expect("the temporary settings file");
+    std::fs::rename(&temporary, path).expect("the settings file");
+}
+
+/// The lines of `hyperctl configerrors` that name `path` (`<path>:<line>: <message>`, the path as HyperWM planned it,
+/// or its real path) at one of `lines` (1-based; every line when `None`).
+fn errors_at(path: &Path, lines: Option<std::ops::RangeInclusive<usize>>) -> Vec<String> {
+    let mut prefixes = vec![format!("{}:", path.display())];
+    if let Ok(real) = path.canonicalize()
+        && real != path
+    {
+        prefixes.push(format!("{}:", real.display()));
+    }
+    hyperctl(&["configerrors"])
+        .lines()
+        .filter(|line| {
+            prefixes.iter().any(|prefix| {
+                let Some(rest) = line.trim_start().strip_prefix(prefix.as_str()) else {
+                    return false;
+                };
+                match &lines {
+                    None => true,
+                    Some(range) => rest
+                        .split_once(':')
+                        .and_then(|(number, _)| number.parse::<usize>().ok())
+                        .is_some_and(|number| range.contains(&number)),
+                }
+            })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Replaces the running shell's `hyperwm.lua` with `text` and waits until HyperWM has reloaded it (its watcher posts
+/// `configreloaded` on the event socket; nothing to wait for when the text is unchanged), then returns the lines of
+/// `hyperctl configerrors` that name the file at one of `lines` (every line of it when `None`): HyperWM refuses a bad
+/// value or list entry only there, after the reload.
+pub fn rewrite_hyperwm_lua(
+    text: &str,
+    lines: Option<std::ops::RangeInclusive<usize>>,
+) -> Vec<String> {
+    let path = hyperwm_config_path();
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+        let events = hyperwm_events();
+        write_atomic(&path, text);
+        wait_for_reload(events, &path.display().to_string());
+    }
+    errors_at(&path, lines)
+}
+
+/// [`append_hyperwm_lua`] of code that HyperWM may refuse: appended and waited for in the same way, then the lines of
+/// `hyperctl configerrors` that name one of the appended lines are returned instead of checked.
+pub fn hyperwm_lua_refusals(lua: &str) -> Vec<String> {
+    let mut text = hyperwm_config_text();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let first = text.lines().count() + 1;
+    text.push_str(lua);
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let last = text.lines().count();
+    rewrite_hyperwm_lua(&text, Some(first..=last))
+}
+
+/// Appends `lua` (whole statements in HyperWM's API: `hyperwm.config{...}`, `hyperwm.bind{...}`,
+/// `hyperwm.add("workspace_rules", {...})`) to the running shell's `hyperwm.lua`, waits until HyperWM has reloaded it
+/// and checks that `hyperctl configerrors` names none of the appended lines. A later write of an option in the file
+/// wins; a list entry is added after the file's others (a monitor rule for an output updates the fields it names).
+pub fn append_hyperwm_lua(lua: &str) {
+    let refused = hyperwm_lua_refusals(lua);
+    assert!(
+        refused.is_empty(),
+        "HyperWM refused {lua}:\n{}",
+        refused.join("\n")
+    );
+}
+
+/// The statement [`set_hyperwm_option`] appends: `hyperwm.config{ ["<key>"] = <value> }` (`key` dotted or in the
+/// classic form, `general.gaps_out` or `general:gaps_out`; `lua_value` Lua code, such as `true`, `4`, `"text"` or
+/// `{ 8, 8, 8, 8 }`).
+pub fn hyperwm_option_lua(key: &str, lua_value: &str) -> String {
+    format!("hyperwm.config{{ [{}] = {lua_value} }}", lua_string(key))
+}
+
+/// Sets HyperWM's option `key` to `lua_value` in the running shell's `hyperwm.lua` ([`hyperwm_option_lua`] appended),
+/// waits for the reload and checks that HyperWM did not refuse it.
+pub fn set_hyperwm_option(key: &str, lua_value: &str) {
+    append_hyperwm_lua(&hyperwm_option_lua(key, lua_value));
+}
+
+/// [`set_hyperwm_option`] of a value HyperWM may refuse: the lines of `hyperctl configerrors` that name the written
+/// line (`<file>:<line>: error setting '<key>': ...`) are returned instead of checked.
+pub fn set_hyperwm_option_refusals(key: &str, lua_value: &str) -> Vec<String> {
+    hyperwm_lua_refusals(&hyperwm_option_lua(key, lua_value))
+}
+
+/// The leaves of one option's path for hypertk-luaedit: every proper prefix of `key` is a section, everything else a
+/// value.
+struct OptionLeaves(Vec<String>);
+
+impl hypertk_luaedit::LeafOracle for OptionLeaves {
+    fn is_leaf(&self, path: &[String]) -> bool {
+        !(path.len() < self.0.len() && self.0.starts_with(path))
+    }
+}
+
+/// Takes back HyperWM's option `key` (dotted, `general.resize_on_border`) from the running shell's `hyperwm.lua`, as
+/// a reset in the settings application does: the literal field that wins (`hyperctl configsources` names its line)
+/// is removed with hypertk-luaedit, as often as the file sets the option, so that the next layer or the built-in value
+/// applies (whoever wrote it: this test, the settings application or the rig). Each removal is waited for, and
+/// `hyperctl configerrors` must name the file nowhere afterwards.
+pub fn reset_hyperwm_option(key: &str) {
+    use hypertk_luaedit::{Document, KeyRules, Lookup, SettingQuery};
+    let path: Vec<String> = key.split(['.', ':']).map(str::to_owned).collect();
+    let rules = KeyRules {
+        separators: vec![':'],
+        dotted_string_keys: true,
+    };
+    let leaves = OptionLeaves(path.clone());
+    for _ in 0..32 {
+        if hyperwm_stored_option(key).is_none() {
+            return;
+        }
+        let source = hyperwm_option_source(key).expect("the option's source");
+        let line = source["origin"]["line"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{key} has no line in hyperwm.lua: {source}"));
+        let document = Document::parse(hyperwm_config_text()).expect("hyperwm.lua parses");
+        let query = SettingQuery {
+            line: u32::try_from(line).expect("a line number"),
+            callee: "hyperwm.config",
+            path: &path,
+            rules: &rules,
+            leaves: &leaves,
+        };
+        let site = match document.find_setting(&query) {
+            Lookup::Literal(site) => site,
+            other => panic!("{key} at hyperwm.lua:{line} is no literal to remove: {other:?}"),
+        };
+        let edit = document.remove_field(&site).expect("the field's removal");
+        let text = document.apply(&[edit]).expect("the edit");
+        let refused = rewrite_hyperwm_lua(&text, None);
+        assert!(
+            refused.is_empty(),
+            "HyperWM refused hyperwm.lua after the reset of {key}:\n{}",
+            refused.join("\n")
         );
     }
+    panic!("hyperwm.lua still sets {key} after 32 removals");
 }
 
-/// Drops what earlier tests left in the rig's Hyprland at run time (a phone-sized output's monocle workspace rule, which
-/// a shell sends and never takes back, other runtime rules and options) with `hyprctl reload`, then puts HyperDE's layer
-/// rules back. The rig's Hyprland keeps only its own configuration (the rig's outputs) over a reload. For tests that
-/// need Hyprland's default layout, at their start, with no shell running.
-pub fn reset_hyprland() {
-    let output = Command::new(program("hyprctl", "HYPERTK_RIG_HYPRCTL"))
-        .arg("reload")
-        .env_clear()
-        .envs(passed_env())
-        .stdin(Stdio::null())
-        .output()
-        .expect("hyprctl runs");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "ok",
-        "hyprctl reload"
-    );
-    hyperde_layer_rules();
+/// An option's key in one spelling: segments joined with dots (`input.touchpad["tap-to-click"]`, as
+/// `hyperctl configsources` prints a segment that is no identifier, is `input.touchpad.tap-to-click`).
+fn plain_key(key: &str) -> String {
+    key.replace("[\"", ".").replace("\"]", "").replace(':', ".")
 }
 
-/// [`reset_hyprland`] when dropped, without panicking: for tests that leave runtime rules behind (a shell on a
-/// phone-sized output). Made before the shell, so that it drops after it: a running shell would send its rule again on
-/// the reload.
-pub struct ResetHyprlandOnDrop;
+/// Where HyperWM's option `key` (dotted, as hyperwm.lua names it: `general.gaps_in`) comes from in the committed
+/// generation: its entry of `hyperctl -j configsources` (`value` as written, `effective`, `origin` with `file`, `line`
+/// and `layer`, `chain`), `None` while no file sets it (the built-in value applies).
+pub fn hyperwm_option_source(key: &str) -> Option<Value> {
+    let key = plain_key(key);
+    hyperctl_json(&["-j", "configsources"])["options"]
+        .as_array()?
+        .iter()
+        .find(|option| {
+            option["key"]
+                .as_str()
+                .is_some_and(|name| plain_key(name) == key)
+        })
+        .cloned()
+}
 
-impl Drop for ResetHyprlandOnDrop {
-    fn drop(&mut self) {
-        let hyprctl = program("hyprctl", "HYPERTK_RIG_HYPRCTL");
-        let run = |args: &[&str]| {
-            let _ = Command::new(&hyprctl)
-                .args(args)
-                .env_clear()
-                .envs(passed_env())
-                .stdin(Stdio::null())
-                .output();
-        };
-        run(&["reload"]);
-        for rule in HYPERDE_LAYER_RULES {
-            run(&["eval", rule]);
+/// The entries of HyperWM's list `list` (its Lua name: `monitors`, `binds`, `window_rules`) in the committed generation,
+/// as `hyperctl -j configsources` reports them (`identity`, `fields`, `origin`, `merged_from`), in their order; the
+/// run-time layer's changes (`hyperctl keyword`) are not among them.
+pub fn hyperwm_list_entries(list: &str) -> Vec<Value> {
+    hyperctl_json(&["-j", "configsources"])["lists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["list"] == list)
+        .cloned()
+        .collect()
+}
+
+/// The value of HyperWM's option `key` as the running shell's `hyperwm.lua` writes it (the JSON form of the Lua
+/// value), `None` while the effective value comes from elsewhere (the built-in value, another file, the runtime).
+pub fn hyperwm_stored_option(key: &str) -> Option<Value> {
+    let source = hyperwm_option_source(key)?;
+    let file = source["origin"]["file"].as_str()?;
+    let path = hyperwm_config_path();
+    let ours = Path::new(file) == path
+        || path
+            .canonicalize()
+            .is_ok_and(|real| Path::new(file) == real);
+    ours.then(|| source["value"].clone())
+}
+
+/// The running compositor's event socket (`$XDG_RUNTIME_DIR/hyperwm/$HYPERWM_INSTANCE_SIGNATURE/.socket2.sock` of the
+/// rig), connected before a change so that its `configreloaded` is not missed.
+fn hyperwm_events() -> std::os::unix::net::UnixStream {
+    let path = rig_runtime_dir()
+        .join("hyperwm")
+        .join(rig_text("HYPERWM_INSTANCE_SIGNATURE"))
+        .join(".socket2.sock");
+    let stream = std::os::unix::net::UnixStream::connect(&path)
+        .unwrap_or_else(|error| panic!("HyperWM's event socket {}: {error}", path.display()));
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("a read timeout");
+    stream
+}
+
+/// Waits (10 s at most) until `events` carries `configreloaded` (after the change of `what`).
+fn wait_for_reload(mut events: std::os::unix::net::UnixStream, what: &str) {
+    use std::io::Read;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut text = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        if text
+            .split(|byte| *byte == b'\n')
+            .any(|line: &[u8]| line.starts_with(b"configreloaded>>"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "HyperWM did not reload its configuration within 10 s after the change of {what}"
+        );
+        match events.read(&mut buffer) {
+            Ok(0) => panic!("HyperWM closed its event socket"),
+            Ok(read) => text.extend_from_slice(&buffer[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("HyperWM's event socket: {error}"),
         }
     }
+}
+
+/// A monitor rule for the length of a test: an entry appended to the running shell's `hyperwm.lua`
+/// (`hyperwm.add("monitors", { output = <OUTPUT>, FIELDS })`; a later entry for an output updates the fields it names
+/// of that output's rule), and the file as it was before written back when dropped while that shell still runs (a
+/// failure then is reported on stderr instead of panicking in a drop).
+pub struct MonitorRule {
+    before: String,
+}
+
+impl MonitorRule {
+    /// Appends `{ output = <OUTPUT>, FIELDS }` (`fields`: the entry's other fields in Lua, such as
+    /// `mode = "1280x720@60", cm = "hdr", bitdepth = 10`) and waits until HyperWM has reloaded it.
+    pub fn set(output: &str, fields: &str) -> MonitorRule {
+        let before = hyperwm_config_text();
+        append_hyperwm_lua(&format!(
+            "hyperwm.add(\"monitors\", {{ output = {}, {fields} }})",
+            lua_string(output)
+        ));
+        MonitorRule { before }
+    }
+}
+
+impl Drop for MonitorRule {
+    fn drop(&mut self) {
+        // Once the shell (and with it its rig) is gone there is nothing to put back: the next shell's rig writes its
+        // hyperwm.lua anew.
+        if CURRENT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+        {
+            return;
+        }
+        let before = self.before.clone();
+        let restored = std::panic::catch_unwind(move || rewrite_hyperwm_lua(&before, None));
+        if !matches!(restored, Ok(ref refused) if refused.is_empty()) {
+            eprintln!("putting HyperWM's monitor rules back failed");
+        }
+    }
+}
+
+/// The fields of a monitor rule that keep a monitor where and as it is (`mode = "WxH@60", position = "XxY", scale =
+/// "S"`), from its `hyperctl monitors -j` entry.
+pub fn monitor_place(monitor: &Value) -> String {
+    let number = |key: &str| monitor[key].as_f64().unwrap_or(0.0);
+    format!(
+        "mode = \"{}x{}@60\", position = \"{}x{}\", scale = \"{}\"",
+        number("width"),
+        number("height"),
+        number("x"),
+        number("y"),
+        number("scale")
+    )
+}
+
+/// The variables that locate the settings files of the test's directory: `HYPERDE_CONFIG_DIR`, `HYPERDE_STATE_DIR`,
+/// `HYPERDE_DEFAULTS_DIR` and, while a shell runs, the rig's `XDG_RUNTIME_DIR` (where the shell takes the settings
+/// lock).
+fn settings_vars(dir: &Path) -> Vec<(&'static str, OsString)> {
+    let mut vars = vec![
+        ("HYPERDE_CONFIG_DIR", config_dir(dir).into_os_string()),
+        (
+            "HYPERDE_STATE_DIR",
+            settings_state_dir(dir).into_os_string(),
+        ),
+        ("HYPERDE_DEFAULTS_DIR", defaults_dir(dir).into_os_string()),
+    ];
+    if shell_runs() {
+        vars.push(("XDG_RUNTIME_DIR", rig_runtime_dir().into_os_string()));
+    }
+    vars
+}
+
+/// The shell's settings over the test's files, evaluated now: `hyper-shell.lua` (its modules, the test's packaged
+/// defaults) and the state file, as the shell and the settings application read them. Writes through it
+/// ([`LuaSettings::set`]) go where the settings application's go: a setting into the file that sets it (else into
+/// `hyper-shell.lua`), a state key into the state file; the shell under test follows them through its watcher.
+pub fn shell_settings(dir: &Path) -> LuaSettings {
+    let vars = settings_vars(dir);
+    let locations = Locations::from_vars(&|name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    })
+    .expect("the test's settings locations");
+    LuaSettings::new(LuaSettingsOptions::new(
+        DataApi {
+            program: catalogue::PROGRAM,
+            catalogue: catalogue::catalogue(),
+            lists: catalogue::list_specs(),
+        },
+        locations,
+    ))
+}
+
+/// A key of the shell's settings: its Lua path and the GVariant type of the dconf key it replaced. `id` is the Lua path
+/// (`dark_mode`, `idle.dim_ac`) or the former dconf id (`/org/hyperde/shell/dark-mode`,
+/// `/org/gnome/desktop/interface/gtk-theme`); panics for a key the catalogue does not have.
+pub fn shell_key(id: &str) -> (KeyPath, VariantType) {
+    let path = if id.starts_with('/') {
+        catalogue::resolve_legacy_id(id)
+            .unwrap_or_else(|| panic!("{id} is no key of the shell's settings"))
+            .path
+    } else {
+        KeyPath::parse_dotted(id)
+    };
+    let desc = catalogue::catalogue()
+        .get(&path)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} is no key of the shell's settings"));
+    let ty = catalogue::dconf_location(&path)
+        .and_then(|location| VariantType::new(location.gvariant_type).ok())
+        .or_else(|| {
+            desc.default
+                .to_variant(&desc.ty)
+                .ok()
+                .map(|v| v.variant_type())
+        })
+        .unwrap_or_else(|| panic!("{id} has no GVariant type"));
+    (path, ty)
+}
+
+/// The value of the shell's key `id` ([`shell_key`]) in the test's files, in the GVariant type of its former dconf
+/// key. A setting (a key of hyper-shell.lua) always has one: its effective value, the built-in default included (a
+/// writer that sets a setting back to the value below it removes the field instead of pinning it, so "no file sets it"
+/// does not tell a reset from a write). A state key has one while the state file holds it, and is `None` otherwise (as
+/// `dconf read` answered for a key that was not set): the state file stores every value written and loses a key only
+/// on a reset.
+pub fn shell_setting(dir: &Path, id: &str) -> Option<Variant> {
+    let (path, ty) = shell_key(id);
+    let source = shell_settings(dir);
+    if catalogue::is_state_key(&path) && source.provenance(&path) == Provenance::Builtin {
+        return None;
+    }
+    let variant = source
+        .get_variant(&path)
+        .unwrap_or_else(|error| panic!("{id}: {error}"));
+    Some(coerce_variant(&variant, &ty).unwrap_or(variant))
+}
+
+/// The effective value of the shell's key `id` in the test's files, its built-in default included.
+pub fn shell_setting_or_default(dir: &Path, id: &str) -> Variant {
+    let (path, ty) = shell_key(id);
+    let variant = shell_settings(dir)
+        .get_variant(&path)
+        .unwrap_or_else(|error| panic!("{id}: {error}"));
+    coerce_variant(&variant, &ty).unwrap_or(variant)
+}
+
+/// The effective value of the shell's key `id` as a Lua value (its built-in default included).
+pub fn shell_value(dir: &Path, id: &str) -> LuaValue {
+    let (path, _) = shell_key(id);
+    shell_settings(dir)
+        .get(&path)
+        .unwrap_or_else(|error| panic!("{id}: {error}"))
+}
+
+/// Writes the shell's key `id` in the test's files, as the settings application does ([`shell_settings`]); `value` is
+/// converted with the key's type (any integer type that fits, a dictionary for a struct). Panics when the files refuse
+/// it.
+pub fn set_shell_setting(dir: &Path, id: &str, value: Variant) {
+    let (path, _) = shell_key(id);
+    shell_settings(dir)
+        .set_variant(&path, &value)
+        .unwrap_or_else(|error| panic!("writing {id}: {error}"));
+}
+
+/// Writes several of the shell's keys ([`set_shell_setting`]) through one evaluation of the test's files, in order.
+pub fn set_shell_settings(dir: &Path, keys: &[(&str, Variant)]) {
+    let source = shell_settings(dir);
+    for (id, value) in keys {
+        let (path, _) = shell_key(id);
+        source
+            .set_variant(&path, value)
+            .unwrap_or_else(|error| panic!("writing {id}: {error}"));
+    }
+}
+
+/// Writes the shell's key `id` as a Lua value ([`set_shell_setting`]).
+pub fn set_shell_value(dir: &Path, id: &str, value: LuaValue) {
+    let (path, _) = shell_key(id);
+    shell_settings(dir)
+        .set(&path, value)
+        .unwrap_or_else(|error| panic!("writing {id}: {error}"));
+}
+
+/// Resets the shell's key `id` in the test's files: the user's literal goes (a state key leaves the state file), so the
+/// next layer or the built-in default applies.
+pub fn reset_shell_setting(dir: &Path, id: &str) {
+    let (path, _) = shell_key(id);
+    shell_settings(dir)
+        .reset(&path)
+        .unwrap_or_else(|error| panic!("resetting {id}: {error}"));
+}
+
+/// `hyperctl dispatch NAME ARGUMENT` in the rig: a dispatcher in HyperWM's classic syntax (`focuswindow
+/// address:0x...`, `fullscreen fullscreen set,class:^name$`, `movewindow mon:HTK-2,address:0x...`), which answers
+/// "ok"; panics with HyperWM's answer otherwise.
+pub fn dispatch(name: &str, argument: &str) {
+    let answer = hyperctl(&["dispatch", name, argument]);
+    assert_eq!(answer.trim(), "ok", "dispatch {name} {argument}: {answer}");
 }
 
 /// A program HyperTK builds (`hypertk-pointer`, `hypertk-keyboard`, `hypertk-toplevel`): `$<variable>`, else the
@@ -408,184 +1142,63 @@ pub fn hypertk_program_candidates(name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The command that runs the shell under test in a test directory (environment cleared but for what it needs), with
-/// the safety defaults ([`safety_defaults`]) for every one of [`SAFETY_VARIABLES`] that `extra_env` does not give.
+/// `hyperctl ARGS` in the running shell's rig (`$HYPERTK_RIG_HYPERCTL`, else `hyperctl` in the rig's `PATH`, which
+/// leads with hyperctl's directory): its stdout.
+pub fn hyperctl(args: &[&str]) -> String {
+    let output = Command::new(program("hyperctl", "HYPERTK_RIG_HYPERCTL"))
+        .args(args)
+        .env_clear()
+        .envs(passed_env())
+        .stdin(Stdio::null())
+        .output()
+        .expect("hyperctl runs");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `hyperctl ARGS` in the running shell's rig, parsed as JSON.
+pub fn hyperctl_json(args: &[&str]) -> Value {
+    let text = hyperctl(args);
+    serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("hyperctl {args:?} gave no JSON ({error}): {text}"))
+}
+
+/// The command that runs a second `hyper-shell` nested in the running shell's labwc (the rig's parent environment,
+/// [`Rig::parent_env`]: labwc's display and the protection variables, so that it never reaches a DRM device, a VT or
+/// logind, and the running shell's settings directories, so that it reads the same private files), with the
+/// compositor environment of [`compositor_env`] (the safety defaults in `dir`, the test's private system bus) and
+/// `extra_env`. Stdin and stdout are closed; the caller sets stderr and stops the process by its id.
 pub fn spawn_command(dir: &Path, extra_env: &[(&str, &str)]) -> Command {
+    let parent_env = CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|current| current.parent_env.clone())
+        .expect("no shell runs: a second compositor nests in a running shell's rig");
+    // The test's private system bus, as every shell start gets ([`system_bus_address`]).
+    let system_bus = OsString::from(system_bus_address());
     let mut command = Command::new(env!("CARGO_BIN_EXE_hyper-shell"));
-    command.env_clear().envs(passed_env());
-    for (name, value) in safety_defaults(dir) {
-        if !extra_env.iter().any(|(given, _)| *given == name) {
-            command.env(name, value);
-        }
-    }
-    // The shell's system-bus services (UPower) look at the rig's private bus, never at the machine's system bus.
-    if let Some(address) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
-        command.env("DBUS_SYSTEM_BUS_ADDRESS", address);
-    }
     command
-        .env("HOME", dir.join("home"))
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("HYPER_SHELL_DATA_DIR", data_dir())
-        .env("HYPERTK_LOG", "info")
-        .envs(extra_env.iter().map(|(name, value)| (*name, *value)))
+        .env_clear()
+        .envs(compositor_env(dir, extra_env, Some(&system_bus)))
+        // The protection variables last, as the rig applies them.
+        .envs(parent_env)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     command
 }
 
-/// The QML shell's tree for the comparison tests: `$HYPERTK_QML_SHELL` (a `HYPERTK_` variable passes into the rig),
-/// else `hyper-shell` beside this workspace.
-pub fn qml_dir() -> PathBuf {
-    std::env::var_os("HYPERTK_QML_SHELL")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../hyper-shell"))
-}
-
-/// The QML shell under test (`qs -p <qml_dir>`), killed and reaped on drop.
-pub struct RunningQml {
-    pub child: Child,
-    /// The test's directory (`HOME`, `XDG_CONFIG_HOME`, the log).
-    pub dir: PathBuf,
-    /// The runtime's output.
-    pub log: PathBuf,
-}
-
-impl RunningQml {
-    /// What Quickshell logged so far.
-    pub fn log_text(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
-    }
-}
-
-impl Drop for RunningQml {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        // Until its layer surfaces are gone, so the next shell starts on an empty screen.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while layers()
-            .iter()
-            .any(|layer| layer.namespace.starts_with("hyper-shell:"))
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
-
-/// The command that runs the QML shell (`qs -p <qml>`) in a test directory: the rig's environment, the same private
-/// layout as [`spawn_command`], what `tools/nested.sh` gives it, the safety defaults ([`safety_defaults`]; the QML
-/// shell sets the backlight with the program `brightnessctl`, so the one that finds no device comes first in
-/// `PATH` unless a test gives its own `PATH`), and the extra variables.
-pub fn qml_command(dir: &Path, qml: &Path, extra_env: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(program("qs", "HYPERTK_RIG_QS"));
-    command.arg("-p").arg(qml).env_clear().envs(passed_env());
-    if let Some(address) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
-        command.env("DBUS_SYSTEM_BUS_ADDRESS", address);
-    }
-    for (name, value) in safety_defaults(dir) {
-        if !extra_env.iter().any(|(given, _)| *given == name) {
-            command.env(name, value);
-        }
-    }
-    if !extra_env.iter().any(|(given, _)| *given == "PATH") {
-        let mut dirs = vec![safety_bin(dir)];
-        dirs.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        command.env("PATH", std::env::join_paths(dirs).expect("a PATH"));
-    }
-    command
-        .env("HOME", dir.join("home"))
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_CURRENT_DESKTOP", "Hyprland")
-        .env("XDG_SESSION_TYPE", "wayland")
-        .env("QT_QPA_PLATFORM", "wayland")
-        .envs(extra_env.iter().map(|(name, value)| (*name, *value)))
-        .stdin(Stdio::null());
-    command
-}
-
-/// Starts the QML shell with Quickshell (`$HYPERTK_RIG_QS`, else `qs` in `PATH`) in the rig's environment, with the
-/// same private layout as [`spawn_command`] gives the Rust shell (`HOME`, `XDG_CONFIG_HOME` under the test's
-/// directory, so no settings.json; the rig's bus as the system bus), plus what the QML shell's `tools/nested.sh`
-/// gives it (`XDG_CURRENT_DESKTOP=Hyprland`, `XDG_SESSION_TYPE=wayland`, `QT_QPA_PLATFORM=wayland`), the safety
-/// defaults and HyperDE's layer rules as the Rust shell gets them, and the extra variables given
-/// (`HYPER_SHELL_MODULES`, `HYPER_SHELL_INPUT`, ...); waits until every monitor shows each of
-/// `namespaces` (bounded by `timeout`).
-pub fn start_qml_shell(
-    dir: &Path,
-    extra_env: &[(&str, &str)],
-    namespaces: &[&str],
-    timeout: Duration,
-) -> RunningQml {
-    let qml = qml_dir();
-    assert!(
-        qml.join("shell.qml").is_file(),
-        "no QML shell in {} (set HYPERTK_QML_SHELL)",
-        qml.display()
-    );
-    hyperde_layer_rules();
-    std::fs::create_dir_all(dir.join("home")).expect("the home directory");
-    std::fs::create_dir_all(dir.join("config")).expect("the config home");
-    let log = dir.join("qml-shell.log");
-    let log_file = std::fs::File::create(&log).expect("the log file");
-    let mut command = qml_command(dir, &qml, extra_env);
-    command
-        .stdout(Stdio::from(log_file.try_clone().expect("the log file")))
-        .stderr(Stdio::from(log_file));
-    let child = command.spawn().expect("qs starts");
-    let mut shell = RunningQml {
-        child,
-        dir: dir.to_owned(),
-        log,
-    };
-    let outputs: Vec<String> = monitors()
-        .iter()
-        .filter_map(|monitor| {
-            monitor
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect();
-    let deadline = Instant::now() + timeout;
-    loop {
-        let shown = layers();
-        let up = outputs.iter().all(|output| {
-            namespaces.iter().all(|namespace| {
-                shown
-                    .iter()
-                    .any(|layer| &layer.output == output && layer.namespace == *namespace)
-            })
-        });
-        if up {
-            return shell;
-        }
-        if let Ok(Some(status)) = shell.child.try_wait() {
-            panic!(
-                "qs exited ({status}) before the shell showed:\n{}",
-                shell.log_text()
-            );
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "the QML shell did not show {namespaces:?} within {timeout:?}:\n{}",
-                shell.log_text()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// `hyper-shell ipc ARGS...` against the shell under test: (exit code, stdout).
+/// `hyper-shell ipc ARGS...` against the shell under test (the shell binary answers `ipc` without starting the
+/// compositor): (exit code, stdout).
 pub fn ipc(args: &[&str]) -> (i32, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_hyper-shell"))
         .arg("ipc")
         .args(args)
         .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| name == "XDG_RUNTIME_DIR" || name == "PATH"))
+        .envs(
+            passed_env()
+                .into_iter()
+                .filter(|(name, _)| name == "XDG_RUNTIME_DIR" || name == "PATH"),
+        )
         .stdin(Stdio::null())
         .output()
         .expect("hyper-shell ipc runs");
@@ -595,12 +1208,25 @@ pub fn ipc(args: &[&str]) -> (i32, String) {
     )
 }
 
-/// A program of the rig: `$<variable>`, else in `PATH`.
+/// A program of the rig: `$<variable>`, else in the running shell's rig's `PATH` (else the caller's).
 fn program(name: &str, variable: &str) -> PathBuf {
     if let Some(path) = std::env::var_os(variable).filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    let rig_path = CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .and_then(|current| {
+            current
+                .client_env
+                .iter()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, value)| value.clone())
+        });
+    let path = rig_path
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
@@ -708,45 +1334,51 @@ pub fn read_ppm(file: &Path) -> (u32, u32, Vec<u8>) {
     (width, height, rgba)
 }
 
-/// One mapped layer surface as `hyprctl layers -j` lists it.
+/// One element of the shell (a window's scene element) as the shell's `debug layers` listing gives it, in the shape
+/// of `hyperctl layers -j`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerInfo {
     pub output: String,
-    /// 0 background, 1 bottom, 2 top, 3 overlay.
+    /// The scene layer as a layer-shell level: 0 Desktop, 2 Panel, 3 Raised (over fullscreen windows) and Overlay.
     pub level: u32,
+    /// The window's name (`hyper-shell:frame`, `hyper-shell:wallpaper`, ...).
     pub namespace: String,
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// Whether the element is shown (a hidden window is listed at its last placement with `visible` false).
+    pub visible: bool,
 }
 
-/// `hyprctl ARGS` in the rig, parsed as JSON.
-fn hyprctl_json(args: &[&str]) -> Value {
-    let output = Command::new(program("hyprctl", "HYPERTK_RIG_HYPRCTL"))
-        .args(args)
-        .env_clear()
-        .envs(passed_env())
-        .stdin(Stdio::null())
-        .output()
-        .expect("hyprctl runs");
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "hyprctl {args:?} gave no JSON ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
-}
-
-/// The mapped layer surfaces (`hyprctl layers -j` in the rig).
+/// The shell's shown elements: [`all_layers`] without the hidden ones (what `hyperctl layers` listed of a shell made
+/// of layer surfaces, which a hidden window left).
 pub fn layers() -> Vec<LayerInfo> {
-    let json = hyprctl_json(&["layers", "-j"]);
-    let mut layers = Vec::new();
-    let Some(outputs) = json.as_object() else {
-        return layers;
-    };
+    all_layers()
+        .into_iter()
+        .filter(|layer| layer.visible)
+        .collect()
+}
+
+/// Every element of the shell, hidden ones included: `hyper-shell ipc debug layers` (JSON in the shape of `hyperctl
+/// layers -j`: outputs, each with `levels` of elements with `namespace`, `x`, `y`, `w`, `h` and `visible`). `hyperctl
+/// layers` cannot see the embedded shell's windows (they are scene elements, not layer surfaces), so the shell lists
+/// them itself. Panics when the shell has no such listing, never returns an empty list for it.
+pub fn all_layers() -> Vec<LayerInfo> {
+    let (code, text) = ipc(&["debug", "layers"]);
+    assert_eq!(
+        code, 0,
+        "the shell has no debug layers listing (`hyper-shell ipc debug layers` answered {code}: {text})"
+    );
+    let json: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!("the shell's debug layers listing is no JSON ({error}): {text}")
+    });
+    let outputs = json
+        .as_object()
+        .unwrap_or_else(|| panic!("the shell's debug layers listing is no object: {text}"));
     let int =
         |value: &Value, name: &str| value.get(name).and_then(Value::as_i64).unwrap_or(0) as i32;
+    let mut layers = Vec::new();
     for (output, monitor) in outputs {
         let Some(levels) = monitor.get("levels").and_then(Value::as_object) else {
             continue;
@@ -766,6 +1398,10 @@ pub fn layers() -> Vec<LayerInfo> {
                     y: int(surface, "y"),
                     w: int(surface, "w"),
                     h: int(surface, "h"),
+                    visible: surface
+                        .get("visible")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
                 });
             }
         }
@@ -773,15 +1409,15 @@ pub fn layers() -> Vec<LayerInfo> {
     layers
 }
 
-/// The monitors as `hyprctl monitors -j` lists them.
+/// The monitors as `hyperctl monitors -j` lists them.
 pub fn monitors() -> Vec<Value> {
-    hyprctl_json(&["monitors", "-j"])
+    hyperctl_json(&["monitors", "-j"])
         .as_array()
         .cloned()
         .unwrap_or_default()
 }
 
-/// The reserved area of a monitor (`hyprctl monitors -j`, `reserved`: left, top, right, bottom).
+/// The reserved area of a monitor (`hyperctl monitors -j`, `reserved`: left, top, right, bottom).
 pub fn reserved(output: &str) -> [i32; 4] {
     let monitor = monitors()
         .into_iter()
@@ -794,4 +1430,22 @@ pub fn reserved(output: &str) -> [i32; 4] {
         }
     }
     reserved
+}
+
+/// A command that runs in the running shell's rig: environment cleared but for the rig's client environment
+/// ([`passed_env`]), so that a helper program (`hypertk-pointer`, `hypertk-keyboard`, `hypertk-toplevel`, a client)
+/// reaches the shell's compositor and bus, never the caller's session.
+pub fn rig_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().envs(passed_env());
+    command
+}
+
+/// The running shell's Wayland socket as an absolute path (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` of the rig), for a
+/// client made in the test process (`AppOptions::wayland_display`), whose own environment is not the rig's.
+pub fn rig_wayland_display() -> String {
+    rig_runtime_dir()
+        .join(rig_text("WAYLAND_DISPLAY"))
+        .display()
+        .to_string()
 }

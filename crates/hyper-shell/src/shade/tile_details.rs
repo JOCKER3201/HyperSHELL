@@ -454,7 +454,7 @@ impl TileDetails {
         }));
         frame
             .radius
-            .bind(cloned!(profile => move || profile.dp(12.0) as f32));
+            .bind(cloned!(profile => move || profile.surface_radius(12.0) as f32));
         frame
             .color
             .bind(cloned!(theme => move || theme.surface_container_highest.get()));
@@ -812,16 +812,16 @@ impl TileDetails {
             body.height.bind(move || row_height.get() as f32);
         }
         // Android's details list: rounded groups; the first and last rows rounder.
-        let top = if index == 0 { 20.0 } else { 4.0 };
-        let bottom = if index + 1 == count { 20.0 } else { 4.0 };
+        let top = index == 0;
+        let bottom = index + 1 == count;
         body.top_left_radius
-            .bind(cloned!(profile => move || profile.dp(top) as f32));
+            .bind(cloned!(profile => move || profile.group_radius(top) as f32));
         body.top_right_radius
-            .bind(cloned!(profile => move || profile.dp(top) as f32));
+            .bind(cloned!(profile => move || profile.group_radius(top) as f32));
         body.bottom_left_radius
-            .bind(cloned!(profile => move || profile.dp(bottom) as f32));
+            .bind(cloned!(profile => move || profile.group_radius(bottom) as f32));
         body.bottom_right_radius
-            .bind(cloned!(profile => move || profile.dp(bottom) as f32));
+            .bind(cloned!(profile => move || profile.group_radius(bottom) as f32));
         body.color.bind(cloned!(theme => move || {
             if connected {
                 theme.primary_container.get()
@@ -873,7 +873,7 @@ impl TileDetails {
         body.add_child(&ring);
         ring.anchors().fill(Some(&body));
         ring.radius
-            .bind(cloned!(profile => move || profile.dp(8.0) as f32));
+            .bind(cloned!(profile => move || profile.surface_radius(8.0) as f32));
         ring.color.set(Color::TRANSPARENT);
         ring.border_width
             .bind(cloned!(profile => move || profile.dp(2.0) as f32));

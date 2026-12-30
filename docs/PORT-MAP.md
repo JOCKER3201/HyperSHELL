@@ -26,7 +26,8 @@ tests JS modules only**, so all 632 tests move with the logic, before any UI
 exists (phase P0).
 
 New in the Rust shell: the wallpaper and screensaver videos with all of
-mpvbackground's behaviour (phase P5).
+mpvbackground's behaviour (phase P5), and HyperDE's settings (`hyper-settings`,
+`docs/SETTINGS.md`), an application of its own that the shell opens or raises.
 
 ## 2. The Rust workspace
 
@@ -35,9 +36,11 @@ A cargo workspace, Apache-2.0, version 0.0.1:
 | path | contents |
 |---|---|
 | `crates/hyper-shell-logic` | the JS modules, 1:1, as plain Rust with their tests; no HyperTK dependency |
-| `crates/hyper-shell` | the binary: the QML modules on HyperTK |
+| `crates/hyper-shell` | the shell: the QML modules on HyperTK, as a library and the one binary `hyper-shell`, which is HyperWM with the shell inside (P7, `docs/SHELL-P7.md` section 4): it runs on HyperTK's embedded backend, and is the only crate that links `hyperwm-compositor` |
 | `crates/hyper-shell/shaders` | the GLSL shaders, unchanged |
-| `data/` | the GSettings schema (`org.hyperde.shell.gschema.xml`), the PAM service file, the desktop entry, the fonts with their licenses |
+| `crates/hyper-settings` | HyperDE's settings application (`docs/SETTINGS.md`): the `hyper-settings` binary is the application itself (its own window and services, a Wayland client of HyperWM); the shell opens or raises it through its IPC target `settings` (`crates/hyper-shell/src/settings_app.rs`) and the quick settings' Settings button. The crate's library gives the shell the dispatcher list, the session's housekeeping and the colour helpers of the GTK bridge. No QML counterpart: the look is DankMaterialShell's settings (MIT, origin headers in each ported file) |
+| `crates/hyper-dialog`, `crates/hyper-screenshot` | the shell's dialog and screenshot programs |
+| `data/` | the packaged defaults of `hyper-shell.lua` (`data/defaults/`), the PAM service file, the desktop entry, the fonts with their licenses |
 | `xtask` | `license-check`, `check-glibc`, `rig` (the nested test compositor, replacing `tools/nested.sh`), `dist` |
 
 Naming: a file keeps its name in snake case and its directory, without
@@ -87,10 +90,10 @@ them in its API contract, and this table follows):
 | `Singleton` | a struct reached through the shell's context, created once |
 | `ShellScreen` | HyperTK's screen |
 | `Process`, `StdioCollector`, `SplitParser`, `Quickshell.execDetached` | `hypertk-svc-desktop` processes; the command lines the QML runs stay until a native service replaces them (below) |
-| `FileView` + `JsonAdapter` (`Settings`) | dconf: the `org.hyperde.shell` schema (section 5) |
+| `FileView` + `JsonAdapter` (`Settings`) | `hyper-shell.lua` and the shell's state file, through hypertk-luaconf (section 5) |
 | `IpcHandler { target; function f() }` | HyperTK IPC registration; `qs ipc call T F` → `hyper-shell ipc T F` |
-| `Hyprland.*` (dispatch, monitors, workspaces, toplevels, events) | `hypertk-svc-hyprland` |
-| `ToplevelManager`, `ScreencopyView` | `hypertk-svc-wayland` toplevels and thumbnails |
+| `Hyprland.*` (dispatch, monitors, workspaces, toplevels, events) | inside HyperWM: `hypertk_svc_embed::Compositor` (docs/SHELL-P7.md sections 7.1 and 7.2); `hypertk-svc-hyperwm` is the IPC client of hyper-settings, hyper-screenshot and hyper-dialog, as in the original port |
+| `ToplevelManager`, `ScreencopyView` | inside HyperWM: the embedded toplevels service (docs/SHELL-P7.md section 7.2); `hypertk-svc-wayland` toplevels and thumbnails are the record of the original port |
 | `Pipewire`, `UPower`, `Mpris`, `SystemTray`, `NotificationServer`, `Bluetooth`, `Networking`, `PamContext`, `IdleInhibitor`, `InputMethod`, `VirtualKeyboard`, `AccessibleFocus`, `DesktopEntries`, `Quickshell.iconPath` | the HyperTK services of the same purpose |
 | `Qt.resolvedUrl`, `Quickshell.shellDir` | paths under the installed data directory |
 | `Quickshell.env("X")` | `std::env::var_os("X")`, read where the QML reads it |
@@ -99,8 +102,8 @@ them in its API contract, and this table follows):
 Command line programs that the QML runs get native replacements where a
 HyperTK service exists (nmcli → NetworkManager over D-Bus, rfkill →
 `/dev/rfkill`, brightnessctl → logind `SetBrightness`, `dbus-send`/`busctl` →
-`zbus`, `hyprctl -j` → the IPC socket, `hyprctl eval` of the screen shader →
-the CTM protocol or the IPC, wlsunset → gamma or CTM control, `dms screenshot`
+`zbus`, `hyprctl -j` → the embedded services inside HyperWM (HyperWM's IPC socket only for the Wayland clients), `hyprctl eval` of the screen shader →
+the embedded `Host::set_ctm` (HyperWM has no runtime screen shader), wlsunset → gamma or CTM control, `dms screenshot`
 and `dms color pick` → HyperTK screen capture, `df` → `statvfs`). Programs
 without a protocol replacement stay programs: `tailscale`, CUPS's `lpstat`,
 `cupsenable`, `cupsdisable`, `cancel` (until an IPP client exists),
@@ -114,79 +117,87 @@ D-Bus service or the device is not there, as today.
 | phase | what | needs from HyperTK | parallel with |
 |---|---|---|---|
 | P0 | all 61 JS files with their 632 tests (`hyper-shell-logic`), `xtask` license gate and glibc check | nothing | HyperTK batch 1 |
-| P1 | the shell's skeleton: `shell.qml`, `ScreenShell.qml`, the Core singletons of layout, settings and theme (the set is decided in `docs/SHELL.md` section 1), `Widgets`, Frame, Panel (without the tray), Wallpaper (image and shader), Dock, Debug | batch 2 (toolkit, windows, screens, xkb, anim, images, icons, colours, Hyprland IPC, applications) | HyperTK batch 3 |
+| P1 | the shell's skeleton: `shell.qml`, `ScreenShell.qml`, the Core singletons of layout, settings and theme (the set is decided in `docs/SHELL.md` section 1), `Widgets`, Frame, Panel (without the tray), Wallpaper (image and shader), Dock, Debug | batch 2 (toolkit, windows, screens, xkb, anim, images, icons, colours, HyperWM IPC, applications) | HyperTK batch 3 |
 | P2 | Notifications, Shade with quick settings and all tiles and their Core backends, the panel's tray, Osd, PowerMenu | batch 3 (Wayland services, logind, UPower, notifications, tray, MPRIS, hardware), batch 4 (NetworkManager, BlueZ, PipeWire, polkit) | HyperTK batch 4 |
 | P3 | AppDrawer, Home (drag and drop, folders), Recents with thumbnails, Navigation | batch 3 (toplevels, thumbnails) | |
 | P4 | Lock (PAM, session lock), Keyboard (input method, virtual keyboard, AT-SPI) | batch 6 (PAM, input method) | |
 | P5 | the wallpaper and screensaver videos (mpvbackground) | batch 7 (`hypertk-video`) | |
-| P6 | parity in the rig against the QML shell: the same scenes on the same outputs, screenshots side by side; IPC and the dev hooks | everything | |
-| P7 | the shell inside HyperWM: the `hyper-shell` binary links `hyperwm-compositor` and runs on HyperTK's embedded backend; lock, idle policy, keyboard, the video wallpaper, gestures, rotation and tablet mode move onto it | the embedded backend (`hyperwm-embed`), the gesture crate | |
+| P6 | parity in the rig against the QML original: the same scenes on the same outputs, screenshots side by side; IPC and the dev hooks (done; the comparison tooling is removed, its decisions are in `docs/SHELL.md` section 19) | everything | |
+| P7 | the shell inside HyperWM (built in fleet 4, `docs/SHELL-P7.md`, and made the only shell in fleet 5): the `hyper-shell` binary links `hyperwm-compositor` and calls `hyperwm_compositor::main::main(args, Some(shell_factory))`, and the variant that ran as a Wayland client is removed (the earlier separate embedded crate is gone; its `main.rs` and `loop_driver.rs` live in crate `hyper-shell`). `hyper-settings`, `hyper-screenshot` and `hyper-dialog` never compile the compositor. On HyperTK's embedded backend: registration and restart with the lock held, the in-process services in place of HyperWM's IPC, lock, idle policy (host idle and inhibitors, display power), on-screen keyboard (text input in process), the still and video wallpaper as a Desktop element (HDR as an external image), gestures from the compositor, rotation and tablet mode, the screen profile and shell overlays, HyperWM's overview and home events, the `hyper-shell` dispatcher with Settings' pickers, ScreenShield and EndSessionDialog over D-Bus with HyperDE | the embedded backend and its services (`hyperwm-embed` 1.6, `hypertk-svc-embed`), the fake host (`hypertk-fake-host`), hyperwm-vulkan | |
 
 HyperDE is split the way GNOME is (HyperTK `docs/ARCHITECTURE.md` section 2):
 the shell and HyperWM run in one process, HyperDE only manages the session,
-and HyperTK holds the input stack and gesture recognition. P4 to P6 are ported
-on HyperTK's client backend, so that the QML shell stays comparable in the
-rig; whatever they touch in the compositor (the session lock, the idle source
+and HyperTK holds the input stack and gesture recognition. P4 to P6 were ported
+first on HyperTK's client backend, so that the QML original stayed comparable in
+the rig (the client backend is no longer the shell's); whatever they touch in the compositor (the session lock, the idle source
 and display power, the keyboard's text output, the wallpaper's surface and
 video frames, gesture input) sits behind interfaces without Wayland types, so
 that P7 adds only the embedded side. Two pieces have no QML counterpart: the
 shell's own idle policy (dimming, the screensaver, locking, display power,
-suspend; the QML shell only inhibits idle and answers an outside idle daemon
-through logind) and the gestures from HyperTK's gesture crate.
+suspend; the QML original only inhibits idle and answers an outside idle daemon
+through logind) and the gestures from HyperTK's gesture crate. Home departs from
+the QML on purpose (the owner's decision of 2026-12-28, HyperWM's
+`docs/HOME.md`): home is HyperWM's own, the windows stay in place, invisible and
+not accepting input, and the home screen is no longer raised over them; the
+shell follows HyperWM's state (the shell's earlier own home driver, with its
+state machine in hyper-shell-logic, is removed; docs/SHELL.md section 36).
 
 Each phase ports its modules completely, with the IPC functions and dev hooks
 they have in QML (`HYPER_SHELL_DEV`, `HYPER_SHELL_DEV_DRYRUN`,
 `HYPER_SHELL_MODULES`, `HYPER_SHELL_DISPLAYS`, `HYPER_SHELL_INPUT`, ...), so
-that the rig can drive both shells the same way.
+that the rig can drive the shell through them.
 
-## 5. Settings in dconf
+## 5. Settings in Lua files
 
-`Core/Settings.qml` keeps 21 values in `settings.json`. In the Rust shell they
-are keys of the schema `org.hyperde.shell` (path `/org/hyperde/shell/`);
-`hypertk-dconf`'s migration tool moves an existing `settings.json` once.
-Proposal; **decided in P1 in `docs/SHELL.md` section 11** (the schema, the
-defaults, `pinned-apps` kept as a key, the migration's mapping):
+`Core/Settings.qml` keeps 21 values in `settings.json`. In the Rust shell they are keys of `hyper-shell.lua`, the shell's
+layered Lua settings file, or of its machine-written state file (`$XDG_STATE_HOME/HyperDE/hyper-shell-state.lua`) when
+they are runtime state (the dock, the home screen, the toggles). Both are described by hyper-shell-logic's
+`catalogue` module, which names every key with its type, built-in default and storage; `docs/SHELL.md` section 11 has the
+table, the files and the rules. The QML original's `settings.json` is not migrated (a one-time migration tool existed
+and is removed). The first build kept them in a GSettings schema `org.hyperde.shell` in dconf (its keys had dashes:
+`dark-mode`; the Lua keys have underscores: `dark_mode`) and fleet 5 moved them to Lua files; the user's dconf values
+are not migrated, the settings live only in the files (docs/SHELL.md section 11). Proposal at P1; **decided in P1
+in `docs/SHELL.md`
+section 11** (the keys, the defaults, `pinned-apps` kept as a key):
 
 | settings.json | key | type |
 |---|---|---|
-| `wallpaper` | `wallpaper` | `s` |
-| `drawWallpaper` | `draw-wallpaper` | `b` |
-| `seedColor` | `seed-color` | `s` |
-| `darkMode` | `dark-mode` | `b` |
-| `colorScheme` | `color-scheme` | enum (`tonal-spot`, `expressive`, `vibrant`, ...) |
-| `pinnedApps` | (migration input only) | |
-| `homeItems` | `home-items` | `s` (the versioned JSON model of `homeItems.js`) |
-| `dockDefaultsApplied` | `dock-defaults-applied` | `b` |
-| `displaySize` | `display-size` | `d` |
-| `frameScale` | `frame-scale` | `d` |
-| `displays` | `displays` | `a{sa{sv}}` (per output: `diagonal`) |
-| `appsLaunched` | `apps-launched` | `a{sx}` |
-| `doNotDisturb` | `do-not-disturb` | `b` |
-| `keyboardPositions` | `keyboard-positions` | `a{s(dd)}` |
-| `quickSettings` | `quick-settings` | `s` (the versioned JSON layout) |
-| `nightLight` | `night-light`, `night-light-temperature`, `night-light-schedule`, `night-light-start`, `night-light-end` | `b`, `u`, enum, `s`, `s` |
-| `screenEffects` | `invert-colors`, `color-correction`, `last-color-correction`, `extra-dim`, `extra-dim-intensity` | `b`, enum, enum, `b`, `d` |
-| `keepAwake` | `keep-awake`, `keep-awake-until` | `b`, `x` |
-| `recentColors` | `recent-colors` | `as` |
-| `screenRecord` | `screen-record-audio` | enum |
-| `diskUsage` | `disk-usage-mount` | `s` |
+| `wallpaper` | `wallpaper` | string |
+| `drawWallpaper` | `draw_wallpaper` | boolean |
+| `seedColor` | `seed_color` | string |
+| `darkMode` | `dark_mode` | boolean |
+| `colorScheme` | `color_scheme` | choice (`scheme-tonal-spot`, `scheme-expressive`, `scheme-vibrant`, ...) |
+| `pinnedApps` | `pinned_apps` (kept as a key: DockDefaults writes it, HomeItems takes it over) | list of strings |
+| `homeItems` | `home_items` | string (the versioned JSON model of `homeItems.js`) |
+| `dockDefaultsApplied` | `dock_defaults_applied` | boolean |
+| `displaySize` | `display_size` | number |
+| `frameScale` | `frame_scale` | number |
+| `displays` | `displays` | per output a table (`diagonal`) |
+| `appsLaunched` | `apps_launched` | per id an integer |
+| `doNotDisturb` | `do_not_disturb` | boolean |
+| `keyboardPositions` | `keyboard_positions` | per output a pair of numbers |
+| `quickSettings` | `quick_settings` | string (the versioned JSON layout) |
+| `nightLight` | `night_light`, `night_light_temperature`, `night_light_schedule`, `night_light_start`, `night_light_end` | boolean, integer, choice, string, string |
+| `screenEffects` | `invert_colors`, `color_correction`, `last_color_correction`, `extra_dim`, `extra_dim_intensity` | boolean, choice, choice, boolean, number |
+| `keepAwake` | `keep_awake`, `keep_awake_until` | boolean, integer |
+| `recentColors` | `recent_colors` | list of strings |
+| `screenRecord` | `screen_record_audio` | choice |
+| `diskUsage` | `disk_usage_mount` | string |
 
-P5's schemas are decided in docs/SHELL-P5.md section 5: three child schemas
-of `org.hyperde.shell` in the same file, `org.hyperde.shell.screensaver` and
-`org.hyperde.shell.wallpaper-video` (mpvbackground's settings: enabled,
-video, HDR mode, peak brightness, tone mapping, dynamic peak detection,
-screens, manual control, fullscreen hold-back, gamepad activity) and
-`org.hyperde.shell.idle` (the idle policy's stages with their timeouts on AC
-and on battery, which takes mpvbackground's idle minutes as the
-screensaver's timeout), with the enums `HdrMode`, `ToneMapping` and
-`SuspendAction`; P4 added `keyboard-modes` to `org.hyperde.shell`.
+P5's keys are decided in docs/SHELL-P5.md section 5: three sections of the same file, `screensaver` and `wallpaper_video`
+(mpvbackground's settings: enabled, video, HDR mode, peak brightness, tone mapping, dynamic peak detection, screens,
+manual control, fullscreen hold-back, gamepad activity) and `idle` (the idle policy's stages with their timeouts on AC and
+on battery, which takes mpvbackground's idle minutes as the screensaver's timeout); P4 added `keyboard_modes`. The
+settings application also shows the settings of GNOME origin that GTK applications read (appearance, accessibility,
+sound, privacy, mouse, clock, region, notifications, proxy): they are keys of `hyper-shell.lua` as well, and the shell's
+bridge writes them to dconf for GTK (docs/SETTINGS.md 7.6).
 
 ## 6. Modules
 
 | module | QML | JS | tests | phase | from HyperTK |
 |---|---:|---:|---:|---|---|
 | root (`shell.qml`, `ScreenShell.qml`) | 104 | | | P1 | screens, windows |
-| Core (layout, settings, theme, state) | 1,153 | 535 | 51 | P1 | dconf, colours, Hyprland IPC, toplevels, screens |
+| Core (layout, settings, theme, state) | 1,153 | 535 | 51 | P1 | Lua settings files, colours, HyperWM IPC, toplevels, screens |
 | Core (quick settings backends) | 1,681 | 1,261 | 81 | P2 | NetworkManager, rfkill, CTM/gamma, capture, processes, hardware |
 | Core (home, drag, folders, keyboard state) | 1,236 | 1,757 | 111 | P3, P4 | input, drag and drop |
 | Widgets | 1,538 | | | P1 | elements, icons |
@@ -243,7 +254,7 @@ the later estimates are corrected with it:
 | `Core/Fonts.qml` | 23 | `crates/hyper-shell/src/core/fonts.rs` |
 | `Core/HomeItems.qml` | 315 | `crates/hyper-shell/src/core/home_items.rs` |
 | `Core/Hotspot.qml` | 277 | `crates/hyper-shell/src/core/hotspot.rs` |
-| `Core/HyprlandDecoration.qml` | 90 | `crates/hyper-shell/src/core/hyprland_decoration.rs` |
+| `Core/HyprlandDecoration.qml` | 90 | `crates/hyper-shell/src/core/window_decoration.rs` (reads `Host::option` and follows `Event::ConfigReloaded`, contract 1.6) |
 | `Core/Inputs.qml` | 77 | `crates/hyper-shell/src/core/inputs.rs` |
 | `Core/KeepAwake.qml` | 91 | `crates/hyper-shell/src/core/keep_awake.rs` |
 | `Core/KeyboardState.qml` | 131 | `crates/hyper-shell/src/core/keyboard_state.rs` |
@@ -258,13 +269,13 @@ the later estimates are corrected with it:
 | `Core/ScreenProfile.qml` | 112 | `crates/hyper-shell/src/core/screen_profile.rs` |
 | `Core/ScreenRecorder.qml` | 183 | `crates/hyper-shell/src/core/screen_recorder.rs` |
 | `Core/Settings.qml` | 115 | `crates/hyper-shell/src/core/settings.rs` |
-| `Core/ShellState.qml` | 477 | `crates/hyper-shell/src/core/shell_state.rs` |
+| `Core/ShellState.qml` | 477 | `crates/hyper-shell/src/core/shell_state.rs` (home is HyperWM's own and raises nothing over the windows, docs/SHELL.md section 36; the reveal over a fullscreen window raises the frame) |
 | `Core/TailscaleState.qml` | 169 | `crates/hyper-shell/src/core/tailscale_state.rs` |
 | `Core/Theme.qml` | 114 | `crates/hyper-shell/src/core/theme.rs` |
 | `Core/Torch.qml` | 59 | `crates/hyper-shell/src/core/torch.rs` |
 | `Core/Version.qml` | 7 | `crates/hyper-shell/src/core/version.rs` |
 | `Core/VpnConnections.qml` | 137 | `crates/hyper-shell/src/core/vpn_connections.rs` |
-| `Core/WorkspaceRules.qml` | 63 | `crates/hyper-shell/src/core/workspace_rules.rs` |
+| `Core/WorkspaceRules.qml` | 63 | `crates/hyper-shell/src/core/workspace_rules.rs` (reads `Host::workspace_rules`, contract 1.6) |
 | `Core/js/allAppsFolders.js` | 91 | `crates/hyper-shell-logic/src/core/all_apps_folders.rs` |
 | `Core/js/audioDevices.js` | 97 | `crates/hyper-shell-logic/src/core/audio_devices.rs` |
 | `Core/js/baseline.js` | 55 | `crates/hyper-shell-logic/src/core/baseline.rs` |
@@ -278,7 +289,7 @@ the later estimates are corrected with it:
 | `Core/js/folderPreview.js` | 105 | `crates/hyper-shell-logic/src/core/folder_preview.rs` |
 | `Core/js/homeGrid.js` | 285 | `crates/hyper-shell-logic/src/core/home_grid.rs` |
 | `Core/js/homeItems.js` | 473 | `crates/hyper-shell-logic/src/core/home_items.rs` |
-| `Core/js/hyprlandDecoration.js` | 39 | `crates/hyper-shell-logic/src/core/hyprland_decoration.rs` |
+| `Core/js/hyprlandDecoration.js` | 39 | `crates/hyper-shell-logic/src/core/window_decoration.rs` |
 | `Core/js/launchOrder.js` | 72 | `crates/hyper-shell-logic/src/core/launch_order.rs` |
 | `Core/js/lpstatOutput.js` | 134 | `crates/hyper-shell-logic/src/core/lpstat_output.rs` |
 | `Core/js/nightLight.js` | 110 | `crates/hyper-shell-logic/src/core/night_light.rs` |
@@ -306,7 +317,7 @@ the later estimates are corrected with it:
 | `Modules/AppDrawer/DrawerWindow.qml` | 84 | `crates/hyper-shell/src/app_drawer/drawer_window.rs` |
 | `Modules/AppDrawer/ScrollThumb.qml` | 95 | `crates/hyper-shell/src/app_drawer/scroll_thumb.rs` |
 | `Modules/AppDrawer/SearchField.qml` | 140 | `crates/hyper-shell/src/app_drawer/search_field.rs` |
-| `Modules/AppDrawer/allAppsLayout.js` | 193 | `crates/hyper-shell-logic/src/app_drawer/all_apps_layout.rs` |
+| `Modules/AppDrawer/allAppsLayout.js` | 193 | `crates/hyper-shell-logic/src/app_drawer/all_apps_layout.rs` (departs from the original: the icon grid is `min(available width, output height x 16 / 9)` wide and centred, the whole width when `height x 16 / 9` is not smaller; SHELL.md section 19, SHELL-P3.md section 7) |
 | `Modules/AppDrawer/appsModel.js` | 168 | `crates/hyper-shell-logic/src/app_drawer/apps_model.rs` |
 
 ### Modules/Debug (1 files, 48 lines)
@@ -332,7 +343,7 @@ the later estimates are corrected with it:
 | `Modules/Frame/EdgeExclusion.qml` | 27 | `crates/hyper-shell/src/frame/edge_exclusion.rs` |
 | `Modules/Frame/EdgePull.qml` | 69 | `crates/hyper-shell/src/frame/edge_pull.rs` (fleet 3, docs/NEXT-PORT.md) |
 | `Modules/Frame/FrameWindow.qml` | 191 | `crates/hyper-shell/src/frame/frame_window.rs` |
-| `Modules/Frame/SmallScreenLayout.qml` | 56 | `crates/hyper-shell/src/frame/small_screen_layout.rs` (fleet 3, docs/NEXT-PORT.md) |
+| `Modules/Frame/SmallScreenLayout.qml` | 56 | `crates/hyper-shell/src/frame/small_screen_layout.rs` (fleet 3, docs/NEXT-PORT.md; on a phone-sized output it sets `OutputOverrides` through `Host::set_output_overrides`, contract 1.6, docs/SHELL-P7.md section 6) |
 
 ### Modules/Home (10 files, 2363 lines)
 
@@ -398,6 +409,8 @@ the later estimates are corrected with it:
 
 ### Modules/Navigation (4 files, 800 lines)
 
+Removed from the shell in fleet 5: HyperWM's navigation does this work (`docs/SHELL-P3.md` section 10). The table stays as the record of the port.
+
 | source | lines | Rust |
 |---|---:|---|
 | `Modules/Navigation/Navigation.qml` | 350 | `crates/hyper-shell/src/navigation/navigation.rs` |
@@ -441,7 +454,7 @@ the later estimates are corrected with it:
 
 | source | lines | Rust |
 |---|---:|---|
-| `Modules/Panel/Panel.qml` | 208 | `crates/hyper-shell/src/panel/panel.rs` |
+| `Modules/Panel/Panel.qml` | 208 | `crates/hyper-shell/src/panel/panel.rs` (the clock first at the start inset as in the original, then, on outputs larger than 10 inches or of unknown size, the date, then the notification icons; the owner's decision of 2026-12-30, SHELL.md section 19) |
 | `Modules/Panel/PanelTray.qml` | 47 | `crates/hyper-shell/src/panel/panel_tray.rs` |
 
 ### Modules/PowerMenu (4 files, 579 lines)
@@ -454,6 +467,8 @@ the later estimates are corrected with it:
 | `Modules/PowerMenu/powerMenuModel.js` | 134 | `crates/hyper-shell-logic/src/power_menu/power_menu_model.rs` |
 
 ### Modules/Recents (8 files, 3296 lines)
+
+Removed from the shell in fleet 5: HyperWM's overview does this work (`docs/SHELL-P3.md` section 9). The table stays as the record of the port.
 
 | source | lines | Rust |
 |---|---:|---|
@@ -488,7 +503,7 @@ the later estimates are corrected with it:
 | `Modules/Shade/Shade.qml` | 408 | `crates/hyper-shell/src/shade/shade.rs` |
 | `Modules/Shade/ShadeControl.qml` | 52 | `crates/hyper-shell/src/shade/shade_control.rs` |
 | `Modules/Shade/ShadeScreen.qml` | 851 | `crates/hyper-shell/src/shade/shade_screen.rs` |
-| `Modules/Shade/ShadeToolbar.qml` | 210 | `crates/hyper-shell/src/shade/shade_toolbar.rs` |
+| `Modules/Shade/ShadeToolbar.qml` | 210 | `crates/hyper-shell/src/shade/shade_toolbar.rs` (plus the Settings button, which the QML original has not: `docs/SETTINGS.md` section 3.3) |
 | `Modules/Shade/TileDetails.qml` | 399 | `crates/hyper-shell/src/shade/tile_details.rs` |
 | `Modules/Shade/Tiles/AirplaneTile.qml` | 23 | `crates/hyper-shell/src/shade/tiles/airplane_tile.rs` |
 | `Modules/Shade/Tiles/AudioDeviceDetails.qml` | 251 | `crates/hyper-shell/src/shade/tiles/audio_device_details.rs` |
@@ -615,7 +630,7 @@ Every test file, the JS it imports and where its tests go (`logic::` = `hyper-sh
 | `tst_home_desktop.qml` | 15 | 183 | `Modules/Home/homeDesktop.js`, `Core/js/homeGrid.js`, `Core/js/uninstall.js` | `logic::core::home_grid`, `logic::core::uninstall`, `logic::home::home_desktop` |
 | `tst_home_grid.qml` | 13 | 135 | `Core/js/homeGrid.js` | `logic::core::home_grid` |
 | `tst_home_items.qml` | 27 | 316 | `Core/js/homeItems.js` | `logic::core::home_items` |
-| `tst_hyprland_decoration.qml` | 3 | 38 | `Core/js/hyprlandDecoration.js` | `logic::core::hyprland_decoration` |
+| `tst_hyprland_decoration.qml` | 3 | 38 | `Core/js/hyprlandDecoration.js` | `logic::core::window_decoration` |
 | `tst_keyboard_content_type.qml` | 5 | 63 | `Modules/Keyboard/contentType.js` | `logic::keyboard::content_type` |
 | `tst_keyboard_desktop.qml` | 12 | 197 | `Modules/Keyboard/desktopLayout.js`, `Modules/Keyboard/desktopKeys.js`, `Modules/Keyboard/keyboardSize.js` | `logic::keyboard::desktop_layout`, `logic::keyboard::desktop_keys`, `logic::keyboard::keyboard_size` (P4, docs/SHELL-P4.md section 13) |
 | `tst_keyboard_floating.qml` | 4 | 36 | `Modules/Keyboard/floating.js` | `logic::keyboard::floating` |

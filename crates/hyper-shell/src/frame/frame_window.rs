@@ -11,31 +11,32 @@
 // private function, so that the tests build it headless; the layer and the input region are computed by `frame_layer`
 // and `input_region`. The dock's `transform: Translate` is the item's `transform`.
 //
-// PORT: `WlrLayershell.layer` comes from `raise::frame_layer(up, covered)` (`frame_layer`). The remake on first cover
-// (`remapping`, a 0 ms `Timer`) binds `Window::visible` to `!remapping`: HyperTK destroys the surface and makes it anew,
-// right in the Bottom layer. HyperTK's `LayerWindow` commits a change of its props with its next frame too, so under a
-// fullscreen window the frame waits in the Bottom layer as the QML does, where it keeps getting frame events.
+// PORT: `WlrLayershell.layer` comes from `raise::frame_layer(up, covered)` (`frame_layer`), and while the shell is up
+// the window is raised (`LayerProps::raised`: HyperWM's Raised scene layer, over every window, fullscreen ones too), so
+// all apps and the shade bring the frame over a fullscreen window. When a fullscreen window covers the screen, the
+// frame moves into the Bottom layer (the Desktop scene layer, under that window), where it waits as the QML does. The
+// QML's remake on first cover (`remapTimer`) is not ported: HyperTK's embedded backend places the element again in its
+// new scene layer when `LayerProps::layer` changes, so no remake is needed.
 // PORT: the face (the band, the panel and the dock) scales about its centre (`TransformOrigin::Center`); the return
-// fade's `NumberAnimation` is a `PropertyAnimation` on the window's frame clock. `NavigationPull` is a handler on the
-// content item (Modules/Navigation/NavigationPull.qml's item over the bottom band, docs/NEXT-PORT.md section 3.5), so
-// it stays outside the face that scales. The side band's `TouchDragHandler` reads the dock's swipe slop through
+// fade's `NumberAnimation` is a `PropertyAnimation` on the window's frame clock. The QML's navigation pull over the
+// bottom band has no item here: inside HyperWM a swipe from the bottom edge is the compositor's gesture (its home and
+// overview). The dock's home and overview buttons call HyperWM's dispatchers (`embedded::host_calls`); headless there
+// is no compositor and they do nothing but log. The side band's `TouchDragHandler` reads the dock's swipe slop through
 // `Dock::swipe_slop`.
 //
 // Owner: shell-surfaces; next-frame-dock in fleet 3 (docs/NEXT-PORT.md).
 
 use std::rc::Rc;
 
-use std::time::Duration;
-
 use hyper_shell_logic::core::profile::{self, DrawerGeometry, Edge};
 use hyper_shell_logic::core::raise::{self, FrameLayer};
 use hyper_shell_logic::geometry::Rect;
-use hyper_shell_logic::navigation::gesture;
 use hypertk::anim::Easing;
 use hypertk::core::geom::{Color, Size, Transform};
+use hypertk::embedded::services::Compositor;
 use hypertk::{
     Anchors, Anim, Animation, Item, KeyboardInteractivity, Layer, LayerWindow, LayerWindowOptions,
-    Memo, Prop, PropertyAnimation, ShaderEffect, Subscription, Timer, TransformOrigin,
+    Memo, Prop, PropertyAnimation, Rectangle, ShaderEffect, Subscription, TransformOrigin,
     UniformValue,
 };
 
@@ -46,7 +47,7 @@ use crate::core::screen_profile::ScreenProfile;
 use crate::core::shell_state::{DrawerMetrics, PlayedPointer, PointerPhase};
 use crate::core::theme::Theme;
 use crate::dock::dock::Dock;
-use crate::navigation::navigation_pull::NavigationPull;
+use crate::keyboard::keyboard_window::{HANDLE_HEIGHT_DP, HANDLE_WIDTH_DP, HANDLE_WIDTH_LARGE_DP};
 use crate::panel::panel::Panel;
 use crate::shaders;
 use crate::widgets::keep_touch::KeepTouch;
@@ -63,12 +64,12 @@ pub const NAMESPACE: &str = "hyper-shell:frame";
 /// and, while the gesture handle shows, the handle's band at the bottom (`ScreenProfile::bottom_band`), so that the
 /// handle has its place below the windows.
 ///
-/// While the shell is over the windows (`ShellState.raised`: home, or a fullscreen window with all apps or the shade
-/// out), the frame goes over the desktop, into the overlay layer. A window in Hyprland's fullscreen mode is drawn over
-/// the frame: while one covers the screen and the shell is not up, the frame waits under it in the Bottom layer
-/// (`raise::frame_layer`). Coming up, over windows fullscreen or not, the frame grows from the screen's middle as it
-/// becomes opaque with the desktop, and goes back the same way; over windows that are not fullscreen it then fades in
-/// again in its place over them.
+/// While the shell is over the windows (`ShellState.desktopRaised`: a fullscreen window with all apps or the shade
+/// out), the frame is raised over every window (`LayerProps::raised`, HyperWM's Raised scene layer). A window in
+/// HyperWM's fullscreen mode is drawn over the frame otherwise: while one covers the screen and the shell is not up,
+/// the frame waits under it in the Bottom layer (`raise::frame_layer`). Coming up, over windows fullscreen or not, the
+/// frame grows from the screen's middle as it becomes opaque, and goes back the same way; over windows that are not
+/// fullscreen it then fades in again in its place over them.
 ///
 /// The on-screen keyboard in the frame is part of the bottom band, lying over the handle's band with the gesture area
 /// under its keys (`ScreenProfile::bottom_inset`): the cutout ends on its top edge, and a dock at the bottom gives way
@@ -112,7 +113,7 @@ pub struct FrameWindow {
     /// The dock, on its strip or wherever all apps has taken it.
     pub dock: Rc<Dock>,
     /// `up`: `ShellState.desktopRaised[screenName]`, the shell over the windows (from the start of its way up to the
-    /// end of its way down).
+    /// end of its way down); the window's `LayerProps::raised` follows it.
     pub up: Memo<bool>,
     /// `raiseProgress`: `ShellState.raiseProgress[screenName] ?? 0`.
     pub raise_progress: Memo<f64>,
@@ -123,8 +124,6 @@ pub struct FrameWindow {
     /// `returnFade`: over windows that are not fullscreen, the frame's fade back in once the shell has gone back (1 at
     /// rest).
     pub return_fade: Prop<f64>,
-    /// `remapping`: a fullscreen window has just covered the screen; the surface is made anew in the Bottom layer.
-    pub remapping: Prop<bool>,
     content: FrameContent,
 }
 
@@ -150,6 +149,10 @@ struct FrameContent {
     carries_icon: Memo<bool>,
     /// The window's whole input region.
     input_region: Memo<Vec<Rect>>,
+    /// The top bar shows alone (`ShellState::transient_bars`).
+    bar_only: Memo<bool>,
+    /// The band's colour behind the panel while the bar shows alone.
+    bar_background: Rectangle,
     /// The window's layer.
     layer: Memo<Layer>,
     up: Memo<bool>,
@@ -157,18 +160,18 @@ struct FrameContent {
     covered: Memo<bool>,
     grows_in: Memo<bool>,
     return_fade: Prop<f64>,
-    remapping: Prop<bool>,
     /// `returnAnimation`: `returnFade` to 1 in `raise::RETURN_MS`, OutCubic.
     return_animation: PropertyAnimation<f64>,
-    /// `remapTimer`: 0 ms, ends `remapping`.
-    remap_timer: Timer,
     /// The band, the panel and the dock, which grow in and fade in with the desktop.
     face: Item,
     shader: ShaderEffect,
     panel: Rc<Panel>,
     dock: Rc<Dock>,
-    /// The pull from the bottom edge to the navigation.
-    navigation_pull: Rc<NavigationPull>,
+    /// The gesture handle in the middle of the bottom band (`shows_handle`).
+    handle: Rectangle,
+    /// The handle shows: HyperWM's gesture navigation from the bottom edge works on this screen and no fullscreen
+    /// window covers it.
+    shows_handle: Memo<bool>,
     /// The band beyond a dock on a side edge.
     side_band: Item,
     side_drag: Rc<TouchDragHandler>,
@@ -192,9 +195,9 @@ fn edges(rect: &Rect) -> UniformValue {
     ])
 }
 
-/// The frame's layer (`raise::frame_layer`): over the desktop while the shell is over the windows, in the overlay
-/// layer under the shell's other overlays (HyperDE's layer rules order them); under a fullscreen window in the Bottom
-/// layer; else over the windows (the Top layer).
+/// The frame's layer (`raise::frame_layer`): the overlay layer while the shell is over the windows (where the raised
+/// prop puts it over every window anyway); under a fullscreen window in the Bottom layer; else over the windows (the Top
+/// layer).
 pub fn frame_layer(up: bool, covered: bool) -> Layer {
     match raise::frame_layer(up, covered) {
         FrameLayer::Overlay => Layer::Overlay,
@@ -204,11 +207,14 @@ pub fn frame_layer(up: bool, covered: bool) -> Layer {
 }
 
 impl FrameContent {
+    /// The content on `root`; the dock's home and overview buttons call `compositor`'s dispatchers (`None`: headless,
+    /// they only log).
     fn build(
         shell: &Shell,
         profile: &Rc<ScreenProfile>,
         root: &Item,
         screen_name: &str,
+        compositor: Option<Compositor>,
     ) -> FrameContent {
         let theme = shell.theme.clone();
         let shell_state = shell.shell_state.clone();
@@ -318,7 +324,7 @@ impl FrameContent {
                     })
             })
         };
-        let input_region = {
+        let base_region = {
             let (width, height, cutout, drawer_cutout, carries_icon) = (
                 root.width.clone(),
                 root.height.clone(),
@@ -338,7 +344,8 @@ impl FrameContent {
         // The shell over the windows (ShellState.desktopRaised: from the start of its way up to the end of its way
         // down) and how far it has come; whether a fullscreen window covers the screen. The frame grows in and goes
         // back with the desktop as one shell, over windows that are fullscreen or not; over ones that are not, it
-        // belongs over them, so once the shell has gone back it fades in again (returnFade).
+        // belongs over them, so once the shell has gone back it fades in again (returnFade). Only the frame comes up:
+        // the desktop stays on the Desktop scene layer, and home is HyperWM's (it hides the windows instead).
         let up = {
             let (state, screen) = (shell_state.clone(), screen.clone());
             Memo::new(move || {
@@ -363,6 +370,27 @@ impl FrameContent {
             let up = up.clone();
             Memo::new(move || up.get())
         };
+        // The top bar alone over a fullscreen window (Android's immersive mode, `ShellState::transient_bars`): the
+        // frame is raised over the window with nothing but the panel, which takes input alone.
+        let bar_only = {
+            let (state, screen, up) = (shell_state.clone(), screen.clone(), up.clone());
+            Memo::new(move || state.transient_bar(&screen) && !up.get())
+        };
+        let input_region = {
+            let (bar_only, base_region, width, top_band) = (
+                bar_only.clone(),
+                base_region.clone(),
+                root.width.clone(),
+                top_band.clone(),
+            );
+            Memo::new(move || {
+                if bar_only.get() {
+                    vec![Rect::new(0.0, 0.0, f64::from(width.get()), top_band.get())]
+                } else {
+                    base_region.get()
+                }
+            })
+        };
         let return_fade = Prop::new(1.0);
         let return_animation = PropertyAnimation::new(
             &return_fade,
@@ -373,15 +401,9 @@ impl FrameContent {
             return_animation.set_clock(window.clock());
         }
         let layer = {
-            let (up, covered) = (up.clone(), covered.clone());
-            Memo::new(move || frame_layer(up.get(), covered.get()))
+            let (up, covered, bar_only) = (up.clone(), covered.clone(), bar_only.clone());
+            Memo::new(move || frame_layer(up.get() || bar_only.get(), covered.get()))
         };
-        // A fullscreen window has just covered the screen: Hyprland hid the frame's Top surface and sends it no more
-        // frame events, so its move into the Bottom layer would never be committed. The surface is made anew instead,
-        // right in the Bottom layer, after a moment without one (unseen: the fullscreen window covers it).
-        let remapping = Prop::new(false);
-        // The surface comes back in the next turn of the event loop, made anew in the Bottom layer.
-        let remap_timer = Timer::with_interval(Duration::ZERO);
 
         // The band, the panel and the dock, which grow in and fade in with the desktop over a fullscreen window.
         let face = Item::new();
@@ -417,6 +439,10 @@ impl FrameContent {
         let shader = ShaderEffect::with_shader(&shaders::FRAME_FRAG);
         face.add_child(&shader);
         shader.anchors().fill(Some(&face));
+        {
+            let bar_only = bar_only.clone();
+            shader.visible.bind(move || !bar_only.get());
+        }
         {
             let width = shader.width.clone();
             shader.bind_uniform("widthPx", move || UniformValue::Float(width.get()));
@@ -487,6 +513,23 @@ impl FrameContent {
             });
         }
 
+        // The top bar alone over a fullscreen window: the band's colour behind the panel (the frame's shader is hidden).
+        let bar_background = Rectangle::new();
+        bar_background.set_debug_name("FrameWindow.barBackground");
+        face.add_child(&bar_background);
+        {
+            let (width, top_band, bar_only) =
+                (root.width.clone(), top_band.clone(), bar_only.clone());
+            bar_background.width.bind(move || width.get());
+            bar_background.height.bind(move || top_band.get() as f32);
+            bar_background.visible.bind(move || bar_only.get());
+        }
+        {
+            let theme = theme.clone();
+            bar_background
+                .color
+                .bind(move || theme.surface_container.get());
+        }
         // Across the whole top band, over the dock's strip too: its icons stand 5 px from the screen's edges.
         let panel = Panel::new(shell, profile.clone());
         face.add_child(&panel.item);
@@ -504,6 +547,10 @@ impl FrameContent {
         // The dock, on its strip or wherever all apps has taken it.
         let dock = Dock::new(shell, profile.clone());
         face.add_child(&dock.item);
+        {
+            let bar_only = bar_only.clone();
+            dock.item.visible.bind(move || !bar_only.get());
+        }
         {
             let geometry = geometry.clone();
             dock.item.x.bind(move || geometry.get().dock.x as f32);
@@ -543,7 +590,97 @@ impl FrameContent {
                 Transform::translate(0.0, ((stash.get() - gives_way) * travel.get()) as f32)
             });
         }
+
+        // The gesture handle (SystemUI's NavigationHandle, 108 dp by 4 dp, 220 dp wide on a large screen) where
+        // HyperWM's gesture navigation from the bottom edge works: a touchscreen, the screen it is on (the built-in
+        // panel, or the only screen) and `gestures:bottom_swipe_touch` on. It stands in the middle of the bottom band.
+        // A fullscreen window hides it: the frame goes under such a window (the Bottom layer), and it is hidden too.
+        let shows_handle = {
+            let (touch, bottom_swipe, screen_names, covered, name) = (
+                shell.inputs.touch.clone(),
+                shell.gesture_navigation.bottom_swipe.clone(),
+                shell.screen_names.clone(),
+                covered.clone(),
+                screen.clone(),
+            );
+            Memo::new(move || {
+                touch.get()
+                    && bottom_swipe.get()
+                    && !covered.get()
+                    && (profile::is_built_in_panel(&name) || screen_names.with(Vec::len) == 1)
+            })
+        };
+        let handle = Rectangle::new();
+        handle.set_debug_name("FrameWindow.handle");
+        face.add_child(&handle);
+        {
+            let (shows_handle, bar_only) = (shows_handle.clone(), bar_only.clone());
+            handle
+                .visible
+                .bind(move || shows_handle.get() && !bar_only.get());
+        }
+        {
+            let profile = profile.clone();
+            handle.width.bind(move || {
+                profile.dp(if profile.large_screen.get() {
+                    HANDLE_WIDTH_LARGE_DP
+                } else {
+                    HANDLE_WIDTH_DP
+                }) as f32
+            });
+        }
+        {
+            let profile = profile.clone();
+            handle
+                .height
+                .bind(move || profile.dp(HANDLE_HEIGHT_DP) as f32);
+        }
+        {
+            let (height, profile) = (handle.height.clone(), profile.clone());
+            handle
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
+        }
+        {
+            let (width, handle_width) = (root.width.clone(), handle.width.clone());
+            handle
+                .x
+                .bind(move || (width.get() - handle_width.get()) / 2.0);
+        }
+        {
+            let (height, bottom_band, handle_height) = (
+                root.height.clone(),
+                bottom_band.clone(),
+                handle.height.clone(),
+            );
+            handle.y.bind(move || {
+                (f64::from(height.get())
+                    - bottom_band.get() / 2.0
+                    - f64::from(handle_height.get()) / 2.0) as f32
+            });
+        }
+        {
+            let theme = theme.clone();
+            handle
+                .color
+                .bind(move || Theme::with_alpha(theme.surface_text.get(), 0.75));
+        }
+
         let mut subscriptions = Vec::new();
+        // A touch or the pointer on the bar keeps it; the bar goes with the fullscreen window.
+        {
+            let (state, screen, held) = (shell_state.clone(), screen.clone(), panel.held.clone());
+            subscriptions
+                .push(held.on_change(move |&held| state.hold_transient_bar(&screen, held)));
+        }
+        {
+            let (state, screen) = (shell_state.clone(), screen.clone());
+            subscriptions.push(covered.on_change(move |&covered| {
+                if !covered {
+                    state.hide_transient_bar(&screen);
+                }
+            }));
+        }
         {
             let (state, screen) = (shell_state.clone(), screen.clone());
             subscriptions.push(
@@ -551,19 +688,25 @@ impl FrameContent {
                     .connect(move |_| state.toggle_app_drawer(&screen)),
             );
         }
+        // The overview and home are HyperWM's: the buttons toggle them through its dispatchers (docs/SHELL-P7.md
+        // section 5), on the dock's own screen. Headless there is no compositor to ask.
         {
-            let (state, screen) = (shell_state.clone(), screen.clone());
-            subscriptions.push(
-                dock.overview_requested
-                    .connect(move |_| state.toggle_recents(&screen)),
-            );
+            let (compositor, screen) = (compositor.clone(), screen.clone());
+            subscriptions.push(dock.overview_requested.connect(move |_| match &compositor {
+                Some(compositor) => {
+                    crate::embedded::host_calls::toggle_overview(compositor, &screen);
+                }
+                None => log::info!("frame: no compositor (headless): the overview is not toggled"),
+            }));
         }
         {
-            let (state, screen) = (shell_state.clone(), screen.clone());
-            subscriptions.push(
-                dock.home_requested
-                    .connect(move |_| state.toggle_home(&screen)),
-            );
+            let screen = screen.clone();
+            subscriptions.push(dock.home_requested.connect(move |_| match &compositor {
+                Some(compositor) => {
+                    crate::embedded::host_calls::toggle_home(compositor, &screen);
+                }
+                None => log::info!("frame: no compositor (headless): home is not toggled"),
+            }));
         }
 
         // onUpChanged: going up, the return fade stops; gone back over windows that are not fullscreen, the frame
@@ -584,61 +727,6 @@ impl FrameContent {
                     return_animation.start();
                 }
             }));
-        }
-        // onCoveredChanged: the remake in the Bottom layer.
-        {
-            let (up, remapping, remap_timer) = (up.clone(), remapping.clone(), remap_timer.clone());
-            subscriptions.push(covered.on_change(move |&covered| {
-                if covered && !up.get_untracked() {
-                    remapping.set(true);
-                    remap_timer.restart();
-                }
-            }));
-        }
-        {
-            let remapping = remapping.clone();
-            subscriptions.push(
-                remap_timer
-                    .triggered
-                    .connect(move |()| remapping.set(false)),
-            );
-        }
-
-        // A pull from the bottom edge on the frame (its bottom band, a dock at the bottom): the finger put on the
-        // navigation handle comes down here, often above the compositor's swipe zone at the edge, and the pull is the
-        // navigation gesture all the same (Modules/Navigation/NavigationPull.qml), not the dock's drag that opens all
-        // apps. Android's gesture area is as tall (navigation_bar_gesture_height). Not while an icon is carried.
-        let navigation_pull = NavigationPull::new(shell, root, &screen);
-        {
-            let (width, height, bottom_band, profile) = (
-                root.width.clone(),
-                root.height.clone(),
-                bottom_band.clone(),
-                profile.clone(),
-            );
-            navigation_pull.zone.bind(move || {
-                let (width, height) = (f64::from(width.get()), f64::from(height.get()));
-                let h = height.min(
-                    bottom_band
-                        .get()
-                        .max(profile.dp(gesture::GESTURE_HEIGHT_DP)),
-                );
-                hypertk::core::geom::Rect::new(0.0, (height - h) as f32, width as f32, h as f32)
-            });
-        }
-        navigation_pull.played_surface.set("navigation".to_owned());
-        // The dock's slop: being above the dock, the pull starts first and the dock's drag never does.
-        {
-            let profile = profile.clone();
-            navigation_pull
-                .slop
-                .bind(move || profile.dp(gesture::TOUCH_SLOP_DP));
-        }
-        {
-            let (carries_icon, state) = (carries_icon.clone(), shell_state.clone());
-            navigation_pull
-                .enabled
-                .bind(move || !carries_icon.get() && !state.locked.get());
         }
 
         // A pull in from the side edge the dock stands on: the band beyond the dock is the dock's too, so that a finger
@@ -690,7 +778,7 @@ impl FrameContent {
                 (f64::from(height.get()) - top_band.get() - bottom_band.get()).max(0.0) as f32
             });
         }
-        let side_drag = TouchDragHandler::new(&side_band, &shell.services.hyprland);
+        let side_drag = TouchDragHandler::new(&side_band, &shell.services.hyperwm);
         {
             let (carries_icon, active, lifting) = (
                 carries_icon.clone(),
@@ -772,7 +860,7 @@ impl FrameContent {
         }
 
         // A finger resting on the panel, the dock or the band before it drags keeps its touch (KeepTouch).
-        let keep_touch = KeepTouch::new(root, &shell.services.hyprland);
+        let keep_touch = KeepTouch::new(root, &shell.services.hyperwm);
 
         // The modules find the dock here, to stand beside it.
         {
@@ -810,20 +898,21 @@ impl FrameContent {
             drawer_metrics,
             carries_icon,
             input_region,
+            bar_only,
+            bar_background,
             layer,
             up,
             raise_progress,
             covered,
             grows_in,
             return_fade,
-            remapping,
             return_animation,
-            remap_timer,
             face,
             shader,
             panel,
             dock,
-            navigation_pull,
+            handle,
+            shows_handle,
             side_band,
             side_drag,
             keep_touch,
@@ -854,14 +943,24 @@ impl FrameWindow {
         )?;
         window.window().color().set(Color::TRANSPARENT);
         let root = window.window().content_item();
-        let content = FrameContent::build(shell, &profile, &root, &screen_name);
+        let content = FrameContent::build(
+            shell,
+            &profile,
+            &root,
+            &screen_name,
+            crate::embedded::compositor(),
+        );
         {
             let layer = content.layer.clone();
             window.props().layer.bind(move || layer.get());
         }
+        // Up, the frame is raised over every window (HyperWM's Raised scene layer), fullscreen ones too.
         {
-            let remapping = content.remapping.clone();
-            window.window().visible().bind(move || !remapping.get());
+            let (up, bar_only) = (content.up.clone(), content.bar_only.clone());
+            window
+                .props()
+                .raised
+                .bind(move || up.get() || bar_only.get());
         }
         {
             let region = content.input_region.clone();
@@ -898,7 +997,6 @@ impl FrameWindow {
             covered: content.covered.clone(),
             grows_in: content.grows_in.clone(),
             return_fade: content.return_fade.clone(),
-            remapping: content.remapping.clone(),
             content,
         }))
     }
@@ -979,7 +1077,6 @@ mod tests {
     use hyper_shell_logic::core::home_items::Container;
     use hypertk::testing::HeadlessWindow;
 
-    use hypertk::core::EventLoop;
     use hypertk::core::geom::Point;
     use hypertk::input::{DeviceClass, MotionAction};
 
@@ -1060,12 +1157,23 @@ mod tests {
     }
 
     fn fixture_of(width: f64, height: f64) -> Fixture {
+        fixture_on(width, height, None)
+    }
+
+    /// The content of a `width` × `height` screen's frame whose buttons call `compositor`'s dispatchers.
+    fn fixture_on(width: f64, height: f64, compositor: Option<Compositor>) -> Fixture {
         let shell = ShellContext::headless(HeadlessOptions::default());
         let profile =
             ScreenProfile::new(&shell, ScreenInfo::fixed("HEADLESS-1", width, height, 1.0));
         let window =
             HeadlessWindow::new(hypertk::core::geom::Size::new(width as f32, height as f32));
-        let content = FrameContent::build(&shell, &profile, &window.content_item(), "HEADLESS-1");
+        let content = FrameContent::build(
+            &shell,
+            &profile,
+            &window.content_item(),
+            "HEADLESS-1",
+            compositor,
+        );
         window.frame(ms(1000));
         Fixture {
             shell,
@@ -1073,6 +1181,45 @@ mod tests {
             window,
             content,
         }
+    }
+
+    #[test]
+    fn the_transient_top_bar_shows_the_panel_alone_and_takes_input_alone() {
+        let f = fixture();
+        let state = &f.shell.shell_state;
+        let content = &f.content;
+        assert!(!content.bar_only.get());
+        let whole = content.input_region.get();
+        state.show_transient_bar("HEADLESS-1");
+        f.window.frame(ms(1100));
+        assert!(content.bar_only.get());
+        // Over every window, with the panel only: no band, no dock, no handle; its input is the bar's.
+        assert_eq!(content.layer.get(), Layer::Overlay);
+        assert!(!content.dock.item.visible.get());
+        assert!(content.bar_background.visible.get());
+        assert_eq!(
+            content.input_region.get(),
+            vec![Rect::new(
+                0.0,
+                0.0,
+                f64::from(content.panel.item.width.get()),
+                content.top_band.get()
+            )]
+        );
+        // It goes again, and the frame is what it was.
+        state.hide_transient_bar("HEADLESS-1");
+        f.window.frame(ms(1200));
+        assert!(!content.bar_only.get());
+        assert!(content.dock.item.visible.get());
+        assert!(!content.bar_background.visible.get());
+        assert_eq!(content.input_region.get(), whole);
+        // The shell coming up whole (the shade over the fullscreen window) is not a bar.
+        state.show_transient_bar("HEADLESS-1");
+        state.desktop_raised.set(std::collections::BTreeMap::from([(
+            "HEADLESS-1".to_owned(),
+            true,
+        )]));
+        assert!(!content.bar_only.get());
     }
 
     #[test]
@@ -1132,18 +1279,18 @@ mod tests {
         });
     }
 
-    /// A window on the screen's active workspace (1) in Hyprland's internal fullscreen mode `mode` (`j/clients`
+    /// A window on the screen's active workspace (1) in HyperWM's internal fullscreen mode `mode` (`j/clients`
     /// `fullscreen`: 1 maximized, 2 fullscreen).
     fn set_fullscreen(f: &Fixture, mode: u8) {
-        use crate::services::hyprland::{ClientInfo, MonitorPlace};
-        let hyprland = &f.shell.services.hyprland;
-        hyprland.monitor_places.set(vec![MonitorPlace {
+        use crate::services::hyperwm::{ClientInfo, MonitorPlace};
+        let hyperwm = &f.shell.services.hyperwm;
+        hyperwm.monitor_places.set(vec![MonitorPlace {
             name: "HEADLESS-1".into(),
             x: 0.0,
             y: 0.0,
             active_workspace: 1,
         }]);
-        hyprland.clients.set(vec![ClientInfo {
+        hyperwm.clients.set(vec![ClientInfo {
             address: "a1".into(),
             workspace: 1,
             hidden: false,
@@ -1155,7 +1302,7 @@ mod tests {
             class: "org.example.Video".into(),
             title: "Video".into(),
         }]);
-        hyprland
+        hyperwm
             .fullscreen_modes
             .set(std::collections::BTreeMap::from([("a1".to_owned(), mode)]));
     }
@@ -1170,8 +1317,8 @@ mod tests {
         let f = fixture();
         let state = &f.shell.shell_state;
         assert_eq!(f.content.layer.get(), Layer::Top);
-        // Home: desktopRaised from the start of the way up.
-        state.go_home("HEADLESS-1");
+        // Raised over a fullscreen window: desktopRaised from the start of the way up.
+        set_raise(&f, true, 0.0);
         assert!(f.content.up.get());
         assert_eq!(f.content.layer.get(), Layer::Overlay);
         set_raise(&f, false, 0.0);
@@ -1253,51 +1400,131 @@ mod tests {
         assert_eq!(f.content.return_fade.get(), 1.0);
     }
 
-    #[test]
-    fn the_surface_is_made_anew_when_a_fullscreen_window_first_covers_the_screen() {
-        let event_loop = EventLoop::current().unwrap_or_else(|| EventLoop::new().expect("a loop"));
-        let f = fixture();
-        assert!(!f.content.remapping.get());
-        set_fullscreen(&f, 2);
-        assert!(f.content.remapping.get(), "a moment without a surface");
-        assert_eq!(f.content.layer.get(), Layer::Bottom);
-        // The 0 ms timer: back in the next turn of the event loop.
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while f.content.remapping.get() && std::time::Instant::now() < deadline {
-            event_loop.dispatch(Some(ms(10))).expect("the loop");
-        }
-        assert!(!f.content.remapping.get());
-        // Covered while up (the shell over the window): no remake.
-        set_fullscreen(&f, 0);
-        set_raise(&f, true, 1.0);
-        set_fullscreen(&f, 2);
-        assert!(!f.content.remapping.get());
+    /// A host that records the dispatchers the shell runs.
+    #[derive(Default)]
+    struct DispatchHost {
+        dispatched: std::cell::RefCell<Vec<(String, String)>>,
     }
 
-    #[test]
-    fn the_home_button_toggles_home() {
-        let f = fixture();
+    impl hypertk::embedded::contract::Host for DispatchHost {
+        fn dispatch(
+            &self,
+            dispatcher: &str,
+            argument: &str,
+        ) -> hypertk::embedded::contract::DispatchResult {
+            self.dispatched
+                .borrow_mut()
+                .push((dispatcher.to_owned(), argument.to_owned()));
+            Ok(hypertk::embedded::contract::DispatchOutcome::new())
+        }
+    }
+
+    /// Where the dock's home button is: the slot before the items (dockModel.js slotStart(placement, -1)).
+    fn home_button(f: &Fixture) -> (f64, f64) {
         // Past the dock's reorder animations (its list comes to its place in 150 ms).
         f.window.frames(ms(1016), ms(1400), ms(16));
         let dock = &f.content.dock;
         let placement = dock.placement.get();
-        // Home's button: the slot before the items (dockModel.js slotStart(placement, -1)).
         let along = hyper_shell_logic::dock::dock_model::slot_start(&placement, -1, 0.0)
             + placement.icon_size / 2.0;
         let across = placement.icon_size / 2.0;
-        let (x, y) = if placement.vertical {
+        assert_eq!(dock.buttons.get(), 3, "a desktop: the three buttons");
+        if placement.vertical {
             (placement.content.x + across, along)
         } else {
             (along, placement.content.y + across)
-        };
-        assert_eq!(dock.buttons.get(), 3, "a desktop: the three buttons");
-        dock.play_tap(x, y);
-        assert!(f.shell.shell_state.is_home("HEADLESS-1"), "at ({x}, {y})");
-        // Once the shell is up (the way's end: scale 1, ShellState's frame animation publishes it), a second press
-        // brings the windows back.
-        set_raise(&f, true, 1.0);
-        dock.play_tap(x, y);
+        }
+    }
+
+    #[test]
+    fn the_home_button_toggles_hyperwms_home() {
+        let host = Rc::new(DispatchHost::default());
+        let compositor = Compositor::new(
+            host.clone() as Rc<dyn hypertk::embedded::contract::Host>,
+            hypertk::embedded::contract::Snapshot::default(),
+        );
+        let f = fixture_on(1280.0, 720.0, Some(compositor));
+        let (x, y) = home_button(&f);
+        f.content.dock.play_tap(x, y);
+        // On the dock's own screen: HyperWM's focused output may not have followed the pointer to the dock.
+        let toggle = (
+            crate::embedded::host_calls::HOME_DISPATCHER.to_owned(),
+            crate::embedded::host_calls::toggle_argument("HEADLESS-1"),
+        );
+        assert_eq!(
+            *host.dispatched.borrow(),
+            std::slice::from_ref(&toggle),
+            "at ({x}, {y})"
+        );
+        // A second press toggles again: HyperWM brings the windows back.
+        f.content.dock.play_tap(x, y);
+        assert_eq!(*host.dispatched.borrow(), [toggle.clone(), toggle]);
+        // The shell's own state is not where home lives.
         assert!(!f.shell.shell_state.is_home("HEADLESS-1"));
+    }
+
+    #[test]
+    fn headless_the_home_button_asks_nothing() {
+        let f = fixture();
+        let (x, y) = home_button(&f);
+        f.content.dock.play_tap(x, y);
+        assert!(!f.shell.shell_state.is_home("HEADLESS-1"));
+    }
+
+    /// The frame window on an app of HyperTK's embedded backend registered with a host, made by the registration's
+    /// start: its `LayerProps` are the ones HyperWM's scene reads.
+    #[test]
+    fn desktop_raised_raises_the_frame_window_over_every_window() {
+        use std::cell::RefCell;
+
+        use hypertk::embedded::contract::{Host, Shell as _};
+        use hypertk::embedded::{EmbeddedOptions, EmbeddedShell, StartFn};
+
+        type Started = Rc<RefCell<Option<(Shell, Rc<FrameWindow>)>>>;
+        let slot: Started = Rc::new(RefCell::new(None));
+        let start: StartFn = {
+            let slot = slot.clone();
+            Rc::new(move |app, _context| {
+                let mut shell = ShellContext::headless(HeadlessOptions::default());
+                // The only handle: the context gets the embedded app, which the headless one has not.
+                Rc::get_mut(&mut shell)
+                    .expect("a headless context nobody else holds")
+                    .app = Some(app.clone());
+                let profile =
+                    ScreenProfile::new(&shell, ScreenInfo::fixed("HEADLESS-1", 1280.0, 720.0, 1.0));
+                let frame = FrameWindow::new(&shell, profile)?;
+                *slot.borrow_mut() = Some((shell, frame));
+                Ok(Box::new(()))
+            })
+        };
+        let host = Rc::new(DispatchHost::default());
+        let options = EmbeddedOptions::new("frame-test", hypertk::app::AppOptions::default());
+        let mut registered = EmbeddedShell::new(options, start);
+        registered.registered(
+            host.clone() as Rc<dyn Host>,
+            hypertk::embedded::contract::Snapshot::default(),
+        );
+        let (shell, frame) = slot.borrow_mut().take().expect("the shell started");
+        let raised = || frame.window.props().raised.get();
+        assert!(!raised(), "at rest the frame is not raised");
+        // All apps or the shade over a fullscreen window: ShellState's way up raises the frame from its start ...
+        shell.shell_state.desktop_raised.update(|up| {
+            up.insert("HEADLESS-1".into(), true);
+        });
+        assert!(raised());
+        // ... to the end of its way down.
+        shell.shell_state.desktop_raised.update(|up| {
+            up.insert("HEADLESS-1".into(), false);
+        });
+        assert!(!raised());
+        // Another screen's raise is not this one's.
+        shell.shell_state.desktop_raised.update(|up| {
+            up.insert("OTHER-1".into(), true);
+        });
+        assert!(!raised());
+        frame.close();
+        drop((shell, frame));
+        drop(registered);
     }
 
     #[test]
@@ -1380,32 +1607,16 @@ mod tests {
         );
         // The touch press kept the finger (KeepTouch and the drag's own press).
         assert!(
-            f.shell
-                .services
-                .hyprland
-                .dispatched()
-                .iter()
-                .all(|dispatched| dispatched
-                    == crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH)
+            f.shell.services.hyperwm.dispatched().iter().all(
+                |dispatched| dispatched == crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH
+            )
         );
-        assert!(!f.shell.services.hyprland.dispatched().is_empty());
+        assert!(!f.shell.services.hyperwm.dispatched().is_empty());
     }
 
     #[test]
-    fn the_navigation_pull_covers_the_lowest_32_dp_and_keep_touch_is_last() {
+    fn keep_touch_is_the_last_child() {
         let f = fixture();
-        let pull = &f.content.navigation_pull;
-        let h = 720f64.min(f.content.bottom_band.get().max(f.profile.dp(32.0)));
-        assert_eq!(
-            pull.zone.get(),
-            hypertk::core::geom::Rect::new(0.0, (720.0 - h) as f32, 1280.0, h as f32)
-        );
-        assert_eq!(pull.played_surface.get(), "navigation");
-        assert_eq!(pull.slop.get(), f.profile.dp(8.0));
-        assert!(pull.enabled.get());
-        f.shell.shell_state.locked.set(true);
-        assert!(!pull.enabled.get());
-        f.shell.shell_state.locked.set(false);
         let children = f.window.content_item().children();
         assert!(children.last() == Some(&f.content.keep_touch.item));
     }
@@ -1464,5 +1675,91 @@ mod tests {
         f.window.frame(ms(1096));
         assert_eq!(f.content.dock_stash.get(), 1.0);
         let _ = &f.content.dock_right;
+    }
+
+    /// The frame of `screen` among `screens` on a shell with or without a touchscreen, HyperWM's bottom swipe on.
+    fn handle_fixture(touch: bool, screen: &str, screens: &[&str]) -> Fixture {
+        let shell = ShellContext::headless(HeadlessOptions {
+            input: Some(format!(
+                r#"{{"touch": {touch}, "pointer": true, "keyboard": true, "tabletMode": false}}"#
+            )),
+            screen_names: screens.iter().map(|name| (*name).to_owned()).collect(),
+            ..HeadlessOptions::default()
+        });
+        shell.gesture_navigation.bottom_swipe.set(true);
+        let profile = ScreenProfile::new(&shell, ScreenInfo::fixed(screen, 1280.0, 720.0, 1.0));
+        let window = HeadlessWindow::new(hypertk::core::geom::Size::new(1280.0, 720.0));
+        let content = FrameContent::build(&shell, &profile, &window.content_item(), screen, None);
+        window.frame(ms(1000));
+        Fixture {
+            shell,
+            profile,
+            window,
+            content,
+        }
+    }
+
+    #[test]
+    fn the_gesture_handle_shows_where_the_bottom_swipe_works() {
+        // A touchscreen, the only screen, the option on: in the middle of the bottom band.
+        let f = handle_fixture(true, "HEADLESS-1", &["HEADLESS-1"]);
+        let handle = &f.content.handle;
+        assert!(f.content.shows_handle.get());
+        assert!(handle.visible.get());
+        let width = f.profile.dp(if f.profile.large_screen.get() {
+            HANDLE_WIDTH_LARGE_DP
+        } else {
+            HANDLE_WIDTH_DP
+        }) as f32;
+        let height = f.profile.dp(HANDLE_HEIGHT_DP) as f32;
+        assert_eq!(handle.width.get(), width);
+        assert_eq!(handle.height.get(), height);
+        assert_eq!(handle.radius.get(), height / 2.0);
+        assert_eq!(handle.x.get(), (1280.0 - width) / 2.0);
+        assert_eq!(
+            f64::from(handle.y.get()),
+            f64::from(720.0 - height / 2.0) - f.content.bottom_band.get() / 2.0
+        );
+        assert_eq!(
+            handle.color.get(),
+            Theme::with_alpha(f.shell.theme.surface_text.get(), 0.75)
+        );
+
+        // A fullscreen window covers the screen: hidden; back when it leaves fullscreen.
+        set_fullscreen(&f, 2);
+        assert!(!handle.visible.get());
+        set_fullscreen(&f, 0);
+        assert!(handle.visible.get());
+
+        // HyperWM's bottom swipe off: no navigation from the bottom edge, no handle.
+        f.shell.gesture_navigation.bottom_swipe.set(false);
+        assert!(!handle.visible.get());
+    }
+
+    #[test]
+    fn the_gesture_handle_needs_a_touchscreen_on_its_screen() {
+        // No touchscreen: the bottom swipe has nothing to come from.
+        assert!(
+            !handle_fixture(false, "HEADLESS-1", &["HEADLESS-1"])
+                .content
+                .handle
+                .visible
+                .get()
+        );
+        // Several screens: the built-in panel, where the touchscreen is, and not the others.
+        assert!(
+            handle_fixture(true, "eDP-1", &["eDP-1", "DP-3"])
+                .content
+                .handle
+                .visible
+                .get()
+        );
+        assert!(
+            !handle_fixture(true, "DP-3", &["eDP-1", "DP-3"])
+                .content
+                .handle
+                .visible
+                .get()
+        );
     }
 }

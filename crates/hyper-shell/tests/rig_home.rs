@@ -1,7 +1,7 @@
 // hyper-shell, no QML counterpart: rig tests of the home screen's drag and drop (Modules/Home, Core/DragController.qml)
 // on the rig's first output: an app placed on the desktop is drawn at its cell, a finger's long press lifts it with its
-// menu and drags it to another cell, onto another app it makes a folder; a desktop folder opens in the home overlay with
-// the keyboard and is renamed through the dev hooks' keys and through hypertk-keyboard; an app lifted in all apps
+// menu and drags it to another cell, onto another app it makes a folder; a desktop folder opens in the home overlay
+// with the keyboard and is renamed through the dev hooks' keys and through hypertk-keyboard; an app lifted in all apps
 // spring-loads the desktop over the drop target bar's desktop button and lands on a free cell; a drop on Remove
 // removes; hypertk-pointer drags an icon to another cell and into a folder; a pointer's right click on a desktop icon
 // opens its menu (docs/SHELL-P3.md, "Tests"). `home addToDesktop` (the owner's notes, entry 25), with the dev hooks
@@ -10,8 +10,8 @@
 //
 // Fingers are the module's dev IPC (`home press/longpress/move/release`, HYPER_SHELL_DEV=1): the rig has no
 // touchscreen. Expected cells come from hyper-shell-logic (`density`, `profile`, `all_apps_layout`, `home_desktop`,
-// `home_grid`: the verified port of the QML's JS) with the output as `hyprctl monitors -j` reports it; the model from
-// `home state` and the settings' `home-items` (dconf). hypertk-pointer presses only the left button: the right click is
+// `home_grid`: the verified port of the QML's JS) with the output as `hyperctl monitors -j` reports it; the model from
+// `home state` and the settings' `home_items` (the state file). hypertk-pointer presses only the left button: the right click is
 // this test's own `zwlr_virtual_pointer_v1` on the rig's display (HyperTK's protocol bindings, as hypertk-pointer uses
 // them). Programs: `$HYPERTK_POINTER` and `$HYPERTK_KEYBOARD`, else HyperTK's target directory beside this workspace.
 //
@@ -21,7 +21,6 @@ mod common;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -57,7 +56,8 @@ const APPS: [(&str, &str); 3] = [
     ("org.example.RigTerminal", "Rig Terminal"),
 ];
 
-/// The rig's first output as `hyprctl monitors -j` reports it, with what ScreenProfile.qml and DesktopGrid.qml compute.
+/// The rig's first output as `hyperctl monitors -j` reports it, with what ScreenProfile.qml and DesktopGrid.qml
+/// compute.
 struct Screen {
     name: String,
     width: f64,
@@ -93,19 +93,11 @@ impl Screen {
         };
         let edge = profile::dock_edge(width, height, None);
         let dp = |value: f64| profile::snap(value * metrics.px_per_dp, metrics.scale);
-        let work_area =
-            profile::work_area(width, height, &bands, edge, layout.dock_thickness, None);
-        let drawer = profile::drawer_geometry(
-            width,
-            height,
-            &bands,
-            edge,
-            layout.dock_thickness,
-            1.0,
-            metrics.scale,
-            None,
-        )
-        .drawer;
+        let dock = profile::dock_strip_thickness(layout.dock_thickness, frame);
+        let work_area = profile::work_area(width, height, &bands, edge, dock, None);
+        let drawer =
+            profile::drawer_geometry(width, height, &bands, edge, dock, 1.0, metrics.scale, None)
+                .drawer;
         let icons = home_desktop::icon_metrics(&IconMetricsInput {
             large_screen: layout.large_screen,
             touch_first: layout.touch_first,
@@ -282,10 +274,9 @@ fn rect_of(value: &Value) -> Rect {
     Rect::new(field("x"), field("y"), field("width"), field("height"))
 }
 
-/// The settings' `home-items` (the model's JSON text).
+/// The settings' `home_items` (the model's JSON text, a key of the state file).
 fn home_items_setting(shell: &common::RunningShell) -> String {
-    common::dconf_client(&shell.dir)
-        .read("/org/hyperde/shell/home-items")
+    common::shell_setting(&shell.dir, "home_items")
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_default()
 }
@@ -342,7 +333,7 @@ fn hypertk_program(name: &str, variable: &str) -> PathBuf {
 
 /// `hypertk-pointer --output NAME --extent W H STEPS...`.
 fn pointer(screen: &Screen, steps: &[String]) {
-    let status = Command::new(hypertk_program("hypertk-pointer", "HYPERTK_POINTER"))
+    let status = crate::common::rig_command(hypertk_program("hypertk-pointer", "HYPERTK_POINTER"))
         .args(["--output", &screen.name, "--extent"])
         .args([
             screen.width.round().to_string(),
@@ -386,7 +377,10 @@ const BTN_RIGHT: u32 = 0x111;
 /// hypertk-pointer makes its own: moved there and settled, then the right button pressed, `held` run, and the button
 /// released.
 fn pointer_right_click(screen: &Screen, at: (f64, f64), held: impl FnOnce()) {
-    let conn = Connection::connect(None).expect("the rig's display");
+    // The rig's display as an absolute path (the test process itself has no WAYLAND_DISPLAY or XDG_RUNTIME_DIR).
+    let display = common::rig_wayland_display();
+    let conn = Connection::connect(Some(&display))
+        .unwrap_or_else(|error| panic!("the rig's display {display}: {error}"));
     let globals = GlobalList::new(&conn).expect("the globals");
     let manager = CcZwlrVirtualPointerManagerV1::new(
         globals
@@ -429,7 +423,7 @@ fn pointer_right_click(screen: &Screen, at: (f64, f64), held: impl FnOnce()) {
         pointer.send_frame();
         conn.roundtrip().expect("roundtrip");
     };
-    // The rig has no pointer of its own: Hyprland gives the seat a pointer with this virtual pointer's first event,
+    // The rig has no pointer of its own: HyperWM gives the seat a pointer with this virtual pointer's first event,
     // and the shell binds it and is entered only then, so that first motion does not reach the shell; nor does a
     // second one to the same place (the cursor is already there). A first motion beside the point, then the point.
     sleep(Duration::from_millis(300));
@@ -453,15 +447,16 @@ fn pointer_right_click(screen: &Screen, at: (f64, f64), held: impl FnOnce()) {
 
 /// `hypertk-keyboard STEPS...` into the focused surface.
 fn keyboard(steps: &[&str]) {
-    let status = Command::new(hypertk_program("hypertk-keyboard", "HYPERTK_KEYBOARD"))
-        .args(steps)
-        .status()
-        .expect("hypertk-keyboard");
+    let status =
+        crate::common::rig_command(hypertk_program("hypertk-keyboard", "HYPERTK_KEYBOARD"))
+            .args(steps)
+            .status()
+            .expect("hypertk-keyboard");
     assert!(status.success(), "hypertk-keyboard: {status}");
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_placed_app_is_drawn_at_its_cell_and_a_finger_drags_it_to_another() {
     let _shell = start("placed");
     let screen = Screen::first();
@@ -510,7 +505,7 @@ fn a_placed_app_is_drawn_at_its_cell_and_a_finger_drags_it_to_another() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn an_app_dropped_on_another_makes_a_folder_renamed_with_the_keyboard() {
     let shell = start("folder");
     let screen = Screen::first();
@@ -555,15 +550,19 @@ fn an_app_dropped_on_another_makes_a_folder_renamed_with_the_keyboard() {
     );
     // The dev hooks' keys: Tab to the name, type, Enter. The rig's seat has no keyboard of its own, and a window has
     // active focus only while it has the seat's keyboard: a virtual keyboard stays in the seat meanwhile.
-    let mut seat_keyboard = Command::new(hypertk_program("hypertk-keyboard", "HYPERTK_KEYBOARD"))
-        .args(["wait", "8000"])
-        .spawn()
-        .expect("hypertk-keyboard");
+    let mut seat_keyboard =
+        crate::common::rig_command(hypertk_program("hypertk-keyboard", "HYPERTK_KEYBOARD"))
+            .args(["wait", "8000"])
+            .spawn()
+            .expect("hypertk-keyboard");
     sleep(Duration::from_millis(800));
     assert_eq!(home(&["key", "tab"]), "ok");
     assert!(
         wait_for(Duration::from_secs(3), || home(&["type", ""]) == "ok"),
-        "the name field took the keyboard"
+        "the name field took the keyboard: {:?}; the overlays' keyboard: {}; HyperWM's active window: {}",
+        home(&["type", ""]),
+        state()["keyboard"],
+        common::hyperctl(&["-j", "activewindow"]).trim()
     );
     assert_eq!(home(&["type", "Games"]), "ok");
     assert_eq!(home(&["key", "enter"]), "ok");
@@ -601,8 +600,12 @@ fn an_app_dropped_on_another_makes_a_folder_renamed_with_the_keyboard() {
     );
 }
 
-/// Finds an all apps cell by long-pressing down the drawer's grid until an app other than `exclude` lifts; its point.
-fn lift_from_all_apps(screen: &Screen, exclude: &str) -> Option<(f64, f64)> {
+/// Finds an all apps cell by long-pressing down the drawer's grid until an app other than `exclude` lifts; its point,
+/// or what the presses met when none lifts (the drawer's state, every press that lifted something or left the drag
+/// out of idle, the excluded app's presses with the menu after them, and how many presses met each surface).
+fn lift_from_all_apps(screen: &Screen, exclude: &str) -> Result<(f64, f64), String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut surfaces: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let progress = {
         let (code, answer) = common::ipc(&["appdrawer", "state"]);
         assert_eq!(code, 0);
@@ -617,18 +620,34 @@ fn lift_from_all_apps(screen: &Screen, exclude: &str) -> Option<(f64, f64)> {
     while y < screen.height {
         let mut x = 0.0;
         while x < screen.width {
-            if home(&["press", &screen.name, &number(x), &number(y)]) == "drawer" {
+            let surface = home(&["press", &screen.name, &number(x), &number(y)]);
+            *surfaces.entry(surface.clone()).or_default() += 1;
+            if surface == "drawer" {
                 sleep(Duration::from_millis(450));
                 let drag = state()["drag"].clone();
                 if drag["phase"] == "preDrag" && drag["source"]["container"] == "allApps" {
                     if drag["item"]["app"] != exclude {
-                        return Some((x, y));
+                        return Ok((x, y));
                     }
                     // The excluded app: let go in place; its menu stays up and takes the next press, so it closes.
                     home(&["cancel"]);
-                    let _ = common::ipc(&["appdrawer", "key", "escape"]);
+                    let escape = common::ipc(&["appdrawer", "key", "escape"]).1;
+                    if seen.len() < 40 {
+                        seen.push(format!(
+                            "({x}, {y}) the excluded {exclude}, then escape {:?}, the menu {}, the drag {}",
+                            escape.trim(),
+                            state()["menu"],
+                            state()["drag"]["phase"]
+                        ));
+                    }
                     x += step;
                     continue;
+                }
+                if drag["phase"] != "idle" && seen.len() < 40 {
+                    seen.push(format!(
+                        "({x}, {y}) {} from {} of {}",
+                        drag["phase"], drag["source"]["container"], drag["item"]["app"]
+                    ));
                 }
             }
             home(&["cancel"]);
@@ -636,11 +655,15 @@ fn lift_from_all_apps(screen: &Screen, exclude: &str) -> Option<(f64, f64)> {
         }
         y += step;
     }
-    None
+    Err(format!(
+        "the drawer: {}; the presses met {surfaces:?}; the drags: {seen:?}; the menu: {}",
+        common::ipc(&["appdrawer", "state"]).1.trim(),
+        state()["menu"]
+    ))
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn an_app_from_all_apps_spring_loads_the_desktop_and_lands_on_a_free_cell() {
     let _shell = start("all-apps");
     let screen = Screen::first();
@@ -655,7 +678,8 @@ fn an_app_from_all_apps_spring_loads_the_desktop_and_lands_on_a_free_cell() {
         .contains("\"state\":\"open\"")));
     };
     let carry = |target: (f64, f64), exclude: &str| -> Value {
-        let at = lift_from_all_apps(&screen, exclude).expect("an app lifts in all apps");
+        let at = lift_from_all_apps(&screen, exclude)
+            .unwrap_or_else(|met| panic!("an app lifts in all apps: {met}"));
         // Past 16 dp to a drag, then over the bar's desktop button for 600 ms (SPRING_LOAD_HOVER_MS 500).
         home(&["move", &number(at.0 + 40.0), &number(at.1 + 40.0), "100"]);
         sleep(Duration::from_millis(300));
@@ -709,7 +733,7 @@ fn an_app_from_all_apps_spring_loads_the_desktop_and_lands_on_a_free_cell() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_drop_on_remove_removes() {
     let _shell = start("remove");
     let screen = Screen::first();
@@ -753,7 +777,7 @@ fn finger_drag_from_here(rect: &Rect) -> String {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_pointer_drags_an_icon_to_another_cell_and_into_a_folder() {
     let shell = start("pointer");
     let screen = Screen::first();
@@ -826,7 +850,7 @@ fn a_pointer_drags_an_icon_to_another_cell_and_into_a_folder() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_pointer_s_right_click_on_a_desktop_icon_opens_its_menu() {
     let _shell = start("right-click");
     let screen = Screen::first();
@@ -925,7 +949,7 @@ fn placements(screen: &Screen) -> Vec<home_grid::Placement> {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn add_to_desktop_puts_an_app_on_the_first_free_cell_without_the_dev_hooks() {
     let _shell = start_without_dev("add-to-desktop");
     let screen = Screen::first();

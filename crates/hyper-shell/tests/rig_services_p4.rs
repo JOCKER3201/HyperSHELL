@@ -10,35 +10,34 @@ mod p4_keyboard_support;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use p4_keyboard_support::{
-    HINT_MULTILINE, PURPOSE_EMAIL, TextClient, TextEvent, keyboard, wait_for_state,
-};
+use p4_keyboard_support::{HINT_MULTILINE, PURPOSE_EMAIL, TextClient, keyboard, wait_for_state};
 use serde_json::Value;
 
 /// A mouse and a keyboard, no touchscreen, not in tablet mode.
 const INPUT: &str = r#"{"touch": false, "pointer": true, "keyboard": true, "tabletMode": false}"#;
 
 /// Every module of this build in the default order: the QML's (shell.qml's `allModules`), then the Rust shell's own
-/// (docs/SHELL-P5.md section 13, R4).
-const MODULES: [&str; 13] = [
+/// (docs/SHELL-P5.md section 13, R4; HyperDE's settings, docs/SETTINGS.md section 3.3).
+const MODULES: [&str; 12] = [
     "Wallpaper",
     "Notifications",
     "Shade",
     "AppDrawer",
     "Home",
-    "Recents",
-    "Navigation",
     "Osd",
     "PowerMenu",
     "Lock",
     "Keyboard",
     "Idle",
     "Screensaver",
+    "Settings",
 ];
 
-/// The IPC targets in registration order: `shell` and `frame` (docs/SHELL.md section 9), then the modules' (docs/SHELL.md
-/// section 28, docs/SHELL-P3.md section 5, docs/SHELL-P4.md section 5, docs/SHELL-P5.md section 11); PowerMenu has none;
-/// `dialogs` only with HYPER_SHELL_DEV=1.
+/// The IPC targets in registration order: `shell` and `frame` (docs/SHELL.md section 9), then the modules'
+/// (docs/SHELL.md section 28, docs/SHELL-P3.md section 5, docs/SHELL-P4.md section 5, docs/SHELL-P5.md section 11,
+/// docs/SETTINGS.md section 12.1); PowerMenu has none; `dialogs` only with HYPER_SHELL_DEV=1; last the embedded shell's
+/// `debug` target, always registered after the modules (embedded/start.rs). The overview and the navigation are
+/// HyperWM's: the shell has no `recents` or `navigation` target.
 const TARGETS: [&str; 13] = [
     "shell",
     "frame",
@@ -46,14 +45,28 @@ const TARGETS: [&str; 13] = [
     "shade",
     "appdrawer",
     "home",
-    "recents",
-    "navigation",
     "osd",
     "lock",
     "keyboard",
     "idle",
     "screensaver",
+    "settings",
+    "debug",
 ];
+
+/// The functions of the shell's `settings` target: it opens, raises, toggles and closes HyperDE's settings application
+/// (docs/SETTINGS.md section 12.1); the pages, the search and the layout report are the application's own IPC.
+const SETTINGS_FUNCTIONS: [&str; 4] = ["close", "open", "openWithToken", "toggle"];
+
+/// The names of a target's function lines (`name(params): type`), sorted.
+fn function_names(functions: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = functions
+        .iter()
+        .map(|line| line.split('(').next().unwrap_or_default().to_owned())
+        .collect();
+    names.sort();
+    names
+}
 
 /// Polls `condition` every 50 ms until it holds or `timeout` passes.
 fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
@@ -92,7 +105,7 @@ fn json(answer: &str) -> Value {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_shell_starts_with_every_module_and_answers_ipc_for_every_target() {
     let mut shell = common::start_shell(&[("HYPER_SHELL_INPUT", INPUT)], Duration::from_secs(60));
     assert!(
@@ -105,7 +118,7 @@ fn the_shell_starts_with_every_module_and_answers_ipc_for_every_target() {
     );
     sleep(Duration::from_secs(2));
     assert!(
-        shell.child.try_wait().unwrap().is_none(),
+        shell.rig.wait_compositor(Duration::ZERO).unwrap().is_none(),
         "the shell keeps running:\n{}",
         shell.log_text()
     );
@@ -125,6 +138,12 @@ fn the_shell_starts_with_every_module_and_answers_ipc_for_every_target() {
     for (name, functions) in &targets {
         assert!(!functions.is_empty(), "{name} lists no function");
     }
+    let settings = &targets
+        .iter()
+        .find(|(name, _)| name == "settings")
+        .expect("the settings target")
+        .1;
+    assert_eq!(function_names(settings), SETTINGS_FUNCTIONS, "{settings:?}");
 
     // Each target answers a call (queries only: nothing changes the rig's state).
     assert_eq!(
@@ -136,7 +155,6 @@ fn the_shell_starts_with_every_module_and_answers_ipc_for_every_target() {
         ("shade", "status"),
         ("appdrawer", "state"),
         ("home", "state"),
-        ("recents", "state"),
     ] {
         let (code, answer) = common::ipc(&[target, function]);
         assert_eq!(code, 0, "{target} {function}: {answer}");
@@ -146,11 +164,6 @@ fn the_shell_starts_with_every_module_and_answers_ipc_for_every_target() {
     assert_eq!(code, 0);
     assert!(count.trim().parse::<i64>().is_ok(), "{count:?}");
     // The dev functions refuse without HYPER_SHELL_DEV=1 (both QML files' text, docs/SHELL-P4.md section 5).
-    assert_eq!(
-        common::ipc(&["navigation", "swipe", ""]).0,
-        0,
-        "navigation answers"
-    );
     assert_eq!(
         common::ipc(&["lock", "isLocked"]),
         (0, "false\n".to_owned())
@@ -182,17 +195,13 @@ fn the_shell_starts_with_every_module_and_answers_ipc_for_every_target() {
 
 /// A touchscreen in tablet mode: the keyboards show.
 const TABLET: &str = r#"{"touch":true,"pointer":false,"keyboard":true,"tabletMode":true}"#;
-/// `XKB_KEY_a`.
-const KEYSYM_A: u32 = 0x61;
-/// The real modifier Control's bit in a keymap's modifier mask (Shift, Lock, Control, ...).
-const CONTROL_MASK: u32 = 1 << 2;
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
-fn the_input_method_and_the_virtual_keyboard_reach_a_text_client() {
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
+fn the_input_method_reaches_a_text_client() {
     // The desktop keyboard on the output new windows open on (HTK-1, focused at the rig's start), so that the client
     // needs no move: HTK-1 as a 13.3-inch screen.
-    let _shell = common::start_shell(
+    let shell = common::start_shell(
         &[
             ("HYPER_SHELL_DEV", "1"),
             ("HYPER_SHELL_INPUT", TABLET),
@@ -201,9 +210,11 @@ fn the_input_method_and_the_virtual_keyboard_reach_a_text_client() {
                 r#"{"HTK-1":{"diagonal":13.3},"HTK-2":{"diagonal":13.3}}"#,
             ),
             ("HYPER_SHELL_MODULES", "Keyboard"),
+            ("HYPERTK_LOG", p4_keyboard_support::LOG_FILTER),
         ],
         Duration::from_secs(60),
     );
+    p4_keyboard_support::follow_log(&shell);
     let wait = Duration::from_secs(20);
     let client = TextClient::open(
         "hyper-shell-rig-text-services",
@@ -217,7 +228,6 @@ fn the_input_method_and_the_virtual_keyboard_reach_a_text_client() {
     });
     assert_eq!(state["available"]["inputMethod"], true, "{state}");
     assert_eq!(state["available"]["inputMethodReason"], "", "{state}");
-    assert_eq!(state["available"]["virtualKeyboard"], true, "{state}");
     let method = &state["inputMethod"];
     assert_eq!(method["contentHint"], HINT_MULTILINE, "{state}");
     assert_eq!(method["contentPurpose"], PURPOSE_EMAIL, "{state}");
@@ -235,27 +245,9 @@ fn the_input_method_and_the_virtual_keyboard_reach_a_text_client() {
         "the client received {:?}",
         client.events.borrow()
     );
-    // A shortcut through the virtual keyboard: Control latched, then a; the key arrives with Control held.
-    client.clear();
-    assert_eq!(keyboard(&["tap", "ctrl"]), "ok");
-    assert_eq!(keyboard(&["tap", "a"]), "ok");
-    let controlled_a = |events: &[TextEvent]| {
-        events.iter().any(|event| {
-            matches!(
-                event,
-                TextEvent::Key {
-                    keysym: KEYSYM_A,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers & CONTROL_MASK != 0
-            )
-        })
-    };
-    assert!(
-        client.wait_for(wait, || controlled_a(&client.events.borrow())),
-        "the client received {:?}",
-        client.events.borrow()
-    );
+    // The virtual keyboard's half (Control latched, then a, arriving at the client as a key with Control held) is not
+    // checked: inside HyperWM the shell reaches a client's text field through the compositor's text input (the embed
+    // contract), and contract 1.6 has no call that sends a virtual key or keymap, so keys without a text field to
+    // commit to have no path (services/input_method.rs logs it).
     client.close();
 }

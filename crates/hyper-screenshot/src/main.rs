@@ -10,8 +10,8 @@
 //!
 //! The module list is fixed by the contract; private submodules may be added inside any module's directory.
 
-// The only `unsafe` is `libc::getuid` (lock.rs), `libc::localtime_r` (paths.rs) and, in a test, `libc::raise`
-// (session.rs).
+// The only `unsafe` is `libc::getuid` (lock.rs), `libc::localtime_r` (paths.rs), `libc::kill` (scroll/binds.rs) and,
+// in a test, `libc::raise` (session.rs).
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod canvas;
@@ -21,7 +21,7 @@ mod clipboard;
 mod colorpicker;
 mod config;
 mod encode;
-mod hyprland;
+mod hyperwm;
 mod lock;
 mod notify;
 mod paths;

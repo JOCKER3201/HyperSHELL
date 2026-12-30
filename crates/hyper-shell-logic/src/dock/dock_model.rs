@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::core::drag_targets::{DockZone, DockZoneItem};
 use crate::core::home_items::{Kind, Resolved};
+use crate::core::profile;
 use crate::geometry::{Point, Rect};
 use crate::js::round;
 
@@ -190,6 +191,9 @@ pub fn content_length(icon_size: f64, spacing: f64, apps: i32, buttons: Option<i
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlaceInput {
     pub vertical: bool,
+    /// What the strip adds on its window side beyond the dock's own thickness: the frame's band on the dock's edge.
+    /// The icons stand `lead` plus their margin from the strip's window-side edge (`profile::dock_icon_offset`).
+    pub lead: f64,
     pub strip: Rect,
     pub span: Rect,
     pub icon_size: f64,
@@ -214,13 +218,14 @@ pub struct Placement {
 
 pub fn place(input: &PlaceInput) -> Placement {
     let vertical = input.vertical;
-    let padding = (((if vertical {
+    let across = if vertical {
         input.strip.width
     } else {
         input.strip.height
-    }) - input.icon_size)
-        / 2.0)
-        .max(0.0);
+    };
+    // The clear space beside the icons, which the along-axis room keeps clear at the ends.
+    let padding = profile::dock_icon_margin(across, input.icon_size, input.lead);
+    let offset = profile::dock_icon_offset(across, input.icon_size, input.lead);
     let buttons = input.buttons.unwrap_or(1);
     let wanted = content_length(input.icon_size, input.spacing, input.apps, Some(buttons));
     let span_start = if vertical { input.span.y } else { input.span.x };
@@ -234,7 +239,7 @@ pub fn place(input: &PlaceInput) -> Placement {
     let start = span_start + (span_length - length) / 2.0;
     let content = if vertical {
         Rect {
-            x: input.strip.x + padding,
+            x: input.strip.x + offset,
             y: start,
             width: input.icon_size,
             height: length,
@@ -242,7 +247,7 @@ pub fn place(input: &PlaceInput) -> Placement {
     } else {
         Rect {
             x: start,
-            y: input.strip.y + padding,
+            y: input.strip.y + offset,
             width: length,
             height: input.icon_size,
         }
@@ -655,6 +660,7 @@ mod tests {
     fn column() -> PlaceInput {
         PlaceInput {
             vertical: true,
+            lead: 0.0,
             strip: Rect::new(1844.0, 0.0, 56.0, 1080.0),
             span: Rect::new(20.0, 30.0, 1824.0, 1030.0),
             icon_size: 44.0,
@@ -697,6 +703,7 @@ mod tests {
     fn row_at_the_bottom() {
         let placed = dock_model::place(&PlaceInput {
             vertical: false,
+            lead: 0.0,
             strip: Rect::new(0.0, 1850.0, 1080.0, 64.0),
             span: Rect::new(0.0, 24.0, 1080.0, 1826.0),
             icon_size: 48.0,
@@ -999,6 +1006,7 @@ mod tests {
     fn zone_of_a_row() {
         let placement = dock_model::place(&PlaceInput {
             vertical: false,
+            lead: 0.0,
             strip: Rect::new(0.0, 1216.0, 800.0, 64.0),
             span: Rect::new(10.0, 24.0, 780.0, 1192.0),
             icon_size: 48.0,

@@ -14,22 +14,19 @@
 // layout the rig offers (the press router's answers, `editTap` of the dev IPC, probed over every page); `ipc shade
 // pages` and `page 2` once the library's tiles fill more than a page; a click with `hypertk-pointer` on the Bluetooth
 // tile's body opens its details (`status` ends in `bluetooth`); Escape closes the details, then the shade. The rig has
-// no bluetoothd, so the test owns `org.bluez` on the rig's bus (the shell's system bus) with the fake of
+// no bluetoothd, so the test owns `org.bluez` on the shell's private system bus with the fake of
 // tests/tiles_network_support/fake_service.rs: an adapter, powered, and a connected device, which offer the tile.
 //
-// The rig's Hyprland gets HyperDE's layer rules for the shell (tests/common applies them before every shell starts:
-// the desktop and the frame, raised into the overlay layer while the shade is out, stay under the shell's other
-// overlays); without them the frame, moved into the overlay layer after the shade's window was made, is drawn over
-// the shade's content, in the rig as in a Hyprland without HyperDE's configuration. The shell runs the modules the
-// shade needs (`HYPER_SHELL_MODULES=Wallpaper,Notifications,Shade`).
+// The shell is the rig's compositor (tests/common starts it in a rig of its own); its windows are scene elements,
+// listed by the shell's `debug layers` (tests/common's `layers`). The shell runs the modules the shade needs
+// (`HYPER_SHELL_MODULES=Wallpaper,Notifications,Shade`).
 //
 // Expected geometry comes from hyper-shell-logic's `density`, `profile` and `shade_layout` (the verified port of the
-// QML's JS) with the outputs as `hyprctl monitors -j` reports them and the default settings; colours from `baseline.js`
-// (dark, seed #6750A4). The brightness slider shows on the built-in panel's output or on the only one
+// QML's JS) with the outputs as `hyperctl monitors -j` reports them and the default settings; colours from
+// `baseline.js` (dark, seed #6750A4). The brightness slider shows on the built-in panel's output or on the only one
 // (QuickSettingsContent.qml): with the rig's two outputs it is hidden, which the test checks; the slider itself is
-// checked in a rig of one output, run once at scale 1 and once at 1.5:
-//   cargo xtask rig run --instance <name> --output 1280x720@1 -- cargo test --offline -p hyper-shell --test rig_shade \
-//     -- --ignored --test-threads=1
+// checked in a rig of one output, started by the test once at scale 1 and once at 1.5:   cargo test --offline -p
+// hyper-shell --test rig_shade -- --ignored --test-threads=1
 //
 // Owner: p2-shade.
 
@@ -65,11 +62,11 @@ const DESK: Inputs = Inputs {
 /// The shade's namespace.
 const SHADE: &str = "hyper-shell:shade";
 
-/// A monitor as `hyprctl monitors -j` reports it.
+/// A monitor as `hyperctl monitors -j` reports it.
 #[derive(Clone, Debug)]
 struct Monitor {
     name: String,
-    /// The monitor's place in the layout (logical px), where `hyprctl layers` counts from.
+    /// The monitor's place in the layout (logical px), where `hyperctl layers` counts from.
     x: i32,
     y: i32,
     width: f64,
@@ -122,7 +119,7 @@ impl Monitor {
     }
 }
 
-/// The rig's monitors (`hyprctl monitors -j`).
+/// The rig's monitors (`hyperctl monitors -j`).
 fn monitors() -> Vec<Monitor> {
     common::monitors()
         .iter()
@@ -197,7 +194,7 @@ fn shade(args: &[&str]) -> String {
     out.trim_end_matches('\n').to_owned()
 }
 
-/// The shade's layer surface on an output, when mapped, in the output's logical px (`hyprctl layers` gives the
+/// The shade's layer surface on an output, when mapped, in the output's logical px (`hyperctl layers` gives the
 /// layout's).
 fn shade_layer(output: &str) -> Option<common::LayerInfo> {
     let monitor = monitors()
@@ -217,7 +214,7 @@ fn shade_layer(output: &str) -> Option<common::LayerInfo> {
 /// while after the last step).
 fn pointer(monitor: &Monitor, steps: &[String]) {
     let (width, height) = monitor.logical();
-    let status = Command::new(common::hypertk_program(
+    let status = crate::common::rig_command(common::hypertk_program(
         "hypertk-pointer",
         "HYPERTK_POINTER",
     ))
@@ -248,7 +245,7 @@ fn click(monitor: &Monitor, (x, y): (f64, f64)) {
 
 /// `hypertk-keyboard key CHORD`.
 fn key(chord: &str) {
-    let status = Command::new(common::hypertk_program(
+    let status = crate::common::rig_command(common::hypertk_program(
         "hypertk-keyboard",
         "HYPERTK_KEYBOARD",
     ))
@@ -262,6 +259,17 @@ fn key(chord: &str) {
 /// it); the frame and its panel come with every screen.
 const MODULES: &str = "Wallpaper,Notifications,Shade";
 
+/// What a page settle that only the screenshots advance means: the shell's window was rendered for each screenshot,
+/// but the frames its window clock asks for while the 250 ms settle runs (`Host::schedule_frame`, then
+/// `RenderOutcome::needs_frame`) produced no frame, so the pager's animation ticks once per screenshot and the first
+/// screenshot still shows the old page. Which side drops the request is not pinned: HyperWM's frame scheduling on the
+/// nested headless output, or HyperTK's embedded `frames_requested` bookkeeping (an output stays marked as requested
+/// after `needs_frame` until `Shell::render` runs, and no further `schedule_frame` is sent for it meanwhile).
+const NO_FRAMES: &str = "the shell's window was rendered only for the screenshots; its own frame requests \
+(Host::schedule_frame / RenderOutcome::needs_frame) produced no frame, so the page's 250 ms settle advanced only when a \
+second screenshot forced another render. The cause is in HyperWM's frame scheduling on the nested headless output or in \
+HyperTK's embedded frames_requested bookkeeping (not yet pinned)";
+
 /// The shade's empty space at the bottom of its layer (logical px of the output): three points across it, 8 px above
 /// the bottom (the single shade's content ends far above it; the split shade's notifications are short).
 fn empty_space(layer: &common::LayerInfo) -> [(f64, f64); 3] {
@@ -270,7 +278,7 @@ fn empty_space(layer: &common::LayerInfo) -> [(f64, f64); 3] {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_shade_opens_and_closes_on_every_output() {
     let _shell = common::start_shell(
         &[
@@ -498,8 +506,24 @@ fn shown_value(track: &Track, monitor: &Monitor) -> f64 {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_brightness_slider_follows_a_fixture_backlight() {
+    // The rig's two outputs (the slider hidden on both), then a rig of one output at scale 1 and one at 1.5. The 1.5
+    // case uses a 1920x1080 mode (1280x720 logical): HyperWM only takes a scale that gives whole logical pixels, so
+    // 1280x720 at 1.5 (853.33 logical px wide) would settle at the nearest valid scale (1.6) and never reach the
+    // configured one.
+    brightness_slider_on(common::default_outputs());
+    for (width, height, scale) in [(1280, 720, 1.0), (1920, 1080, 1.5)] {
+        brightness_slider_on(vec![common::RigOutput {
+            width,
+            height,
+            scale,
+        }]);
+    }
+}
+
+/// The brightness slider against a fixture backlight in a rig of `outputs`.
+fn brightness_slider_on(outputs: Vec<common::RigOutput>) {
     let dir = common::test_dir("backlight");
     let device = dir.join("backlight").join("rig_backlight");
     std::fs::create_dir_all(&device).expect("the fixture tree");
@@ -512,18 +536,19 @@ fn the_brightness_slider_follows_a_fixture_backlight() {
         std::fs::write(device.join(file), format!("{value}\n")).expect("a fixture file");
     }
     let backlight_dir = dir.join("backlight");
-    let _shell = common::start_shell_in(
-        &dir,
-        &[
-            ("HYPER_SHELL_INPUT", INPUT),
-            ("HYPER_SHELL_MODULES", MODULES),
+    let _shell = common::start_shell_with(common::ShellStart {
+        dir: Some(dir.clone()),
+        env: vec![
+            ("HYPER_SHELL_INPUT".to_owned(), INPUT.to_owned()),
+            ("HYPER_SHELL_MODULES".to_owned(), MODULES.to_owned()),
             (
-                "HYPER_SHELL_BACKLIGHT_DIR",
-                backlight_dir.to_str().expect("a UTF-8 path"),
+                "HYPER_SHELL_BACKLIGHT_DIR".to_owned(),
+                backlight_dir.to_str().expect("a UTF-8 path").to_owned(),
             ),
         ],
-        Duration::from_secs(30),
-    );
+        outputs,
+        ..common::ShellStart::default()
+    });
     let monitors = monitors();
     for monitor in &monitors {
         // QuickSettingsContent's showBrightness: the built-in panel's output, or the only one.
@@ -726,7 +751,7 @@ fn tiles_on_every_page(layer: &common::LayerInfo, screen: &str) -> Vec<BTreeMap<
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn quick_settings_pages_and_the_bluetooth_details() {
     let bluez = fake_service::FakeService::start(fake_service::Kind::Bluez, fake_service::bluez());
     let shell = common::start_shell(
@@ -843,15 +868,28 @@ fn quick_settings_pages_and_the_bluetooth_details() {
             )
         })
         .collect();
-    let changed = samples
-        .iter()
-        .filter(|&&(x, y)| {
-            distance(
-                pixel_at(&before, monitor.scale, x, y),
-                pixel_at(&after, monitor.scale, x, y),
-            ) > 8
-        })
-        .count();
+    let changed_in = |shot: &(u32, u32, Vec<u8>)| {
+        samples
+            .iter()
+            .filter(|&&(x, y)| {
+                distance(
+                    pixel_at(&before, monitor.scale, x, y),
+                    pixel_at(shot, monitor.scale, x, y),
+                ) > 8
+            })
+            .count()
+    };
+    let changed = changed_in(&after);
+    if changed < 2 {
+        // Not page 2 yet: a second screenshot tells a settle that got no frames from a page that is not drawn.
+        sleep(Duration::from_millis(400));
+        let again = common::screenshot(&screen);
+        assert!(
+            changed_in(&again) < 2,
+            "{NO_FRAMES} (page 2 under ({}, {middle}))",
+            bt.left
+        );
+    }
     assert!(changed >= 2, "page 2 under ({}, {middle})", bt.left);
     assert_eq!(shade(&["page", "1"]), format!("1/{count}"));
     sleep(Duration::from_millis(600));
@@ -889,23 +927,24 @@ fn quick_settings_pages_and_the_bluetooth_details() {
     assert!(!log().contains("panicked"), "{}", log());
 }
 
-/// tests/common's safety defaults: a shell under test never gets the machine's rfkill, LEDs or backlight unless a test
-/// names its own stand-in (and then that one).
+/// tests/common's safety defaults: a shell under test never gets the machine's rfkill, LEDs, backlight or printers
+/// unless a test names its own stand-in (and then that one); its compositor environment also names the test's private
+/// system bus, the source tree's data directory and the settings application next to the shell.
 #[test]
 fn shells_under_test_get_the_safety_defaults() {
     let dir = common::test_dir("safety-defaults");
-    let env_of = |command: &Command| -> BTreeMap<String, String> {
-        command
-            .get_envs()
-            .filter_map(|(name, value)| {
-                Some((
+    let env_of = |env: Vec<(std::ffi::OsString, std::ffi::OsString)>| -> BTreeMap<String, String> {
+        env.into_iter()
+            .map(|(name, value)| {
+                (
                     name.to_string_lossy().into_owned(),
-                    value?.to_string_lossy().into_owned(),
-                ))
+                    value.to_string_lossy().into_owned(),
+                )
             })
             .collect()
     };
-    let env = env_of(&common::spawn_command(&dir, &[]));
+    let bus = std::ffi::OsStr::new("unix:path=/rig/bus");
+    let env = env_of(common::compositor_env(&dir, &[], Some(bus)));
     let rfkill = &env["HYPER_SHELL_RFKILL"];
     assert!(rfkill.starts_with(&dir.display().to_string()), "{rfkill}");
     for name in ["HYPER_SHELL_LEDS_DIR", "HYPER_SHELL_BACKLIGHT_DIR"] {
@@ -916,6 +955,29 @@ fn shells_under_test_get_the_safety_defaults() {
             0,
             "{name} is empty"
         );
+    }
+    for name in common::SAFETY_VARIABLES {
+        assert!(env.contains_key(name), "{name}");
+    }
+    assert_eq!(env["DBUS_SYSTEM_BUS_ADDRESS"], "unix:path=/rig/bus");
+    assert_eq!(
+        env["HYPER_SHELL_DATA_DIR"],
+        common::data_dir().display().to_string()
+    );
+    assert_eq!(
+        env["HYPER_SHELL_SETTINGS_PROGRAM"],
+        common::settings_program_path().display().to_string()
+    );
+    assert_eq!(env["HYPERTK_LOG"], "info");
+    // Nothing of the caller's session: the rig gives the compositor its display, bus, runtime directory and home.
+    for name in [
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+    ] {
+        assert!(!env.contains_key(name), "{name} is the rig's to give");
     }
     // The stand-in lists two radios and never touches /dev/rfkill.
     let listing = Command::new(rfkill)
@@ -928,37 +990,17 @@ fn shells_under_test_get_the_safety_defaults() {
         String::from_utf8_lossy(&listing.stdout),
         common::rfkill_listing(false)
     );
-    // The QML shell sets the backlight with the program `brightnessctl`: the one that finds no device comes first in
-    // its `PATH`, the same defaults hold, and a test's own `PATH` is left alone.
-    let qml = std::path::Path::new("/qml");
-    let env = env_of(&common::qml_command(&dir, qml, &[]));
-    let path = std::env::split_paths(&env["PATH"]).next().expect("a PATH");
-    assert_eq!(path, common::safety_bin(&dir));
-    let status = Command::new(path.join("brightnessctl"))
-        .args(["-q", "-c", "backlight", "set", "80%"])
-        .env_clear()
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(1), "it finds no device");
-    for name in common::SAFETY_VARIABLES {
-        assert!(env.contains_key(name), "{name}");
-    }
-    let env = env_of(&common::qml_command(
+    // A test's own stand-in wins, and its other variables come last.
+    let env = env_of(common::compositor_env(
         &dir,
-        qml,
         &[
-            ("PATH", "/scene/bin"),
-            ("HYPER_SHELL_RFKILL", "/scene/rfkill"),
+            ("HYPER_SHELL_BACKLIGHT_DIR", "/fixture/backlight"),
+            ("HYPERTK_LOG", "debug"),
         ],
-    ));
-    assert_eq!(env["PATH"], "/scene/bin");
-    assert_eq!(env["HYPER_SHELL_RFKILL"], "/scene/rfkill");
-    // A test's own stand-in wins.
-    let env = env_of(&common::spawn_command(
-        &dir,
-        &[("HYPER_SHELL_BACKLIGHT_DIR", "/fixture/backlight")],
+        Some(bus),
     ));
     assert_eq!(env["HYPER_SHELL_BACKLIGHT_DIR"], "/fixture/backlight");
+    assert_eq!(env["HYPERTK_LOG"], "debug");
     assert!(env.contains_key("HYPER_SHELL_RFKILL"));
     // HyperTK's helpers are looked for in this test's own target directory first.
     let own = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))

@@ -141,7 +141,7 @@ pub fn entry_id(desktop_file_id: &str) -> String {
         .to_string()
 }
 
-// The desktops of XDG_CURRENT_DESKTOP, lowercased, which name the desktop-specific files ("hyprland-mimeapps.list").
+// The desktops of XDG_CURRENT_DESKTOP, lowercased, which name the desktop-specific files ("hyperde-mimeapps.list").
 pub fn desktop_names(current: &str) -> Vec<String> {
     current
         .split(':')
@@ -563,24 +563,24 @@ mod tests {
     fn mimeapps_files_in_specification_order() {
         let env = Env::new(&[
             ("HOME", "/users/u"),
-            ("XDG_CURRENT_DESKTOP", "Hyprland:Other"),
+            ("XDG_CURRENT_DESKTOP", "HyperDE:Other"),
         ]);
         assert_eq!(
             default_apps::mimeapps_files(&env),
             [
-                "/users/u/.config/hyprland-mimeapps.list",
+                "/users/u/.config/hyperde-mimeapps.list",
                 "/users/u/.config/other-mimeapps.list",
                 "/users/u/.config/mimeapps.list",
-                "/etc/xdg/hyprland-mimeapps.list",
+                "/etc/xdg/hyperde-mimeapps.list",
                 "/etc/xdg/other-mimeapps.list",
                 "/etc/xdg/mimeapps.list",
-                "/users/u/.local/share/applications/hyprland-mimeapps.list",
+                "/users/u/.local/share/applications/hyperde-mimeapps.list",
                 "/users/u/.local/share/applications/other-mimeapps.list",
                 "/users/u/.local/share/applications/mimeapps.list",
-                "/usr/local/share/applications/hyprland-mimeapps.list",
+                "/usr/local/share/applications/hyperde-mimeapps.list",
                 "/usr/local/share/applications/other-mimeapps.list",
                 "/usr/local/share/applications/mimeapps.list",
-                "/usr/share/applications/hyprland-mimeapps.list",
+                "/usr/share/applications/hyperde-mimeapps.list",
                 "/usr/share/applications/other-mimeapps.list",
                 "/usr/share/applications/mimeapps.list",
             ]
@@ -611,17 +611,17 @@ mod tests {
 
     #[test]
     fn terminal_list_files_skip_the_users_data() {
-        let env = Env::new(&[("HOME", "/users/u"), ("XDG_CURRENT_DESKTOP", "Hyprland")]);
+        let env = Env::new(&[("HOME", "/users/u"), ("XDG_CURRENT_DESKTOP", "HyperDE")]);
         assert_eq!(
             default_apps::terminal_list_files(&env),
             [
-                "/users/u/.config/hyprland-xdg-terminals.list",
+                "/users/u/.config/hyperde-xdg-terminals.list",
                 "/users/u/.config/xdg-terminals.list",
-                "/etc/xdg/hyprland-xdg-terminals.list",
+                "/etc/xdg/hyperde-xdg-terminals.list",
                 "/etc/xdg/xdg-terminals.list",
-                "/usr/local/share/xdg-terminal-exec/hyprland-xdg-terminals.list",
+                "/usr/local/share/xdg-terminal-exec/hyperde-xdg-terminals.list",
                 "/usr/local/share/xdg-terminal-exec/xdg-terminals.list",
-                "/usr/share/xdg-terminal-exec/hyprland-xdg-terminals.list",
+                "/usr/share/xdg-terminal-exec/hyperde-xdg-terminals.list",
                 "/usr/share/xdg-terminal-exec/xdg-terminals.list",
             ]
         );

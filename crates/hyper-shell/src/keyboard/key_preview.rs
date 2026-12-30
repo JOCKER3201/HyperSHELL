@@ -145,7 +145,7 @@ impl KeyPreview {
         let bubble = Rectangle::new();
         effect.add_child(&bubble);
         bubble.anchors().fill(Some(&effect));
-        cloned!(profile => bubble.radius.bind(move || profile.dp(12.0) as f32));
+        cloned!(profile => bubble.radius.bind(move || profile.surface_radius(12.0) as f32));
         cloned!(theme => bubble.color.bind(move || theme.surface_container_highest.get()));
 
         let letter = icon::text(shell);

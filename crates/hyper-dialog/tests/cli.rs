@@ -1,8 +1,8 @@
-// hyper-shell, no QML counterpart: the program's command line as Hyprland and the shell's users meet it, run as a
+// hyper-shell, no QML counterpart: the program's command line as HyperWM and the shell's users meet it, run as a
 // process (no window opens in any of these: the arguments are refused or answered before a connection is made).
 //
-// Expected values come from docs/DIALOG.md section 4 and the installed hyprland-qtutils' observed messages
-// (`invalid arg ARG`, `--X requires a parameter`, exit status 1, nothing on stdout).
+// Expected values come from docs/DIALOG.md section 4, hyper-dialog's contract (`invalid arg ARG`, `--X requires a
+// parameter`, exit status 1, nothing on stdout).
 
 use std::process::{Command, Output, Stdio};
 
@@ -94,12 +94,12 @@ fn without_a_display_a_dialog_fails_on_stderr_alone() {
 
 #[test]
 fn the_program_name_does_not_matter() {
-    // Installed as `hyprland-dialog` (a link to this program) it behaves the same.
+    // Installed as `hyperwm-dialog` (a link to this program) it behaves the same.
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("cli-link-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a test directory");
-    let link = dir.join("hyprland-dialog");
+    let link = dir.join("hyperwm-dialog");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hyper-dialog"), &link).expect("a link");
     let output = Command::new(&link)
         .args(["--bogus"])

@@ -276,18 +276,12 @@ fn disk_row(
         item.height.bind(move || dp(72.0) as f32);
     }
     let top = {
-        let (index, dp) = (delegate.index.clone(), dp.clone());
-        Memo::new(move || dp(if index.get() == 0 { 20.0 } else { 4.0 }) as f32)
+        let (index, profile) = (delegate.index.clone(), profile.clone());
+        Memo::new(move || profile.group_radius(index.get() == 0) as f32)
     };
     let bottom = {
-        let (index, mounts, dp) = (delegate.index.clone(), mounts.clone(), dp.clone());
-        Memo::new(move || {
-            dp(if index.get() + 1 == mounts.with(Vec::len) {
-                20.0
-            } else {
-                4.0
-            }) as f32
-        })
+        let (index, mounts, profile) = (delegate.index.clone(), mounts.clone(), profile.clone());
+        Memo::new(move || profile.group_radius(index.get() + 1 == mounts.with(Vec::len)) as f32)
     };
     let round = |r: &Rectangle| {
         let value = top.clone();
@@ -368,8 +362,8 @@ fn disk_row(
     item.add_child(&ring);
     ring.anchors().fill(Some(&item));
     {
-        let dp = dp.clone();
-        ring.radius.bind(move || dp(8.0) as f32);
+        let profile = profile.clone();
+        ring.radius.bind(move || profile.surface_radius(8.0) as f32);
     }
     ring.color.set(Color::TRANSPARENT);
     {

@@ -124,7 +124,7 @@ impl QsEditPanel {
         background.anchors().fill(Some(&item));
         background
             .radius
-            .bind(cloned!(profile => move || profile.dp(28.0) as f32));
+            .bind(cloned!(profile => move || profile.surface_radius(28.0) as f32));
         background
             .color
             .bind(cloned!(theme => move || theme.surface_container_low.get()));
@@ -258,7 +258,7 @@ impl QsEditPanel {
                 card.width.bind(move || width.get());
             }
             card.radius
-                .bind(cloned!(profile => move || profile.dp(20.0) as f32));
+                .bind(cloned!(profile => move || profile.surface_radius(20.0) as f32));
             card.color
                 .bind(cloned!(theme => move || theme.surface_container_high.get()));
 

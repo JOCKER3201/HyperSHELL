@@ -1,7 +1,8 @@
-// hyper-shell, no QML counterpart: fake system services for p2-osd-power-tray-dialogs' rig tests, on the rig's private
-// bus that the shell under test uses as its system bus (tests/common's `spawn_command` points the shell's
-// `DBUS_SYSTEM_BUS_ADDRESS` at it): polkit's Authority, NetworkManager's AgentManager, BlueZ's AgentManager1 with one
-// adapter and one device, logind's power actions, and a StatusNotifierItem (on the same bus, the shell's session bus).
+// hyper-shell, no QML counterpart: fake system services for p2-osd-power-tray-dialogs' rig tests, on the test's private
+// bus that the shell under test uses as its system bus (tests/common's `system_bus_address`, which a shell start gives
+// the shell as `DBUS_SYSTEM_BUS_ADDRESS`; it exists before the start, so a fake owns its name before the shell looks):
+// polkit's Authority, NetworkManager's AgentManager, BlueZ's AgentManager1 with one adapter and one device, logind's
+// power actions, and a StatusNotifierItem (on the rig's bus, the shell's session bus).
 // Written from the interface descriptions, as HyperTK's fakes are (crates/svc-polkit, svc-network and svc-bluetooth
 // tests/support): polkit 128's data/org.freedesktop.PolicyKit1.Authority.xml and ...AuthenticationAgent.xml,
 // NetworkManager's org.freedesktop.NetworkManager.AgentManager.xml and ...SecretAgent.xml, BlueZ 5.88's
@@ -77,19 +78,27 @@ type Handler = Box<dyn Fn(&Incoming<'_>) + Send + 'static>;
 pub struct Fake {
     pub connection: zbus::blocking::Connection,
     calls: Arc<Mutex<Vec<Call>>>,
-}
-
-/// The rig's bus (the test's session bus, the shell's system and session bus).
-pub fn rig_bus_address() -> String {
-    std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus")
+    /// The test's private system bus, held for a fake system service ([`crate::common::system_bus`]); dropped after
+    /// the connection.
+    _bus: Option<Arc<hypertk_dbus::testing::PrivateBus>>,
 }
 
 impl Fake {
+    /// A fake system service: owns `names` on the shell's system bus ([`crate::common::system_bus_address`]); may start
+    /// before the shell.
     pub fn start(names: &[&str], handler: Handler) -> Fake {
-        let connection = zbus::blocking::connection::Builder::address(rig_bus_address().as_str())
-            .expect("the rig's bus address")
+        let bus = crate::common::system_bus();
+        let mut fake = Fake::start_on(bus.address(), names, handler);
+        fake._bus = Some(bus);
+        fake
+    }
+
+    /// A fake service owning `names` on the bus at `address`.
+    pub fn start_on(address: &str, names: &[&str], handler: Handler) -> Fake {
+        let connection = zbus::blocking::connection::Builder::address(address)
+            .expect("the bus's address")
             .build()
-            .expect("connect to the rig's bus");
+            .expect("connect to the bus");
         for name in names {
             connection
                 .request_name(*name)
@@ -120,7 +129,11 @@ impl Fake {
                 handler(&incoming);
             }
         });
-        Fake { connection, calls }
+        Fake {
+            connection,
+            calls,
+            _bus: None,
+        }
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -543,7 +556,8 @@ fn pixmap(size: i32, argb: [u8; 4]) -> Vec<(i32, i32, Vec<u8>)> {
 
 /// A fake tray item owning `name`: `org.kde.StatusNotifierItem` at `/StatusNotifierItem` (status Active, a solid
 /// pixmap of colour `argb`, a menu at `/MenuBar` with two entries) and `com.canonical.dbusmenu`; it registers with the
-/// watcher once one answers (`RegisterStatusNotifierItem`).
+/// watcher once one answers (`RegisterStatusNotifierItem`). On the rig's bus (the shell's session bus), so a shell
+/// must run.
 pub fn tray_item(name: &str, argb: [u8; 4]) -> Fake {
     let item_props = move || -> HashMap<String, OwnedValue> {
         HashMap::from([
@@ -560,7 +574,8 @@ pub fn tray_item(name: &str, argb: [u8; 4]) -> Fake {
             ),
         ])
     };
-    Fake::start(
+    Fake::start_on(
+        &crate::common::rig_bus(),
         &[name],
         Box::new(move |call| {
             let body = call.message.body();

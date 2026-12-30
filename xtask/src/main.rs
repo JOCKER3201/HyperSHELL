@@ -1,13 +1,9 @@
-// hyper-shell, no QML counterpart.
+// hyper-shell, no upstream counterpart.
 //
 //! `cargo xtask`: hyper-shell workspace tasks. `license-check`, `check-glibc` and `rig` (HyperTK's test rig) are
-//! the tasks of HyperTK's `hypertk-xtask` library, applied to this workspace; `shell` and `compare` run the QML shell
-//! and the Rust shell in that rig ([`shells`]), through the P2 and P3 scenes ([`scenes`]), and measure the
-//! differences ([`report`]).
+//! the tasks of HyperTK's `hypertk-xtask` library, applied to this workspace; `shell` starts the shell in that rig
+//! ([`shells`]) and reaches the rig it started.
 
-mod fixture_tray;
-mod report;
-mod scenes;
 mod shells;
 
 use std::path::Path;
@@ -23,15 +19,7 @@ fn main() -> ExitCode {
     let root =
         hypertk_xtask::workspace_root(manifest_dir).unwrap_or_else(|| manifest_dir.join(".."));
     match args.first().map(String::as_str) {
-        Some(task @ ("shell" | "compare")) => shells::run_cli(task, &args[1..], &root),
-        // Run by `compare` inside the rig: the tray scene's item.
-        Some("fixture-tray-item") => match fixture_tray::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("xtask fixture-tray-item: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        Some("shell") => shells::run_cli(&args[1..], &root),
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}{}", shells::USAGE);
             hypertk_xtask::cli::run(&args, &root)

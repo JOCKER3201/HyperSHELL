@@ -11,6 +11,8 @@ pub mod dim;
 pub mod gamepads;
 pub mod keys;
 pub mod policy;
+#[cfg(test)]
+pub(crate) mod recording_host;
 pub mod screensaver_service;
 pub mod settings;
 pub mod source;
@@ -19,7 +21,7 @@ pub mod system;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hypertk::{IpcHandler, IpcServer, IpcType, IpcValue, Memo, Prop, Signal, Subscription};
 use serde_json::{Value, json};
@@ -29,7 +31,9 @@ use self::gamepads::GamepadActivity;
 use self::policy::{FadeKind, PolicyAction, PolicyInput, Stage, Timeline, Timeouts};
 use self::screensaver_service::{ScreenSaverRequest, ScreenSaverService};
 use self::settings::IdleSettings;
-use self::source::{DisplayPower, HyprlandDisplayPower, IdleSource, IdleWatch, WaylandIdleSource};
+use self::source::{
+    DisplayPower, EmbeddedDisplayPower, EmbeddedIdleSource, IdleSource, IdleWatch, NoDisplayPower,
+};
 use self::system::IdleSystem;
 use crate::context::Shell;
 use crate::core::shell_state::ShellState;
@@ -136,6 +140,10 @@ pub struct IdlePolicy {
     pub gamepads: Memo<usize>,
     /// What the policy asks of the screensaver.
     pub screensaver_commands: Signal<ScreensaverCommand>,
+    /// Since when the session has been idle, while [`IdlePolicy::track_idle_time`] is on and the policy runs.
+    pub idle_since: Prop<Option<Instant>>,
+    /// The stages are armed (`is_started`, as a property to follow).
+    pub running: Prop<bool>,
     /// The idle source, shared with the screensaver (its idle timer and dismiss watch).
     pub source: Option<Rc<dyn IdleSource>>,
     runtime: Runtime,
@@ -157,6 +165,10 @@ struct Runtime {
     watches: RefCell<Vec<StageWatch>>,
     /// The wake watch while the displays are off.
     wake: RefCell<Option<(IdleWatch, Subscription)>>,
+    /// The watch that tells how long the session has been idle (org.hyperde.Shell.ScreenShield's
+    /// `GetSessionIdleTime`), armed once something asks for it (`IdlePolicy::track_idle_time`).
+    probe: RefCell<Option<(IdleWatch, Subscription)>>,
+    track_idle_time: Cell<bool>,
     started: Cell<bool>,
     /// The policy turned the displays off (and turns them on when it stops).
     turned_off: Cell<bool>,
@@ -182,23 +194,23 @@ struct StageWatch {
 const WAKE_SECONDS: u32 = 1;
 
 impl IdlePolicy {
-    /// The policy on the client backends: `WaylandIdleSource`, `HyprlandDisplayPower`, `IdleSystem::connect(
-    /// Bus::system(), shell.hooks.session_id.as_deref())`, `ScreenSaverService::serve(Bus::session())`, `GamepadActivity::watch(hooks.gamepad_root)`,
-    /// `LockLink::from_shell_state`, `shell.keep_awake().on`; in a headless context the headless parts and no source.
+    /// The policy inside HyperWM (docs/SHELL-P7.md section 7.6): `EmbeddedIdleSource`, `EmbeddedDisplayPower`,
+    /// `IdleSystem::connect_system(shell.hooks.session_id.as_deref())`, `ScreenSaverService::serve_session_on_claim()`,
+    /// `GamepadActivity::watch(hooks.gamepad_root)`, `LockLink::from_shell_state`, `shell.keep_awake().on`; in a
+    /// headless context the headless parts, no source and no display power.
     /// Nothing is armed until [`IdlePolicy::start`]; org.freedesktop.ScreenSaver's names are claimed then too (and
     /// given back by [`IdlePolicy::stop`]: review fix, a shell without the `Idle` module serves none of them).
     pub fn new(shell: &Shell) -> Rc<IdlePolicy> {
         let keep_awake = shell.keep_awake().on.clone();
         let lock = LockLink::from_shell_state(&shell.shell_state);
-        let display_power: Rc<dyn DisplayPower> =
-            HyprlandDisplayPower::new(&shell.services.hyprland);
-        let Some(app) = shell.app.as_ref() else {
+        let no_display_power: Rc<dyn DisplayPower> = Rc::new(NoDisplayPower);
+        if shell.app.is_none() {
             let policy = IdlePolicy::with_parts(
                 shell,
                 IdleParts {
                     settings: IdleSettings::in_memory(),
                     source: None,
-                    display_power,
+                    display_power: no_display_power,
                     system: IdleSystem::headless(),
                     screensaver_service: ScreenSaverService::headless(),
                     gamepads: GamepadActivity::headless(),
@@ -209,19 +221,30 @@ impl IdlePolicy {
             // A headless context has no compositor: nothing to warn about.
             policy.runtime.warned_no_source.set(true);
             return policy;
-        };
-        let (source, warned) = match WaylandIdleSource::connect(app) {
-            Ok(source) => (Some(source as Rc<dyn IdleSource>), false),
-            Err(error) => {
-                log::warn!("idle: no idle source: {error}");
-                (None, true)
+        }
+        let (source, display_power, warned) = match hypertk::embedded::current() {
+            // The compositor's own timeouts and display power.
+            Some(context) => {
+                let compositor = context.compositor();
+                (
+                    Some(EmbeddedIdleSource::new(compositor.clone()) as Rc<dyn IdleSource>),
+                    EmbeddedDisplayPower::new(compositor.clone()) as Rc<dyn DisplayPower>,
+                    false,
+                )
+            }
+            None => {
+                log::warn!("idle: no idle source: the shell does not run inside HyperWM");
+                (None, no_display_power, true)
             }
         };
-        let settings = IdleSettings::open(app);
+        let settings = shell
+            .settings
+            .source()
+            .map_or_else(IdleSettings::in_memory, IdleSettings::open);
         log::debug!(
             "idle: the settings are {}",
             if settings.is_bound() {
-                "bound to dconf"
+                "bound to hyper-shell.lua"
             } else {
                 "in memory"
             }
@@ -271,11 +294,13 @@ impl IdlePolicy {
             })
         };
         let inhibitors = {
-            let (keep_awake, list, idle_blocked) = (
+            let (keep_awake, list, hyperde, idle_blocked) = (
                 keep_awake.clone(),
                 service.inhibitors.clone(),
+                service.hyperde_inhibitors.clone(),
                 idle_blocked.clone(),
             );
+            let compositor = source.as_ref().and_then(|source| source.inhibitors());
             Memo::new(move || {
                 let mut inhibitors = Vec::new();
                 if keep_awake.get() {
@@ -292,6 +317,16 @@ impl IdlePolicy {
                         reason: inhibitor.reason.clone(),
                     }))
                 });
+                hyperde.with(|list| {
+                    inhibitors.extend(list.iter().map(|inhibitor| InhibitorInfo {
+                        source: "hyperde",
+                        app: inhibitor.app.clone(),
+                        reason: inhibitor.reason.clone(),
+                    }))
+                });
+                if let Some(compositor) = &compositor {
+                    inhibitors.extend(compositor.get());
+                }
                 if idle_blocked.get() {
                     inhibitors.push(InhibitorInfo {
                         source: "logind",
@@ -344,6 +379,8 @@ impl IdlePolicy {
             gamepad: Signal::new(),
             gamepads: gamepad_activity.count.clone(),
             screensaver_commands: Signal::new(),
+            idle_since: Prop::new(None),
+            running: Prop::new(false),
             source,
             runtime: Runtime {
                 display_power,
@@ -358,6 +395,8 @@ impl IdlePolicy {
                 busy: Cell::new(false),
                 watches: RefCell::new(Vec::new()),
                 wake: RefCell::new(None),
+                probe: RefCell::new(None),
+                track_idle_time: Cell::new(false),
                 started: Cell::new(false),
                 turned_off: Cell::new(false),
                 dimmed,
@@ -378,6 +417,7 @@ impl IdlePolicy {
         if runtime.started.replace(true) {
             return;
         }
+        self.running.set(true);
         // The state as it is now, without actions: nothing is dimmed, fading or off yet.
         {
             let mut timeline = Timeline::new(
@@ -527,6 +567,7 @@ impl IdlePolicy {
         }
         self.rearm();
         self.sync_state();
+        self.arm_probe();
     }
 
     /// Drops every watch, takes the overlays away and turns the displays on if the policy turned them off.
@@ -535,12 +576,16 @@ impl IdlePolicy {
         if !runtime.started.replace(false) {
             return;
         }
+        self.running.set(false);
         let subscriptions = std::mem::take(&mut *runtime.subscriptions.borrow_mut());
         drop(subscriptions);
         let watches = std::mem::take(&mut *runtime.watches.borrow_mut());
         drop(watches);
         let wake = runtime.wake.borrow_mut().take();
         drop(wake);
+        let probe = runtime.probe.borrow_mut().take();
+        drop(probe);
+        self.idle_since.set(None);
         runtime.queue.borrow_mut().clear();
         runtime.service.release();
         runtime.overlays.close();
@@ -564,6 +609,64 @@ impl IdlePolicy {
             runtime.dimmed.set(false);
             runtime.displays_off.set(false);
         });
+    }
+
+    /// Starts telling how long the session has been idle ([`IdlePolicy::idle_seconds`]), for org.hyperde.Shell.
+    /// ScreenShield's `GetSessionIdleTime`: one more watch of a second, which the policy arms while it runs.
+    pub fn track_idle_time(&self) {
+        self.runtime.track_idle_time.set(true);
+        self.arm_probe();
+    }
+
+    /// How many whole seconds the session has been idle, 0 while it is not (as far as the idle time is tracked, with
+    /// a second's resolution).
+    pub fn idle_seconds(&self) -> u32 {
+        self.idle_since.get_untracked().map_or(0, |since| {
+            u32::try_from(since.elapsed().as_secs()).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// `SimulateUserActivity`: counts as input. The compositor starts its idle timers over where it can, the policy
+    /// resumes (a fade is cancelled, the displays come on) and the screensaver goes away; the lock stays.
+    pub fn simulate_activity(&self) {
+        if let Some(source) = &self.source {
+            source.notify_activity();
+        }
+        self.idle_since.set(None);
+        if self.runtime.started.get() {
+            self.input(PolicyInput::Active);
+            self.screensaver_commands
+                .emit(ScreensaverCommand::Hide("SimulateUserActivity"));
+        }
+    }
+
+    /// The probe watch, once tracking is asked for and the policy runs.
+    fn arm_probe(&self) {
+        let runtime = &self.runtime;
+        if !runtime.started.get()
+            || !runtime.track_idle_time.get()
+            || runtime.probe.borrow().is_some()
+        {
+            return;
+        }
+        let Some(source) = self.source.as_ref() else {
+            return;
+        };
+        let timeout = runtime.unit.get() * WAKE_SECONDS;
+        match source.watch(timeout, !source.supports_input_only()) {
+            Ok(watch) => {
+                let idle_since = self.idle_since.clone();
+                let subscription = watch.on_change(move |&idle| {
+                    idle_since.set(idle.then(|| {
+                        Instant::now()
+                            .checked_sub(timeout)
+                            .unwrap_or_else(Instant::now)
+                    }));
+                });
+                *runtime.probe.borrow_mut() = Some((watch, subscription));
+            }
+            Err(error) => log::warn!("idle: the idle time probe: {error}"),
+        }
     }
 
     /// Whether the stages are armed.

@@ -1,33 +1,36 @@
 // hyper-shell, no QML counterpart: rig tests of the frame and the panel on every output of the rig (1280x720 at
 // scale 1 and 1920x1080 at scale 1.5): the frame's and the exclusions' layer surfaces, the reserved area, the band's
 // colour, the frame's layer while all apps is open and while the shell is home, the keyboard's inset lying over the
-// bottom band, and the panel's clock where the QML's layout puts it (docs/SHELL.md, "Tests"); the owner's newest
-// changes (docs/NEXT-PORT.md section 6): the strip along the top edge only over a fullscreen window on a touch screen,
-// a phone-sized output's workspace rule (monocle, no gaps; again after a reload of Hyprland's configuration), its
-// band for the gesture handle and its rounded cutout corners, and the panel's tray gone while the shade is open.
+// bottom band, and the panel's clock at the start of the band with the date right of it on outputs larger than 10 inches
+// or of unknown size (the owner's decision of 2026-12-30, docs/SHELL.md); the owner's newest changes (docs/NEXT-PORT.md
+// section 6): the strip along the top edge only over a fullscreen window on a touch screen, a phone-sized output's
+// monocle layout without gaps (the embed contract's per-output overrides, 1.6; also after a reload of HyperWM's
+// configuration), its band for the gesture handle and its rounded cutout corners, and the panel's tray gone while the
+// shade is open.
 //
 // Expected geometry comes from hyper-shell-logic's `density` and `profile` (the verified port of the QML's JS) with
-// the outputs as `hyprctl monitors -j` reports them and the default settings; colours from `baseline.js` (dark, seed
-// #6750A4); the workspace rule from `profile::phone_workspace_rule` and Hyprland's own answers (`hyprctl
-// workspacerules -j`, `hyprctl workspaces -j`: Hyprland 0.57.2's src/ipc/s1/Commands.cpp). The shell runs with
+// the outputs as `hyperctl monitors -j` reports them and the default settings; colours from `baseline.js` (dark, seed
+// #6750A4); the workspace rules from HyperWM's own answers (`hyperctl workspacerules -j`: HyperWM's
+// crates/compositor/src/ipc/s1/commands.rs). The shell runs with
 // `HYPER_SHELL_INPUT` naming its devices and `HYPER_SHELL_DISPLAYS` a diagonal where a test needs one, so its profile
-// does not depend on the rig's devices. Fullscreen windows are `hypertk-toplevel` made fullscreen by Hyprland's Lua
-// dispatcher `hl.dsp.window.fullscreen` (internal mode 2); the rig keeps new Top-layer surfaces under an existing
-// fullscreen window as HyperDE's hyper-shell sessions do (the owner's notes, entry 3).
+// does not depend on the rig's devices. Fullscreen windows are `hypertk-toplevel` made fullscreen by HyperWM's classic
+// dispatcher `fullscreen` (internal mode 2). The shell's windows are scene elements of the compositor the shell runs
+// in, read from its `debug layers` listing (tests/common's `layers`): level 2 is the Panel layer, level 3 the Raised
+// layer over fullscreen windows.
 //
 // Owner: shell-surfaces; next-frame-dock in fleet 3 (docs/NEXT-PORT.md).
 
 mod common;
 mod dialogs_support;
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use hyper_shell_logic::core::baseline;
 use hyper_shell_logic::core::density::{self, Input};
-use hyper_shell_logic::core::hyprland_decoration as decoration;
 use hyper_shell_logic::core::profile::{self, Bands, Edge, Inputs};
+use hyper_shell_logic::core::window_decoration as decoration;
 use serde_json::Value;
 
 use dialogs_support::fake_services;
@@ -52,10 +55,8 @@ const TOUCH: Inputs = Inputs {
 };
 /// The phone-sized diagonal the tests give the first output (`HYPER_SHELL_DISPLAYS`), inches.
 const PHONE_DIAGONAL: f64 = 6.5;
-/// EdgePull.qml's namespace.
-const EDGE_PULL: &str = "hyper-shell:edge-pull";
 
-/// A monitor as `hyprctl monitors -j` reports it.
+/// A monitor as `hyperctl monitors -j` reports it.
 #[derive(Clone, Debug)]
 struct Monitor {
     name: String,
@@ -72,7 +73,7 @@ impl Monitor {
     }
 }
 
-/// The rig's monitors (`hyprctl monitors -j`).
+/// The rig's monitors (`hyperctl monitors -j`).
 fn monitors() -> Vec<Monitor> {
     common::monitors()
         .iter()
@@ -134,7 +135,7 @@ impl Layout {
                 left: frame,
                 right: frame,
                 dock_edge: profile::dock_edge(width, height, None),
-                dock_thickness: layout.dock_thickness,
+                dock_thickness: profile::dock_strip_thickness(layout.dock_thickness, frame),
                 px_per_dp: metrics.px_per_dp,
                 scale: metrics.scale,
             },
@@ -156,7 +157,7 @@ impl Layout {
         profile::snap(value * self.px_per_dp, self.scale)
     }
 
-    /// ScreenShell's exclusion sizes (left, top, right, bottom) as Hyprland reserves them: `ceil` of each. The keyboard
+    /// ScreenShell's exclusion sizes (left, top, right, bottom) as HyperWM reserves them: `ceil` of each. The keyboard
     /// lies over the bottom band (`profile::bottom_inset`: the higher of the two), a bottom dock gives way to it.
     fn reserved(&self, keyboard_inset: f64) -> [i32; 4] {
         let dock = |edge: Edge| {
@@ -231,7 +232,7 @@ fn start() -> common::RunningShell {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn frame_and_exclusions_on_every_output() {
     let _shell = start();
     let monitors = monitors();
@@ -284,7 +285,7 @@ fn frame_and_exclusions_on_every_output() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn band_pixels_are_surface_container() {
     let _shell = start();
     let band = baseline_dark("surfaceContainer");
@@ -301,11 +302,11 @@ fn band_pixels_are_surface_container() {
         let shot = common::screenshot(&monitor.name);
         let s = monitor.scale;
         let (width, height) = monitor.logical();
-        // The middle of the left band, halfway down; the middle of the top band, halfway across (between the
-        // panel's groups).
+        // The middle of the left band, halfway down; the middle of the top band, a quarter across (right of the clock
+        // and the date; no notification icons here).
         for (x, y) in [
             (layout.left / 2.0, height / 2.0),
-            (width / 2.0, layout.top / 2.0),
+            (width / 4.0, layout.top / 2.0),
         ] {
             let at = pixel(&shot, (x * s) as u32, (y * s) as u32);
             assert!(
@@ -318,51 +319,103 @@ fn band_pixels_are_surface_container() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
-fn all_apps_leaves_the_frame_over_the_windows_and_home_raises_it() {
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
+fn all_apps_and_home_leave_the_frame_over_the_windows() {
     let _shell = start();
     let monitors = monitors();
     let level = |output: &str| frames_of(output).first().map(|f| f.level);
     for monitor in &monitors {
         assert!(wait_for(Duration::from_secs(10), || level(&monitor.name) == Some(2)));
     }
-    // `drawer` opens all apps on the focused screen; all apps no longer raises the shell (the owner's notes, entry 1):
-    // the frame draws all apps' surface where it is, over the windows.
+    // `drawer` opens all apps on the focused screen; over windows that are not fullscreen all apps raises nothing (the
+    // owner's notes, entry 1): the frame draws all apps' surface where it is, on the Panel layer, over the windows.
     let focused = dialogs_support::focused_monitor().name;
-    assert_eq!(common::ipc(&["shell", "drawer"]).0, 0);
-    assert!(wait_for(Duration::from_secs(10), || {
+    let drawer_open = |screen: &str| {
         let (_, state) = common::ipc(&["appdrawer", "state"]);
         serde_json::from_str::<Value>(state.trim())
-            .is_ok_and(|state| state["screens"][&focused]["state"] == "open")
-    }));
+            .is_ok_and(|state| state["screens"][screen]["state"] == "open")
+    };
+    assert_eq!(common::ipc(&["shell", "drawer"]).0, 0);
+    assert!(wait_for(Duration::from_secs(10), || drawer_open(&focused)));
     for monitor in &monitors {
         assert_eq!(
             level(&monitor.name),
             Some(2),
-            "{}: the frame stays on the top layer with all apps open",
+            "{}: the frame stays on the Panel layer with all apps open over normal windows",
             monitor.name
         );
     }
     assert_eq!(common::ipc(&["shell", "close"]).0, 0);
-    // Home (`shell toggleHome`, the dock's home button): the frame goes over the desktop into the overlay layer, and
-    // back with the second one.
-    assert_eq!(common::ipc(&["shell", "toggleHome"]).0, 0);
+    assert!(wait_for(Duration::from_secs(10), || !drawer_open(&focused)));
+    // Over a fullscreen window all apps brings the shell up first: the frame goes to the Raised layer (over
+    // fullscreen windows, level 3) on that screen while all apps is open, and back under the window after.
+    let window = Window::open("org.example.RigFrameRaise");
+    let screen = window
+        .client()
+        .and_then(|client| {
+            let id = client["monitor"].as_i64()?;
+            common::monitors()
+                .into_iter()
+                .find(|monitor| monitor["id"].as_i64() == Some(id))?
+                .get("name")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect("the window's monitor");
+    // Covered by the fullscreen window, the frame waits under it on the Desktop layer (level 0; raise.js's "bottom"
+    // while covered, `raise::frame_layer`).
+    window.fullscreen("fullscreen", "set", 2);
     assert!(
-        wait_for(Duration::from_secs(10), || level(&focused) == Some(3)),
-        "{focused}: the frame in the overlay layer at home"
+        wait_for(Duration::from_secs(10), || level(&screen) == Some(0)),
+        "{screen}: the frame under the fullscreen window (layers {:?})",
+        common::layers()
+    );
+    assert_eq!(common::ipc(&["shell", "drawer"]).0, 0);
+    assert!(wait_for(Duration::from_secs(10), || drawer_open(&screen)));
+    assert!(
+        wait_for(Duration::from_secs(10), || level(&screen) == Some(3)),
+        "{screen}: the frame on the Raised layer while all apps is open over the fullscreen window (layers {:?})",
+        common::layers()
+    );
+    for monitor in monitors.iter().filter(|monitor| monitor.name != screen) {
+        assert_eq!(
+            level(&monitor.name),
+            Some(2),
+            "{}: not raised",
+            monitor.name
+        );
+    }
+    assert_eq!(common::ipc(&["shell", "close"]).0, 0);
+    assert!(
+        wait_for(Duration::from_secs(10), || level(&screen) == Some(0)),
+        "{screen}: the frame back under the fullscreen window once all apps has closed"
+    );
+    window.fullscreen("fullscreen", "unset", 0);
+    assert!(
+        wait_for(Duration::from_secs(10), || level(&screen) == Some(2)),
+        "{screen}: the frame back on the Panel layer once the window left fullscreen"
+    );
+    // Home (`shell toggleHome`, the dock's home button) is HyperWM's: it hides the windows and raises nothing
+    // (docs/SHELL.md section 36): the frame stays on the Panel layer, and with the second toggle too.
+    assert_eq!(common::ipc(&["shell", "toggleHome"]).0, 0);
+    sleep(Duration::from_millis(600));
+    assert_eq!(
+        level(&focused),
+        Some(2),
+        "{focused}: the frame stays on the Panel layer at home"
     );
     assert_eq!(common::ipc(&["shell", "toggleHome"]).0, 0);
     for monitor in &monitors {
         assert!(
             wait_for(Duration::from_secs(10), || level(&monitor.name) == Some(2)),
-            "{}: back on the top layer",
+            "{}: back on the Panel layer",
             monitor.name
         );
     }
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn frame_inset_grows_the_bottom_reservation() {
     let _shell = common::start_shell(
         &[("HYPER_SHELL_INPUT", INPUT), ("HYPER_SHELL_DEV", "1")],
@@ -400,116 +453,175 @@ fn frame_inset_grows_the_bottom_reservation() {
     }
 }
 
-#[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
-fn panel_clock_stands_at_the_start_inset() {
-    let _shell = start();
+/// The ink of the panel in an output's top band: per device column, whether a pixel of the band (rows above
+/// `top` logical px) differs from the band's colour by more than 24, and whether one is the text's colour (onSurface).
+fn band_ink(shot: &(u32, u32, Vec<u8>), scale: f64, top: f64) -> Vec<(bool, bool)> {
     let band = baseline_dark("surfaceContainer");
     let text = baseline_dark("onSurface");
-    for monitor in monitors() {
-        let layout = Layout::of(&monitor);
-        assert!(wait_for(Duration::from_secs(10), || frames_of(
-            &monitor.name
-        )
-        .len()
-            == 1));
-        sleep(Duration::from_millis(500));
-        let shot = common::screenshot(&monitor.name);
-        let s = monitor.scale;
-        let (width, _) = monitor.logical();
-        // The clock's ink in the top band, in the start half (the panel's start group: x = startInset 5, centred
-        // vertically, dp(14) medium text).
-        let top = (layout.top * s) as u32;
-        let half = (width / 2.0 * s) as u32;
-        let mut ink = Vec::new();
-        let mut strong = 0;
-        for y in 0..top {
-            for x in 0..half {
-                let at = pixel(&shot, x, y);
+    let rows = (top * scale) as u32;
+    (0..shot.0)
+        .map(|x| {
+            let (mut ink, mut strong) = (false, false);
+            for y in 0..rows {
+                let at = pixel(shot, x, y);
                 if distance(at, band) > 24 {
-                    ink.push((x, y));
-                    if distance(at, text) <= 24 {
-                        strong += 1;
-                    }
+                    ink = true;
+                    strong |= distance(at, text) <= 24;
                 }
             }
+            (ink, strong)
+        })
+        .collect()
+}
+
+/// The runs of ink columns (first, last device column) from `from` on, runs closer than `join` device px joined.
+fn ink_runs(ink: &[(bool, bool)], from: usize, join: f64) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (x, &(on, _)) in ink.iter().enumerate().skip(from) {
+        if !on {
+            continue;
         }
-        assert!(
-            !ink.is_empty(),
-            "{}: no clock in the top band",
-            monitor.name
-        );
-        assert!(
-            strong > 0,
-            "{}: no pixel of the clock in onSurface",
-            monitor.name
-        );
-        let left = ink.iter().map(|p| p.0).min().unwrap() as f64 / s;
-        let right = ink.iter().map(|p| p.0).max().unwrap() as f64 / s;
-        let (y0, y1) = (
-            ink.iter().map(|p| p.1).min().unwrap() as f64 / s,
-            ink.iter().map(|p| p.1).max().unwrap() as f64 / s,
-        );
-        // The first glyph's side bearing is a pixel or two at most.
-        assert!(
-            (5.0..=5.0 + layout.dp(3.0)).contains(&left),
-            "{}: the clock starts at {left}, expected 5 (+ the side bearing)",
-            monitor.name
-        );
-        // "HH:mm" in dp(14): narrower than four em.
-        assert!(
-            right - left < layout.dp(14.0) * 4.0,
-            "{}: {left}..{right}",
-            monitor.name
-        );
-        // Centred in the band: its ink's middle within a dp of the band's middle (digits have no descenders).
-        let middle = (y0 + y1) / 2.0;
-        assert!(
-            (middle - layout.top / 2.0).abs() <= layout.dp(2.0),
-            "{}: the clock's middle at {middle}, the band's at {}",
-            monitor.name,
-            layout.top / 2.0
-        );
+        match runs.last_mut() {
+            Some(run) if (x - run.1) as f64 <= join => run.1 = x,
+            _ => runs.push((x, x)),
+        }
     }
+    runs
 }
 
-/// `hyprctl ARGS` in the rig: its stdout.
-fn hyprctl(args: &[&str]) -> String {
-    let program = std::env::var_os("HYPERTK_RIG_HYPRCTL")
-        .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| "hyprctl".into());
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("hyprctl in the rig");
-    assert!(output.status.success(), "hyprctl {args:?} failed");
-    String::from_utf8_lossy(&output.stdout).into_owned()
+/// The panel's start inset, logical px (`Panel::start_inset`).
+const START_INSET: f64 = 5.0;
+
+/// The clock's and the date's ink in an output's top band, in logical px: the clock's (left, right) and the date's
+/// (left, right) if any ink stands right of the clock before the end group's part of the band (its last quarter).
+/// Nothing else stands in the band's start half here (no notifications). Columns closer than dp(4) belong to the same
+/// text: the clock's glyphs stand closer, the date a gap of dp(6) plus the side bearings away.
+fn clock_and_date(monitor: &Monitor, layout: &Layout) -> ((f64, f64), Option<(f64, f64)>) {
+    let shot = common::screenshot(&monitor.name);
+    let s = monitor.scale;
+    let ink = band_ink(&shot, s, layout.top);
+    let width = shot.0 as usize;
+    let first = ink[..width / 2]
+        .iter()
+        .position(|&(on, _)| on)
+        .unwrap_or_else(|| panic!("{}: no clock in the top band's start half", monitor.name));
+    let runs = ink_runs(&ink[..width * 3 / 4], first, layout.dp(4.0) * s);
+    let clock = runs[0];
+    assert!(
+        ink[clock.0..=clock.1].iter().any(|&(_, strong)| strong),
+        "{}: no pixel of the clock in onSurface",
+        monitor.name
+    );
+    let to_logical = |(a, b): (usize, usize)| (a as f64 / s, (b + 1) as f64 / s);
+    (to_logical(clock), runs.get(1).copied().map(to_logical))
 }
 
-/// `hyprctl -j ARGS` as JSON.
-fn hyprctl_json(args: &[&str]) -> Value {
+// The panel's clock stands first at the start inset, as Panel.qml puts it (the owner's decision of 2026-12-30,
+// docs/SHELL.md, after the centred clock of 2026-12-28); the date stands right of it on an output larger than 10 inches
+// or of unknown physical size (the rig's headless outputs report none), and not on a phone-sized one.
+#[test]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
+fn the_clock_stands_at_the_start_and_the_date_right_of_it_on_large_outputs() {
+    let check = |phone: Option<&str>| {
+        for monitor in monitors() {
+            assert_eq!(
+                monitor.physical_width, 0.0,
+                "{}: the rig's outputs report no physical size",
+                monitor.name
+            );
+            let phone_sized = phone == Some(monitor.name.as_str());
+            let diagonal = if phone_sized { PHONE_DIAGONAL } else { 0.0 };
+            let layout = Layout::with(&monitor, &DESK, diagonal).0;
+            assert!(wait_for(Duration::from_secs(10), || frames_of(
+                &monitor.name
+            )
+            .len()
+                == 1));
+            sleep(Duration::from_millis(500));
+            let ((left, right), date) = clock_and_date(&monitor, &layout);
+            // "HH:mm" in dp(14): narrower than four em.
+            assert!(
+                right - left < layout.dp(14.0) * 4.0,
+                "{}: the clock's ink {left}..{right}",
+                monitor.name
+            );
+            // At the start inset (5 px): the ink starts there, give or take the first glyph's side bearing.
+            assert!(
+                left >= START_INSET - 1.0 && left <= START_INSET + layout.dp(4.0),
+                "{} (phone-sized: {phone_sized}): the clock's ink {left}..{right}, the start inset {START_INSET}",
+                monitor.name
+            );
+            if phone_sized {
+                assert_eq!(
+                    date, None,
+                    "{}: a phone-sized output shows no date",
+                    monitor.name
+                );
+            } else {
+                let (date_left, date_right) = date.unwrap_or_else(|| {
+                    panic!(
+                        "{}: no date right of the clock ({left}..{right})",
+                        monitor.name
+                    )
+                });
+                // A gap of dp(6) right of the clock (plus the side bearings), and wider than the clock.
+                let gap = date_left - right;
+                assert!(
+                    gap >= layout.dp(4.0) && gap <= layout.dp(6.0) + layout.dp(4.0),
+                    "{}: the date's ink starts {gap} right of the clock's",
+                    monitor.name
+                );
+                assert!(
+                    date_right - date_left > right - left,
+                    "{}: the date's ink {date_left}..{date_right}",
+                    monitor.name
+                );
+            }
+        }
+    };
+    {
+        let _shell = start();
+        check(None);
+    }
+    // The first output phone-sized: no date there, the date still on the other.
+    let phone = hypertk_xtask::rig::output_name(0);
+    let displays = phone_displays(&phone);
+    let _shell = common::start_shell(
+        &[
+            ("HYPER_SHELL_INPUT", INPUT),
+            ("HYPER_SHELL_DISPLAYS", &displays),
+        ],
+        Duration::from_secs(30),
+    );
+    check(Some(&phone));
+}
+
+/// `hyperctl ARGS` in the rig: its stdout.
+fn hyperctl(args: &[&str]) -> String {
+    common::hyperctl(args)
+}
+
+/// `hyperctl -j ARGS` as JSON.
+fn hyperctl_json(args: &[&str]) -> Value {
     let mut all = vec!["-j"];
     all.extend_from_slice(args);
-    let text = hyprctl(&all);
-    serde_json::from_str(&text).unwrap_or_else(|error| panic!("hyprctl {args:?}: {error}: {text}"))
+    let text = hyperctl(&all);
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("hyperctl {args:?}: {error}: {text}"))
 }
 
-/// A Lua dispatcher (`hyprctl dispatch`), which answers "ok".
-fn dispatch(call: &str) {
-    assert_eq!(hyprctl(&["dispatch", call]).trim(), "ok", "dispatch {call}");
+/// An integer option of HyperWM (`hyperctl -j getoption NAME`'s `int`; -1 when it cannot be read).
+fn option_int(name: &str) -> f64 {
+    decoration::integer(&hyperctl(&["-j", "getoption", name]))
 }
 
-/// An integer option of Hyprland (`hyprctl -j getoption NAME`'s `int`).
-fn int_option(name: &str) -> f64 {
-    hyprctl_json(&["getoption", name])["int"]
-        .as_f64()
-        .unwrap_or_else(|| panic!("getoption {name}"))
-}
+/// What the shell logged while it could not read HyperWM's decoration options (before the embed contract's
+/// Host::option, 1.6); it must not appear any more.
+const OPTIONS_UNKNOWN: &str = "stay unknown (-1)";
 
 /// The variables of the rig a Wayland client needs.
 fn client_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    std::env::vars_os()
+    crate::common::passed_env()
+        .into_iter()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
             [
@@ -539,9 +651,9 @@ impl Drop for Window {
 }
 
 impl Window {
-    /// A `hypertk-toplevel` of app id `class`, waited for until Hyprland lists it.
+    /// A `hypertk-toplevel` of app id `class`, waited for until HyperWM lists it.
     fn open(class: &str) -> Window {
-        let child = Command::new(common::hypertk_program(
+        let child = crate::common::rig_command(common::hypertk_program(
             "hypertk-toplevel",
             "HYPERTK_TOPLEVEL",
         ))
@@ -565,9 +677,9 @@ impl Window {
         window
     }
 
-    /// The window as `hyprctl clients -j` lists it.
+    /// The window as `hyperctl clients -j` lists it.
     fn client(&self) -> Option<Value> {
-        hyprctl_json(&["clients"])
+        hyperctl_json(&["clients"])
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -575,19 +687,19 @@ impl Window {
             .find(|client| client["class"].as_str() == Some(self.class.as_str()))
     }
 
-    /// Hyprland's internal fullscreen mode of the window (0 none, 1 maximized, 2 fullscreen).
+    /// HyperWM's internal fullscreen mode of the window (0 none, 1 maximized, 2 fullscreen).
     fn fullscreen_mode(&self) -> i64 {
         self.client()
             .and_then(|client| client["fullscreen"].as_i64())
             .unwrap_or(-1)
     }
 
-    /// `hl.dsp.window.fullscreen({ mode, action })` on this window, waited for until Hyprland reports `expected`.
+    /// `fullscreen MODE ACTION` on this window, waited for until HyperWM reports `expected`.
     fn fullscreen(&self, mode: &str, action: &str, expected: i64) {
-        dispatch(&format!(
-            r#"hl.dsp.window.fullscreen({{ mode = "{mode}", action = "{action}", window = "class:^{}$" }})"#,
-            self.class
-        ));
+        common::dispatch(
+            "fullscreen",
+            &format!("{mode} {action},class:^{}$", self.class),
+        );
         assert!(
             wait_for(Duration::from_secs(10), || self.fullscreen_mode()
                 == expected),
@@ -598,110 +710,62 @@ impl Window {
     }
 }
 
-/// The strip's layer surfaces on `output`.
-fn strips_of(output: &str) -> Vec<common::LayerInfo> {
-    common::layers()
-        .into_iter()
-        .filter(|layer| layer.output == output && layer.namespace == EDGE_PULL)
-        .collect()
-}
-
 /// `HYPER_SHELL_DISPLAYS` giving `output` the phone-sized diagonal.
 fn phone_displays(output: &str) -> String {
     format!(r#"{{"{output}": {{"diagonal": {PHONE_DIAGONAL}}}}}"#)
 }
 
-// The strip along the top edge (Modules/Frame/EdgePull.qml) is there only while a window in Hyprland's fullscreen mode
-// covers the screen, the shell is not up over it and the screen has a touchscreen: overlay layer, at the top, as tall
-// as the panel's band.
-#[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
-fn the_edge_strip_shows_only_over_a_fullscreen_window_on_a_touch_screen() {
-    // HyperDE's setting for hyper-shell sessions (the owner's notes, entry 3) comes with the layer rules at the start.
-    let shell = common::start_shell(
-        &[("HYPER_SHELL_INPUT", TOUCH_INPUT)],
-        Duration::from_secs(60),
-    );
-    let window = Window::open("org.example.RigEdgePull");
-    let monitor = dialogs_support::focused_monitor();
-    let output = monitor.name.clone();
-    let layout = Layout::with(
-        &Monitor {
-            name: monitor.name.clone(),
-            width: monitor.width,
-            height: monitor.height,
-            physical_width: monitor.physical_width,
-            physical_height: monitor.physical_height,
-            scale: monitor.scale,
-        },
-        &TOUCH,
-        0.0,
-    )
-    .0;
-    sleep(Duration::from_millis(500));
-    assert!(
-        strips_of(&output).is_empty(),
-        "no strip over a normal window"
-    );
-    // A maximized window (mode 1) leaves the panel shown: no strip.
-    window.fullscreen("maximized", "set", 1);
-    sleep(Duration::from_millis(500));
-    assert!(
-        strips_of(&output).is_empty(),
-        "no strip over a maximized window"
-    );
-    window.fullscreen("maximized", "unset", 0);
-    // Fullscreen (mode 2): the strip, in the overlay layer, along the top edge, max(1, round(topBand)) tall.
-    window.fullscreen("fullscreen", "set", 2);
-    assert!(
-        wait_for(Duration::from_secs(10), || strips_of(&output).len() == 1),
-        "{output}: the strip over the fullscreen window (layers {:?})\n{}",
-        common::layers(),
-        shell.log_text()
-    );
-    let strip = &strips_of(&output)[0];
-    assert_eq!(strip.level, 3, "the overlay layer");
-    assert_eq!(strip.y, 0);
-    assert_eq!(
-        strip.h,
-        layout.top.round().max(1.0) as i32,
-        "as tall as the panel's band"
-    );
-    assert_eq!(strip.w, (monitor.width / monitor.scale).round() as i32);
-    // The shell up over the window (home): no strip; back down: the strip again.
-    assert_eq!(common::ipc(&["shell", "toggleHome"]).0, 0);
-    assert!(
-        wait_for(Duration::from_secs(10), || strips_of(&output).is_empty()),
-        "no strip while the shell is up"
-    );
-    assert_eq!(common::ipc(&["shell", "toggleHome"]).0, 0);
-    assert!(wait_for(Duration::from_secs(10), || strips_of(&output)
-        .len()
-        == 1));
-    // Out of fullscreen: gone.
-    window.fullscreen("fullscreen", "unset", 0);
-    assert!(wait_for(Duration::from_secs(10), || strips_of(&output).is_empty()));
-    drop(shell);
-
-    // Without a touchscreen there is never a strip.
-    let _shell = start();
-    window.fullscreen("fullscreen", "set", 2);
-    sleep(Duration::from_secs(1));
-    assert!(strips_of(&output).is_empty(), "no strip for a pointer");
-    window.fullscreen("fullscreen", "unset", 0);
+/// A client's box as `hyperctl clients -j` lists it: (x, y, width, height), logical px in the global layout.
+fn client_box(client: &Value) -> [f64; 4] {
+    let pair = |key: &str| {
+        let values = client[key].as_array().cloned().unwrap_or_default();
+        let at = |i: usize| values.get(i).and_then(Value::as_f64).unwrap_or(f64::NAN);
+        (at(0), at(1))
+    };
+    let ((x, y), (width, height)) = (pair("at"), pair("size"));
+    [x, y, width, height]
 }
 
-// A phone-sized output (7 inches and less) gets Hyprland's monocle layout and no gaps through a workspace rule for the
-// monitor (Modules/Frame/SmallScreenLayout.qml), and the rule comes again after a reload of Hyprland's configuration,
-// which drops rules made at runtime. The other output keeps its layout and gaps.
+/// An output's working area (its box less HyperWM's reserved area), logical px in the global layout.
+fn working_area(output: &str) -> [f64; 4] {
+    let monitor = common::monitors()
+        .into_iter()
+        .find(|monitor| monitor["name"].as_str() == Some(output))
+        .unwrap_or_else(|| panic!("no monitor {output}"));
+    let number = |key: &str| monitor[key].as_f64().unwrap_or(0.0);
+    let scale = number("scale");
+    let [left, top, right, bottom] = common::reserved(output).map(f64::from);
+    [
+        number("x") + left,
+        number("y") + top,
+        (number("width") / scale).round() - left - right,
+        (number("height") / scale).round() - top - bottom,
+    ]
+}
+
+/// The largest distance between the edges of a window's box and the area's.
+fn edge_distance(window: [f64; 4], area: [f64; 4]) -> f64 {
+    [
+        (window[0] - area[0]).abs(),
+        (window[1] - area[1]).abs(),
+        (window[0] + window[2] - area[0] - area[2]).abs(),
+        (window[1] + window[3] - area[1] - area[3]).abs(),
+    ]
+    .into_iter()
+    .fold(0.0, f64::max)
+}
+
+// A phone-sized output (7 inches and less) gets the compositor's monocle layout and no gaps
+// (Modules/Frame/SmallScreenLayout.qml): inside HyperWM the shell sets them through the embed contract's per-output
+// overrides (Host::set_output_overrides, 1.6), at the start and again after a reload of HyperWM's configuration. A
+// window on it fills its working area (up to HyperWM's border around it); a window on the other output keeps the outer
+// gaps. The shell no longer logs that the phone layout is not applied.
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
-fn a_phone_sized_output_gets_one_window_at_a_time_and_no_gaps() {
-    // The shell's phone rule outlives it: dropped after the shell, for the tests after this one.
-    let _reset = common::ResetHyprlandOnDrop;
-    let monitors = monitors();
-    let phone = monitors[0].name.clone();
-    let other = monitors[1].name.clone();
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
+fn a_phone_sized_output_gets_the_monocle_layout_without_gaps() {
+    const NOT_APPLIED: &str = "phone layout is not applied";
+    let phone = hypertk_xtask::rig::output_name(0);
+    let other = hypertk_xtask::rig::output_name(1);
     let displays = phone_displays(&phone);
     let shell = common::start_shell(
         &[
@@ -710,81 +774,77 @@ fn a_phone_sized_output_gets_one_window_at_a_time_and_no_gaps() {
         ],
         Duration::from_secs(60),
     );
-    let rule_of = |output: &str| {
-        let workspace = format!("m[{output}]");
-        hyprctl_json(&["workspacerules"])
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+    let border = option_int("general:border_size");
+    let gaps_out = decoration::gaps_out(&hyperctl(&["-j", "getoption", "general:gaps_out"]));
+    assert!(border >= 0.0, "HyperWM's general:border_size reads");
+    // The outer gaps must stand out from the border for the two layouts to be told apart.
+    assert!(
+        gaps_out > border + 2.0,
+        "HyperWM's general:gaps_out ({gaps_out}) is wider than its border ({border}) + 2"
+    );
+    let on_phone = Window::open("phone-monocle");
+    let on_other = Window::open("phone-monocle-other");
+    for (window, output) in [(&on_phone, &phone), (&on_other, &other)] {
+        let address = window
+            .client()
+            .and_then(|client| client["address"].as_str().map(str::to_owned));
+        let address = address.expect("the window's address");
+        common::dispatch("movewindow", &format!("mon:{output},address:{address}"));
+    }
+    let monitor_id = |output: &str| {
+        common::monitors()
             .into_iter()
-            .find(|rule| rule["workspaceString"].as_str() == Some(workspace.as_str()))
+            .find(|monitor| monitor["name"].as_str() == Some(output))
+            .and_then(|monitor| monitor["id"].as_i64())
     };
     let check = |when: &str| {
+        // The window on the phone-sized output fills its working area: no gap, whatever the border takes.
+        let fills = wait_for(Duration::from_secs(10), || {
+            on_phone.client().is_some_and(|client| {
+                client["monitor"].as_i64() == monitor_id(&phone)
+                    && edge_distance(client_box(&client), working_area(&phone)) <= border + 1.0
+            })
+        });
         assert!(
-            wait_for(Duration::from_secs(10), || rule_of(&phone).is_some()),
-            "{when}: the rule m[{phone}] (rules {})\n{}",
-            hyprctl(&["-j", "workspacerules"]),
+            fills,
+            "{when}: the window on {phone} fills its working area {:?} (border {border}): {:?}\n{}",
+            working_area(&phone),
+            on_phone.client().map(|client| client_box(&client)),
             shell.log_text()
         );
-        let rule = rule_of(&phone).unwrap_or_default();
-        // profile.js phoneWorkspaceRule: gaps_in = 0, gaps_out = 0 (top, right, bottom, left).
-        assert_eq!(
-            rule["gapsIn"],
-            serde_json::json!([0, 0, 0, 0]),
-            "{when}: {rule}"
-        );
-        assert_eq!(
-            rule["gapsOut"],
-            serde_json::json!([0, 0, 0, 0]),
-            "{when}: {rule}"
+        // The window on the other output keeps HyperWM's outer gaps.
+        let gapped = wait_for(Duration::from_secs(10), || {
+            on_other.client().is_some_and(|client| {
+                client["monitor"].as_i64() == monitor_id(&other)
+                    && edge_distance(client_box(&client), working_area(&other)) >= gaps_out - 1.0
+            })
+        });
+        assert!(
+            gapped,
+            "{when}: the window on {other} keeps the outer gaps ({gaps_out}) in {:?}: {:?}",
+            working_area(&other),
+            on_other.client().map(|client| client_box(&client))
         );
         assert!(
-            rule_of(&other).is_none(),
-            "{when}: no rule for the larger output"
-        );
-        // layout = "monocle": the phone's active workspace tiles in monocle.
-        let active: Value = hyprctl_json(&["monitors"])
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|monitor| monitor["name"].as_str() == Some(phone.as_str()))
-            .map(|monitor| monitor["activeWorkspace"]["id"].clone())
-            .unwrap_or_default();
-        assert!(
-            wait_for(Duration::from_secs(10), || {
-                hyprctl_json(&["workspaces"])
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|workspace| {
-                        workspace["id"] == active && workspace["tiledLayout"] == "monocle"
-                    })
-            }),
-            "{when}: the phone's workspace {active} in monocle ({})",
-            hyprctl(&["-j", "workspaces"])
+            !shell.log_text().contains(NOT_APPLIED),
+            "{when}: the shell logs that the phone layout is not applied\n{}",
+            shell.log_text()
         );
     };
     check("at start");
-    // A reload drops the rule; the shell sends it again on configreloaded. (The reload drops the runtime layer rules
-    // too: put them back for the tests after this one.)
-    assert_eq!(hyprctl(&["reload"]).trim(), "ok");
-    common::hyperde_layer_rules();
-    check("after hyprctl reload");
+    assert_eq!(hyperctl(&["reload"]).trim(), "ok");
+    // Long enough for the reload to have reached the shell.
+    sleep(Duration::from_secs(1));
+    check("after hyperctl reload");
 }
 
 // A phone-sized output with a touchscreen has no frame at the sides and the gesture handle's band at the bottom
 // (profile.js bottomBand: NAVIGATION_BAR_DP); the cutout's corners are rounded all the same, at least at the frame's
-// own radius where Hyprland does not round the windows (profile.js cutoutCornerRadius).
+// own radius where HyperWM does not round the windows (profile.js cutoutCornerRadius).
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_phone_sized_output_has_the_handles_band_and_rounded_cutout_corners() {
-    // The shell's phone rule outlives it: dropped after the shell, for the tests after this one.
-    let _reset = common::ResetHyprlandOnDrop;
-    let monitors = monitors();
-    let monitor = monitors[0].clone();
-    let displays = phone_displays(&monitor.name);
+    let displays = phone_displays(&hypertk_xtask::rig::output_name(0));
     let shell = common::start_shell(
         &[
             ("HYPER_SHELL_INPUT", TOUCH_INPUT),
@@ -792,6 +852,7 @@ fn a_phone_sized_output_has_the_handles_band_and_rounded_cutout_corners() {
         ],
         Duration::from_secs(60),
     );
+    let monitor = monitors()[0].clone();
     let (layout, profile_of) = Layout::with(&monitor, &TOUCH, PHONE_DIAGONAL);
     assert!(profile::phone_sized(PHONE_DIAGONAL));
     assert_eq!(layout.left, 0.0, "no frame at the sides");
@@ -801,7 +862,7 @@ fn a_phone_sized_output_has_the_handles_band_and_rounded_cutout_corners() {
         "the handle's band"
     );
     assert!(layout.bottom > 0.0);
-    // The band and the dock (on the right of a landscape output) as Hyprland reserves them.
+    // The band and the dock (on the right of a landscape output) as HyperWM reserves them.
     let expected = layout.reserved(0.0);
     assert!(
         wait_for(Duration::from_secs(10), || common::reserved(&monitor.name)
@@ -811,8 +872,15 @@ fn a_phone_sized_output_has_the_handles_band_and_rounded_cutout_corners() {
         common::reserved(&monitor.name),
         shell.log_text()
     );
-    // The cutout's top-left corner: ScreenProfile.frameRadius from Hyprland's decoration (no gaps on a phone-sized
-    // screen), Profile.cutoutRadius of the work area.
+    // The cutout's top-left corner: ScreenProfile.frameRadius, Profile.cutoutRadius of the work area, from HyperWM's
+    // decoration:rounding and general:border_size, which the embedded shell reads through the embed contract's
+    // Host::option (1.6), and no outer gaps on a phone-sized output (its monocle layout has none). The radius with
+    // HyperWM's global gaps is told apart below by a point inside the expected arc.
+    assert!(
+        !shell.log_text().contains(OPTIONS_UNKNOWN),
+        "the shell reads HyperWM's decoration options\n{}",
+        shell.log_text()
+    );
     let (width, height) = monitor.logical();
     let area = profile::work_area(
         width,
@@ -822,15 +890,17 @@ fn a_phone_sized_output_has_the_handles_band_and_rounded_cutout_corners() {
         layout.dock_thickness,
         None,
     );
-    let rounding = int_option("decoration:rounding");
-    let border = int_option("general:border_size");
-    let decoration_radius = decoration::cutout_radius(rounding, border, 0.0).trunc();
-    let frame_radius = profile::cutout_corner_radius(
-        decoration_radius,
-        rounding,
-        profile_of.frame_radius,
-        layout.scale,
+    let (rounding, border) = (
+        option_int("decoration:rounding"),
+        option_int("general:border_size"),
     );
+    assert!(
+        rounding >= 0.0 && border >= 0.0,
+        "HyperWM's decoration options read: rounding {rounding}, border {border}"
+    );
+    let decoration_radius = decoration::cutout_radius(rounding, border, 0.0).trunc();
+    let frame_radius =
+        profile::cutout_corner_radius(decoration_radius, profile_of.frame_radius, layout.scale);
     let radius = profile::cutout_radius(frame_radius, &area);
     assert!(radius >= 6.0, "a rounded corner ({radius})");
     sleep(Duration::from_millis(800));
@@ -856,12 +926,41 @@ fn a_phone_sized_output_has_the_handles_band_and_rounded_cutout_corners() {
     // The bottom-left corner, above the handle's band, is rounded too.
     let bottom = at(area.x + radius * 0.15, area.y + area.height - radius * 0.15);
     assert!(distance(bottom, band) <= 3, "the bottom corner {bottom:?}");
+    // On the diagonal, a point (t, t) from the corner lies outside an arc of radius r while t < r (1 - 1/sqrt 2), about
+    // 0.29 r. At t = 0.5 r it is inside the expected arc (the cutout), and outside the arc HyperWM's global gaps would
+    // give whenever that radius is at least 1.75 times larger: then the corners were cut for the gaps the phone
+    // layout takes away.
+    let global_gaps = decoration::gaps_out(&hyperctl(&["-j", "getoption", "general:gaps_out"]));
+    let with_gaps = profile::cutout_radius(
+        profile::cutout_corner_radius(
+            decoration::cutout_radius(rounding, border, global_gaps).trunc(),
+            profile_of.frame_radius,
+            layout.scale,
+        ),
+        &area,
+    );
+    if with_gaps >= radius * 1.75 {
+        let inner = at(area.x + radius * 0.5, area.y + radius * 0.5);
+        assert!(
+            distance(inner, band) > 6,
+            "{}: the point ({}, {}) inside the expected arc (radius {radius}) is the band's {inner:?}: the corner is \
+             cut with HyperWM's global gaps {global_gaps} (radius {with_gaps}), not without gaps",
+            monitor.name,
+            area.x + radius * 0.5,
+            area.y + radius * 0.5
+        );
+    } else {
+        eprintln!(
+            "{}: HyperWM's global gaps ({global_gaps}) give radius {with_gaps}, too close to {radius} to tell apart",
+            monitor.name
+        );
+    }
 }
 
 // The panel's tray (a fake StatusNotifierItem on the rig's bus) fades out as the shade comes in and is gone once it is
 // all the way open (shadeLayout.js trayAlpha), and comes back once it has closed.
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_panels_tray_is_gone_while_the_shade_is_open() {
     let shell = start();
     let name = format!("org.kde.StatusNotifierItem-{}-7", std::process::id());

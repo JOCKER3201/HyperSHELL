@@ -11,24 +11,27 @@
 // are not resized. Screens of 10 inches and more get the desktop keyboard (after Onboard's Compact layout), docked in
 // the frame the same way, its keys in the middle of a band the frame's colour across the screen with the navigation
 // handle's band under them, or floating with a handle, as its dock key switches it per screen
-// (Settings.keyboardModes). The surface is mapped only while the keyboard shows here, and HyperDE's layer rule (order
-// -1) keeps it above the shell's other overlays, all apps opened after it included; its input region is the keyboard
-// (and an open panel of more keys), the rest lets touches through.
+// (Settings.keyboardModes). The window is mapped only while the keyboard shows here; its order in the overlay layer is
+// its own `LayerWindowOptions::z` (`KEYBOARD_Z`, -1: under the shell's other overlays at the default 0, the order the
+// QML original's layer rule gave); its input region is the keyboard (and an open panel of more keys), the rest lets
+// touches through.
 //
 // PORT: the content of the `PanelWindow` is a `KeyboardView` on the window's content item; the window binds its size,
 // anchors, visibility and input region to the view's memos. `floatSize`'s two shapes (`floatingSize`,
 // `desktopFloatingSize`) are `FloatSize`. The floating card's `MultiEffect` shadow is HyperTK's shadow node with the
-// QML's values. `NavigationPull` (the gesture band under the keys) is the Navigation module's
-// (`navigation::navigation_pull`, docs/NEXT-PORT.md). `MultiPointTouchArea` on the handle is an exclusive
-// `PointHandler` (one point, the mouse too). `Hyprland.dispatch(...)` is `services::hyprland::CANCEL_LONG_PRESS_DISPATCH`.
-// `mapToItem(null, ...)` and the mask's `mapToItem(win.contentItem, ...)` are the same arithmetic as the items'
-// bindings (the card's and the keys' places, `keys_place`), so that they hold before the scene is synced. `win.height`
-// and `win.width` are the content item's (the window's configured size). The view registers itself with the controller
-// (`Keyboard::add_view`), which finds `shownWindow` among the registered views; `close` unregisters it.
+// QML's values. The QML's navigation pull (the gesture band under the keys) has no item here: inside HyperWM a swipe
+// from that band is the compositor's gesture, routed to the keyboard's own hook (`keyboard::embedded_gesture`).
+// `MultiPointTouchArea` on the handle is an exclusive
+// `PointHandler` (one point, the mouse too). `Hyprland.dispatch(...)` is
+// `services::hyperwm::CANCEL_LONG_PRESS_DISPATCH`. `mapToItem(null, ...)` and the mask's `mapToItem(win.contentItem,
+// ...)` are the same arithmetic as the items' bindings (the card's and the keys' places, `keys_place`), so that they
+// hold before the scene is synced. `win.height` and `win.width` are the content item's (the window's configured size).
+// The view registers itself with the controller (`Keyboard::add_view`), which finds `shownWindow` among the registered
+// views; `close` unregisters it.
 //
 // Owner: p4-keyboard-core (docs/SHELL-P4.md).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use hyper_shell_logic::geometry::{Point, Rect, Size as LayoutSize};
@@ -51,8 +54,7 @@ use crate::core::theme::Theme;
 use crate::keyboard::floating_handle::FloatingHandle;
 use crate::keyboard::keyboard::Keyboard;
 use crate::keyboard::keyboard_panel::KeyboardPanel;
-use crate::navigation::navigation_pull::NavigationPull;
-use crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH;
+use crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH;
 
 /// `cloned!(a, b => expr)`: `expr` evaluated with clones of the named handles in scope (for closures that keep them).
 macro_rules! cloned {
@@ -62,8 +64,10 @@ macro_rules! cloned {
     }};
 }
 
-/// The windows' namespace (HyperDE's layer rule `hyper-shell-keyboard-order` matches it: order -1).
+/// The windows' namespace (the element's name in HyperWM's scene).
 pub const NAMESPACE: &str = "hyper-shell:keyboard";
+/// The windows' order in the overlay layer (`LayerWindowOptions::z`; higher is on top): under the other overlays.
+const KEYBOARD_Z: i32 = -1;
 /// The floating card's corner radius at least (dp); the cutout's radius when larger.
 pub const CARD_RADIUS_DP: f64 = 16.0;
 /// The docked desktop keyboard's gesture band at least (dp; else the screen's bottom band).
@@ -72,8 +76,6 @@ pub const MIN_GESTURE_BAND_DP: f64 = 8.0;
 pub const HANDLE_WIDTH_DP: f64 = 108.0;
 pub const HANDLE_WIDTH_LARGE_DP: f64 = 220.0;
 pub const HANDLE_HEIGHT_DP: f64 = 4.0;
-/// The NavigationPull's slop under the keys (dp).
-const PULL_SLOP_DP: f64 = 8.0;
 /// The floating card's shadow: `Theme.withAlpha(Theme.shadow, 0.35)`, blur 0.9, 4 dp down.
 const SHADOW_ALPHA: f32 = 0.35;
 const SHADOW_BLUR: f32 = 0.9;
@@ -180,6 +182,8 @@ impl KeyboardWindow {
                 keyboard: KeyboardInteractivity::None,
                 namespace: NAMESPACE.to_owned(),
                 output: Some(profile.screen.name.clone()),
+                // Under the shell's other overlays (docs/SHELL-P7.md section 7.3).
+                z: Some(KEYBOARD_Z),
                 ..LayerWindowOptions::default()
             },
         )?;
@@ -276,6 +280,9 @@ pub struct KeyboardView {
     pub dragging: Prop<bool>,
     /// `dragPlace`.
     pub drag_place: Prop<Point>,
+    /// A drag by a gesture (embedded) is under way: the handle's own touch, which the compositor cancels once it consumes
+    /// the gesture, no longer ends the drag.
+    gesture_drag: Cell<bool>,
     /// `place`.
     pub place: Memo<Point>,
     /// `windowY`: where the window stands on the screen.
@@ -299,8 +306,6 @@ pub struct KeyboardView {
     _surface: Rectangle,
     _effect: MultiEffect,
     handle_bar: Rectangle,
-    /// The gesture band's pull (NavigationPull).
-    _pull: Rc<NavigationPull>,
     /// The handle's pointer.
     _handle_pointer: PointHandler,
     /// The settings and the publishing (`onPublishedInsetChanged`, `onCoveredRectChanged`), the panel's key actions.
@@ -463,7 +468,9 @@ impl KeyboardView {
         effect.item.add_child(&surface);
         surface.anchors().fill(Some(&effect.item));
         surface.radius.bind(cloned!(profile => move || {
-            profile.dp(CARD_RADIUS_DP).max(profile.cutout_radius.get()) as f32
+            profile
+                .surface_radius(CARD_RADIUS_DP)
+                .max(profile.cutout_radius.get()) as f32
         }));
         // The desktop keyboard's card has the band's colour, so that its functional keys keep their shape.
         surface.color.bind(cloned!(theme, desktop => move || {
@@ -565,8 +572,10 @@ impl KeyboardView {
             .height
             .bind(cloned!(profile => move || profile.dp(HANDLE_HEIGHT_DP) as f32));
         {
-            let height = handle_bar.height.clone();
-            handle_bar.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (handle_bar.height.clone(), profile.clone());
+            handle_bar
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         handle_bar
             .anchors()
@@ -584,19 +593,6 @@ impl KeyboardView {
         handle_bar
             .color
             .bind(cloned!(theme => move || Theme::with_alpha(theme.surface_text.get(), 0.75)));
-
-        // A pull from the gesture band under the keys, where the navigation handle is drawn: the navigation gesture,
-        // as a swipe from the edge (NavigationPull), not a key. Its zone is the band in the window's coordinates.
-        let pull = NavigationPull::new(shell, &root, &screen_name);
-        pull.zone.bind(cloned!(card_rect, gesture_inset => move || {
-            let (card, gesture) = (card_rect.get(), gesture_inset.get());
-            item_rect(&Rect::new(card.x, card.y + card.height - gesture, card.width, gesture))
-        }));
-        pull.enabled.bind(cloned!(framed => move || framed.get()));
-        pull.window_y
-            .bind(cloned!(window_y => move || window_y.get()));
-        pull.slop
-            .bind(cloned!(profile => move || profile.dp(PULL_SLOP_DP)));
 
         // The floating keyboard's handle bar.
         let handle = FloatingHandle::new(shell, profile.clone(), &card);
@@ -678,6 +674,7 @@ impl KeyboardView {
             resting_place,
             dragging,
             drag_place,
+            gesture_drag: Cell::new(false),
             place,
             window_y,
             covered_rect,
@@ -691,7 +688,6 @@ impl KeyboardView {
             _surface: surface,
             _effect: effect,
             handle_bar,
-            _pull: pull,
             _handle_pointer: handle_pointer.clone(),
             subscriptions: RefCell::new(Vec::new()),
             keyboard: Rc::downgrade(keyboard),
@@ -704,14 +700,14 @@ impl KeyboardView {
             let start = Rc::new(std::cell::Cell::new(Point::new(0.0, 0.0)));
             let start_place = Rc::new(std::cell::Cell::new(Point::new(0.0, 0.0)));
             let weak = Rc::downgrade(&view);
-            let hyprland = shell.services.hyprland.clone();
+            let hyperwm = shell.services.hyperwm.clone();
             subscriptions.push(handle_pointer.pressed.connect(
                 cloned!(start, start_place => move |event| {
                     let Some(view) = weak.upgrade() else {
                         return;
                     };
-                    // HyperDE's Hyprland turns a finger resting half a second into a right click: the handle keeps it.
-                    hyprland.dispatch(CANCEL_LONG_PRESS_DISPATCH);
+                    // HyperWM turns a finger resting half a second into a right click: the handle keeps it.
+                    hyperwm.dispatch(CANCEL_LONG_PRESS_DISPATCH);
                     start.set(Point::new(
                         f64::from(event.window_position.x),
                         f64::from(event.window_position.y),
@@ -727,7 +723,7 @@ impl KeyboardView {
                     let Some(view) = weak.upgrade() else {
                         return;
                     };
-                    if !view.dragging.get_untracked() {
+                    if !view.dragging.get_untracked() || view.gesture_drag.get() {
                         return;
                     }
                     let (start, from) = (start.get(), start_place.get());
@@ -742,7 +738,7 @@ impl KeyboardView {
                 let Some(view) = weak.upgrade() else {
                     return;
                 };
-                if !view.dragging.get_untracked() {
+                if !view.dragging.get_untracked() || view.gesture_drag.get() {
                     return;
                 }
                 let place = view.drag_place.get_untracked();
@@ -751,7 +747,10 @@ impl KeyboardView {
             }));
             let weak = Rc::downgrade(&view);
             subscriptions.push(handle_pointer.canceled.connect(move |()| {
-                if let Some(view) = weak.upgrade() {
+                // The compositor cancels the finger's touch when it consumes the gesture: the gesture's drag goes on.
+                if let Some(view) = weak.upgrade()
+                    && !view.gesture_drag.get()
+                {
                     view.dragging.set(false);
                 }
             }));
@@ -811,6 +810,52 @@ impl KeyboardView {
         clamped
     }
 
+    /// The floating keyboard's handle in the screen's pixels, while the keyboard shows here floating (else `None`):
+    /// where a finger drags it (the gesture hook of docs/SHELL-P7.md section 7.8 asks).
+    pub(crate) fn handle_rect(&self) -> Option<Rect> {
+        if !self.shown_here.get_untracked() || self.framed.get_untracked() {
+            return None;
+        }
+        let card = self.card_rect.get_untracked();
+        let size = self.float_size.get_untracked();
+        Some(Rect::new(
+            card.x,
+            card.y + self.window_y.get_untracked() + size.keys_height,
+            card.width,
+            size.handle_height,
+        ))
+    }
+
+    /// A drag of the handle by a gesture starts: the keyboard's place now, which the moves are measured from.
+    pub(crate) fn begin_gesture_drag(&self) -> Point {
+        let place = self.resting_place.get_untracked();
+        self.drag_place.set(place);
+        self.gesture_drag.set(true);
+        self.dragging.set(true);
+        place
+    }
+
+    /// The gesture moved by (`dx`, `dy`) since it began at `from`.
+    pub(crate) fn gesture_drag_to(&self, from: Point, dx: f64, dy: f64) {
+        if self.dragging.get_untracked() {
+            self.drag_place
+                .set(self.clamped(Point::new(from.x + dx, from.y + dy)));
+        }
+    }
+
+    /// The gesture ended: the keyboard stays where it was let go (remembered), or goes back when `cancelled`.
+    pub(crate) fn end_gesture_drag(&self, cancelled: bool) {
+        self.gesture_drag.set(false);
+        if !self.dragging.get_untracked() {
+            return;
+        }
+        if !cancelled {
+            let place = self.drag_place.get_untracked();
+            self.move_to(place.x, place.y);
+        }
+        self.dragging.set(false);
+    }
+
     /// `keysOrigin()`: the keys' top-left corner in the screen's pixels.
     pub fn keys_origin(&self) -> Point {
         let card = self.card_rect.get_untracked();
@@ -844,11 +889,6 @@ impl KeyboardView {
             bar.height.get_untracked(),
             bar.y.get_untracked(),
         )
-    }
-
-    /// The gesture band's pull.
-    fn pull(&self) -> &Rc<NavigationPull> {
-        &self._pull
     }
 }
 
@@ -1159,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn the_docked_desktop_band_has_the_handle_and_the_pull() {
+    fn the_docked_desktop_band_has_the_handle() {
         let f = fixture(13.3, 1366.0, 768.0);
         let profile = f.view.profile.clone();
         let inset = f.view.inset_px.get();
@@ -1177,21 +1217,12 @@ mod tests {
             f64::from(y),
             inset - gesture / 2.0 - profile.dp(4.0) / 2.0
         ));
-        let pull = f.view.pull();
-        assert!(pull.enabled.get());
-        let zone = pull.zone.get();
-        assert!(close(f64::from(zone.y), 768.0 - gesture));
-        assert!(close(f64::from(zone.height), gesture));
-        assert!(close(f64::from(zone.width), 1366.0));
-        assert!(close(pull.slop.get(), profile.dp(8.0)));
-        // Floating: no band handle, no pull.
+        // Floating: no band handle.
         floating(&f);
         assert!(!f.view.handle_bar().0);
-        assert!(!f.view.pull().enabled.get());
         // LatinIME's keyboard draws its own handle: no bar.
         let phone = fixture(6.5, 720.0, 1280.0);
         assert!(!phone.view.handle_bar().0);
-        assert!(phone.view.pull().enabled.get());
     }
 
     #[test]
@@ -1213,7 +1244,7 @@ mod tests {
         assert!(
             f.shell
                 .services
-                .hyprland
+                .hyperwm
                 .dispatched()
                 .contains(&CANCEL_LONG_PRESS_DISPATCH.to_owned())
         );
@@ -1238,5 +1269,190 @@ mod tests {
         );
         let rest = f.view.resting_place.get();
         assert!((rest.x - expected.x).abs() < 0.2 && (rest.y - expected.y).abs() < 0.2);
+    }
+    /// The compositor with one output of the fixture's size.
+    fn compositor_of(width: f64, height: f64) -> hypertk::embedded::services::Compositor {
+        use crate::services::input_method::testing::{compositor, output};
+        let mut snapshot = hypertk::embedded::contract::Snapshot::default();
+        snapshot.outputs = vec![output(1, "HTK-1", 0.0, 0.0, width, height)];
+        compositor(snapshot).1
+    }
+
+    fn gesture(
+        id: u64,
+        phase: hypertk::embedded::contract::gesture::GesturePhase,
+        kind: hypertk::embedded::contract::gesture::GestureKind,
+        at: (f64, f64),
+    ) -> hypertk::embedded::contract::gesture::GestureEvent {
+        use hypertk::embedded::contract::gesture::{GestureEvent, GestureSource};
+        let mut event = GestureEvent::new(0, GestureSource::Touchscreen, kind, phase);
+        event.id = id;
+        event.origin = hypertk::embedded::contract::geometry::Point { x: at.0, y: at.1 };
+        event
+    }
+
+    #[test]
+    fn a_gesture_that_begins_on_the_floating_handle_drags_the_keyboard() {
+        use hypertk::embedded::contract::InputDisposition::Consume;
+        use hypertk::embedded::contract::gesture::{GestureKind, GesturePhase, ScreenEdge};
+
+        use crate::keyboard::embedded_gesture::handle;
+
+        let f = fixture(8.0, 1280.0, 800.0);
+        f.keyboard.ipc_fake("HTK-1", "normal");
+        f.window.frame(ms(1100));
+        let compositor = compositor_of(1280.0, 800.0);
+        let rect = f
+            .view
+            .handle_rect()
+            .expect("the keyboard floats and shows here");
+        let on_handle = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let start = f.view.place.get();
+        let long_press = GestureKind::LongPress { fingers: 1 };
+
+        // A finger resting on the handle: the keyboard's, and not the right click the compositor would make of it.
+        let size = f.view.float_size.get();
+        let touch = hypertk::core::geom::Point::new(
+            (start.x + size.width / 2.0) as f32,
+            (start.y + size.keys_height + size.handle_height / 2.0) as f32,
+        );
+        f.window.motion(
+            MotionAction::Down,
+            DeviceClass::TouchScreen,
+            touch,
+            ms(1200),
+        );
+        let begin = gesture(5, GesturePhase::Begin, long_press, on_handle);
+        assert_eq!(handle(&compositor, &begin), Some(Consume));
+        assert!(f.view.dragging.get());
+        // The compositor cancels the finger's touch once it consumed the gesture: the drag goes on.
+        f.window.motion(
+            MotionAction::Cancel,
+            DeviceClass::TouchScreen,
+            touch,
+            ms(1400),
+        );
+        assert!(f.view.dragging.get(), "the touch's cancel ends no drag");
+        let mut update = gesture(5, GesturePhase::Update, long_press, on_handle);
+        update.offset = hypertk::embedded::contract::geometry::Point {
+            x: -100.0,
+            y: -50.0,
+        };
+        assert_eq!(handle(&compositor, &update), Some(Consume));
+        assert_eq!(
+            f.view.place.get(),
+            f.view.clamped(Point::new(start.x - 100.0, start.y - 50.0))
+        );
+        let end = gesture(5, GesturePhase::End, long_press, on_handle);
+        assert_eq!(handle(&compositor, &end), Some(Consume));
+        assert!(!f.view.dragging.get());
+        assert!(
+            f.shell
+                .settings
+                .keyboard_positions
+                .get()
+                .contains_key("HTK-1")
+        );
+        // Over: the gesture's steps are nobody's now.
+        assert_eq!(handle(&compositor, &update), None);
+
+        // A cancelled gesture lets the keyboard go back where it was.
+        let moved = f.view.resting_place.get();
+        // The keyboard stands where it was let go: the handle with it.
+        let rect = f.view.handle_rect().expect("still floating and shown");
+        let on_handle = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let begin = gesture(6, GesturePhase::Begin, long_press, on_handle);
+        assert_eq!(handle(&compositor, &begin), Some(Consume));
+        let mut update = gesture(6, GesturePhase::Update, long_press, on_handle);
+        update.offset = hypertk::embedded::contract::geometry::Point { x: 30.0, y: 0.0 };
+        handle(&compositor, &update);
+        handle(
+            &compositor,
+            &gesture(6, GesturePhase::Cancel, long_press, on_handle),
+        );
+        assert!(!f.view.dragging.get());
+        assert_eq!(f.view.resting_place.get(), moved);
+
+        // Not the keyboard's: off the handle, two fingers, the bottom edge's swipe.
+        let off = gesture(7, GesturePhase::Begin, long_press, (5.0, 5.0));
+        assert_eq!(handle(&compositor, &off), None);
+        let two = GestureKind::LongPress { fingers: 2 };
+        assert_eq!(
+            handle(
+                &compositor,
+                &gesture(8, GesturePhase::Begin, two, on_handle)
+            ),
+            None
+        );
+        let bottom = GestureKind::EdgeSwipe {
+            edge: ScreenEdge::Bottom,
+            fingers: 1,
+        };
+        assert_eq!(
+            handle(
+                &compositor,
+                &gesture(9, GesturePhase::Begin, bottom, on_handle)
+            ),
+            None
+        );
+        assert!(!f.view.dragging.get());
+    }
+
+    #[test]
+    fn a_gesture_that_is_not_a_touchscreens_on_this_floating_handle_is_not_the_keyboards() {
+        use hypertk::embedded::contract::OutputId;
+        use hypertk::embedded::contract::gesture::{GestureKind, GesturePhase, GestureSource};
+
+        use crate::keyboard::embedded_gesture::handle;
+        use crate::services::input_method::testing::{compositor, output};
+
+        let f = fixture(8.0, 1280.0, 800.0);
+        f.keyboard.ipc_fake("HTK-1", "normal");
+        f.window.frame(ms(1100));
+        let mut snapshot = hypertk::embedded::contract::Snapshot::default();
+        snapshot.outputs = vec![
+            output(1, "HTK-1", 0.0, 0.0, 1280.0, 800.0),
+            output(2, "HTK-2", 1280.0, 0.0, 1280.0, 800.0),
+        ];
+        let compositor = compositor(snapshot).1;
+        let rect = f
+            .view
+            .handle_rect()
+            .expect("the keyboard floats and shows here");
+        let on_handle = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let long_press = GestureKind::LongPress { fingers: 1 };
+
+        // A touchpad's gesture over the handle's place: not a finger on the handle.
+        let mut touchpad = gesture(1, GesturePhase::Begin, long_press, on_handle);
+        touchpad.source = GestureSource::Touchpad;
+        assert_eq!(handle(&compositor, &touchpad), None);
+
+        // The handle's place on the other output (named by the event, then by the point): the other screen's keyboard.
+        let mut named = gesture(2, GesturePhase::Begin, long_press, on_handle);
+        named.output = Some(OutputId(2));
+        assert_eq!(handle(&compositor, &named), None);
+        let beside = gesture(
+            3,
+            GesturePhase::Begin,
+            long_press,
+            (on_handle.0 + 1280.0, on_handle.1),
+        );
+        assert_eq!(handle(&compositor, &beside), None);
+        assert!(!f.view.dragging.get());
+
+        // A docked keyboard has no handle.
+        let phone = fixture(6.5, 720.0, 1280.0);
+        phone.keyboard.ipc_fake("HTK-1", "normal");
+        phone.window.frame(ms(1100));
+        assert!(phone.view.handle_rect().is_none());
+        let compositor = compositor_of(720.0, 1280.0);
+        assert_eq!(
+            handle(
+                &compositor,
+                &gesture(4, GesturePhase::Begin, long_press, (360.0, 1200.0))
+            ),
+            None
+        );
+        assert!(!phone.view.dragging.get());
     }
 }

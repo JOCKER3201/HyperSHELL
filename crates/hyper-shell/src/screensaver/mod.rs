@@ -15,7 +15,6 @@
 
 pub mod activity;
 pub mod dismissal;
-pub mod migration;
 pub mod settings;
 pub mod status;
 pub mod window;
@@ -121,14 +120,14 @@ struct ShownScreen {
 }
 
 impl Screensaver {
-    /// On the client backends: `ScreensaverSettings::open` (after the one-time migration), `shell.idle_policy()`,
-    /// `shell.video_wallpaper()` and its `fullscreen`, the policy's source, `backend::client`; headless: in-memory
-    /// settings, no source, no backend, no windows.
+    /// On the client backends: `ScreensaverSettings::open` on the shell's settings source (`screensaver` in
+    /// hyper-shell.lua), `shell.idle_policy()`, `shell.video_wallpaper()` and its `fullscreen`, the policy's source,
+    /// `backend::current`; headless: in-memory settings, no source, no backend, no windows.
     pub fn new(shell: &Shell) -> Rc<Screensaver> {
         let policy = shell.idle_policy();
         let wallpaper = shell.video_wallpaper();
         let fullscreen = wallpaper.fullscreen.clone();
-        let Some(app) = shell.app.as_ref() else {
+        if shell.app.is_none() {
             return Screensaver::with_parts(
                 shell,
                 ScreensaverParts {
@@ -141,18 +140,15 @@ impl Screensaver {
                     windows: false,
                 },
             );
-        };
-        match app.dconf() {
-            Ok(client) => migration::migrate(&client, |name| std::env::var_os(name)),
-            Err(error) => log::debug!(
-                "screensaver: no dconf to migrate mpvbackground's settings into: {error}"
-            ),
         }
-        let settings = ScreensaverSettings::open(app);
+        let settings = shell
+            .settings
+            .source()
+            .map_or_else(ScreensaverSettings::in_memory, ScreensaverSettings::open);
         log::debug!(
             "screensaver: the settings are {}",
             if settings.is_bound() {
-                "bound to dconf"
+                "bound to hyper-shell.lua"
             } else {
                 "in memory"
             }
@@ -166,7 +162,7 @@ impl Screensaver {
                 wallpaper,
                 fullscreen,
                 source,
-                backend: crate::wallpaper::video::backend::client(shell),
+                backend: crate::wallpaper::video::backend::current(shell),
                 windows: true,
             },
         )
@@ -717,6 +713,20 @@ impl Screensaver {
         ] {
             subscriptions.push(memo_change);
         }
+        // The embedded backend can show video only once the compositor's device is there: a screen that showed black
+        // because no player could be made gets its player when that changes.
+        if let Some(usable) = runtime
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.usable())
+        {
+            let weak = runtime.this.clone();
+            subscriptions.push(usable.on_change(move |usable| {
+                if *usable && let Some(screensaver) = weak.upgrade() {
+                    screensaver.fill_black_screens();
+                }
+            }));
+        }
         *runtime.shown_subscriptions.borrow_mut() = subscriptions;
         self.sync_screens();
         if self.covered_screens().is_empty() {
@@ -830,6 +840,40 @@ impl Screensaver {
         }
         for (screen, failure) in self.runtime.windows.borrow_mut().iter_mut().zip(failures) {
             screen._failure = failure;
+        }
+    }
+
+    /// The windows that show black while the probe has a video (no player could be made) show what the probe says
+    /// again: the embedded backend became usable.
+    fn fill_black_screens(&self) {
+        if self.probe.pending.get_untracked()
+            || !matches!(self.probe.content.get_untracked(), Content::Video(_))
+        {
+            return;
+        }
+        let windows: Vec<Rc<ScreensaverWindow>> = self
+            .runtime
+            .windows
+            .borrow()
+            .iter()
+            .map(|screen| screen.window.clone())
+            .filter(|window| matches!(window.content().shows(), Shows::Black))
+            .collect();
+        let mut failures = Vec::new();
+        for window in &windows {
+            log::info!(
+                "screensaver: {}: the video can be shown now; its player is made",
+                window.screen
+            );
+            failures.push((window.screen.clone(), self.fill(window)));
+        }
+        for screen in self.runtime.windows.borrow_mut().iter_mut() {
+            if let Some((_, failure)) = failures
+                .iter_mut()
+                .find(|(name, _)| *name == screen.window.screen)
+            {
+                screen._failure = failure.take();
+            }
         }
     }
 

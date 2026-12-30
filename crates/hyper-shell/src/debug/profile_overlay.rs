@@ -214,7 +214,7 @@ mod tests {
     use super::*;
     use crate::context::{HeadlessOptions, ShellContext};
     use crate::core::screen_profile::ScreenInfo;
-    use crate::services::hyprland::MonitorInfo;
+    use crate::services::hyperwm::MonitorInfo;
 
     #[test]
     fn to_fixed_rounds_as_javascript_does() {
@@ -245,8 +245,8 @@ mod tests {
             screen_names: vec!["DP-1".into()],
             ..HeadlessOptions::default()
         });
-        // A 27" 2560x1440 monitor at scale 1 (Hyprland's j/monitors: physicalWidth 600, physicalHeight 340).
-        shell.services.hyprland.monitors.set(vec![MonitorInfo {
+        // A 27" 2560x1440 monitor at scale 1 (HyperWM's j/monitors: physicalWidth 600, physicalHeight 340).
+        shell.services.hyperwm.monitors.set(vec![MonitorInfo {
             name: "DP-1".into(),
             width: 2560.0,
             height: 1440.0,

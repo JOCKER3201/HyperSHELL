@@ -81,6 +81,8 @@ struct ToolbarParts {
     remove: Rc<ToolbarButton>,
     done: Rc<ToolbarButton>,
     edit: Rc<ToolbarButton>,
+    /// HyperDE's settings (docs/SETTINGS.md section 3.3).
+    settings: Rc<ToolbarButton>,
     power: Rc<ToolbarButton>,
 }
 
@@ -225,8 +227,9 @@ impl ShadeToolbar {
                 (f64::from(width.get())
                     - profile.dp(12.0)
                     - f64::from(advance.get()).ceil()
-                    - 2.0 * button_target.get()
-                    - 2.0 * f64::from(spacing.get()))
+                    // The edit, settings (docs/SETTINGS.md section 3.3) and power buttons.
+                    - 3.0 * button_target.get()
+                    - 3.0 * f64::from(spacing.get()))
                 .max(0.0)
             });
         }
@@ -234,6 +237,23 @@ impl ShadeToolbar {
         let edit = button("edit", "", "Edit tiles", ButtonStyle::Plain);
         cloned!(editing, show_edit => edit.item.visible.bind(move || !editing.get() && show_edit.get()));
         cloned!(edit_state, screen_name => edit.clicked.connect(move |()| edit_state.begin(&screen_name))).detach();
+
+        // HyperDE's settings (docs/SETTINGS.md section 3.3, settings-core's lines): closes the shade and opens or
+        // raises the settings application, hidden in the edit mode like the power button.
+        let settings = button("settings", "", "Settings", ButtonStyle::Plain);
+        cloned!(editing => settings.item.visible.bind(move || !editing.get()));
+        {
+            let shell = shell.clone();
+            settings
+                .clicked
+                .connect(move |()| {
+                    shell.shell_state.close_all();
+                    if let Err(error) = shell.settings_app().open(None, None) {
+                        log::warn!("settings: {error}");
+                    }
+                })
+                .detach();
+        }
 
         let power = button(
             "power_settings_new",
@@ -270,6 +290,7 @@ impl ShadeToolbar {
                 remove,
                 done,
                 edit,
+                settings,
                 power,
             },
         })
@@ -288,6 +309,7 @@ impl ShadeToolbar {
             &self.parts.remove,
             &self.parts.done,
             &self.parts.edit,
+            &self.parts.settings,
             &self.parts.power,
         ]
         .iter()
@@ -307,6 +329,7 @@ impl ShadeToolbar {
             &self.parts.remove,
             &self.parts.done,
             &self.parts.edit,
+            &self.parts.settings,
             &self.parts.power,
         ] {
             if button.accessible_name.get_untracked() == accessible_name {
@@ -1145,10 +1168,10 @@ mod tests {
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(shown(&f.toolbar), ["Power menu"]);
+        assert_eq!(shown(&f.toolbar), ["Settings", "Power menu"]);
         assert!(f.toolbar.tray.item.visible.get());
         f.toolbar.show_edit.set(true);
-        assert_eq!(shown(&f.toolbar), ["Edit tiles", "Power menu"]);
+        assert_eq!(shown(&f.toolbar), ["Edit tiles", "Settings", "Power menu"]);
         // Editing on this screen: the title, Done, and Remove while a tile is selected.
         f.edit_state.screen.set("DP-1".to_owned());
         f.edit_state.editing.set(true);
@@ -1165,6 +1188,16 @@ mod tests {
         f.edit_state.screen.set("HDMI-A-1".to_owned());
         f.edit_state.editing.set(true);
         assert!(!f.toolbar.editing.get());
+    }
+
+    #[test]
+    fn the_settings_button_closes_the_shade_and_opens_the_settings() {
+        let f = fixture();
+        f.shell.shell_state.toggle_power_menu("DP-1");
+        f.toolbar.click("Settings");
+        // docs/SETTINGS.md section 3.3: the shade closes (close_all) and the headless launcher records the request.
+        assert_eq!(f.shell.shell_state.power_menu_screen.get(), "");
+        assert_eq!(f.shell.settings_app().requests(), ["open "]);
     }
 
     #[test]

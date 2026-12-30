@@ -1,15 +1,12 @@
-// hyper-shell, no QML counterpart: the client backend of the video seam (docs/SHELL-P5.md, "Video seam"): probes and
-// players on hypertk-video (Vulkan Video decoding, HDR passthrough or tone mapping, mpvbackground's hardware-only rule)
-// as its contract, HyperTK's docs/api/hypertk-video.md, names them. In the embedded backend (PORT-MAP P7) another
-// implementation of the same traits hands the frames to the compositor's scene.
+// hyper-shell, no QML counterpart: the shared parts of the video seam (docs/SHELL-P5.md, "Video seam"): the backend of
+// the running shell, the probe that takes turns, the pause gate and hypertk-video's names of the shell's settings
+// (Vulkan Video decoding, HDR passthrough or tone mapping, mpvbackground's hardware-only rule) as its contract,
+// HyperTK's docs/api/hypertk-video.md, names them. The players themselves are the embedded backend's
+// (`super::embedded`, PORT-MAP P7), which hands the frames to the compositor's scene.
 //
 // PORT: the probe takes turns as mpvbackground's `probe::probe` does (one probe at a time per process, each bounded by
-// `PROBE_TIMEOUT`); the turn passes on when a probe answers or times out. The HDR subsurface (passthrough) is shown only
-// while the item is opaque, untransformed and, for the wallpaper, while the desktop is not raised over the windows (the
-// raised desktop draws its own surface under the video); otherwise the scene texture, tone mapped, is shown. A notice
-// the player raises before its first frame also counts as its failure, so a file the probe passed but the decoder
-// refuses shows the notice instead of black. Every screen's colour description is followed from the backend's start, as
-// mpvbackground's colour module follows every output's, so that a surface's log line names its HDR or SDR path at once.
+// `PROBE_TIMEOUT`); the turn passes on when a probe answers or times out. A pause asked before a player's first frame
+// waits for it.
 //
 // Owner: p5-wallpaper-video.
 
@@ -21,244 +18,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hypertk::core::geom::Color;
 use hypertk::core::{EventLoop, Registration, Sender};
-use hypertk::scene::FillMode;
-use hypertk::{App, CaptureView, Item, Memo, Prop, Rectangle, Subscription};
-use hypertk_svc_wayland::color::{
-    ImageDescription, NamedTransfer, OutputColor, OutputColors, TransferFunction,
-};
-use hypertk_video::player::{ColorSupport, OutputPath};
-use hypertk_video::{
-    Codec, DisplayColor, Notice as VideoNotice, Player, PlayerEvent, PlayerOptions, StreamInfo,
-    SurfaceOutput, SurfaceOutputOptions, VideoContext, WaylandOutputs,
-};
+use hypertk_video::{Codec, Notice as VideoNotice, StreamInfo, VideoContext};
 
-use super::playback::{
-    HdrMode, HdrSettings, PROBE_TIMEOUT, PlayerFailure, PlayerRequest, ProbeResult, Role,
-    ToneMapping, VideoBackend, VideoPlayer,
-};
-use crate::context::{Shell, ShellContext};
+use super::playback::{HdrMode, HdrSettings, ProbeResult, Role, ToneMapping, VideoBackend};
+use crate::context::Shell;
 
-/// The backend of a running shell: hypertk-video on the app's Vulkan device. A device without a video decode queue
-/// still gets a backend: its probes answer `SoftwareOnly` (mpvbackground's software-decoding notice). `None` in a
-/// headless context and when hypertk-video cannot start at all (logged once: `video: {error}`): surfaces then show
-/// black, as mpvbackground's surfaces do when mpv cannot start.
-pub fn client(shell: &Shell) -> Option<Rc<dyn VideoBackend>> {
-    thread_local! {
-        /// The process's backend while someone holds it: one `VideoContext` and one `WaylandOutputs` per process,
-        /// shared by the video wallpaper and the screensaver.
-        static CLIENT: RefCell<Weak<ClientBackend>> = const { RefCell::new(Weak::new()) };
-    }
-    let app = shell.app.as_ref()?;
-    if let Some(client) = CLIENT.with(|client| client.borrow().upgrade()) {
-        return Some(client);
-    }
-    let client = make_client(shell, app)?;
-    CLIENT.with(|cell| *cell.borrow_mut() = Rc::downgrade(&client));
-    Some(client)
-}
-
-/// The backend on `app`'s device, connection and loop.
-fn make_client(shell: &Shell, app: &App) -> Option<Rc<ClientBackend>> {
-    let event_loop = app.event_loop();
-    let context = VideoContext::new(&app.vulkan(), app.renderer(), &event_loop);
-    let classify = {
-        let context = context.clone();
-        Box::new(move |answer| classify_answer(&context, answer)) as ProbeClassify<ProbeAnswer>
-    };
-    let probes = match ProbeQueue::new(
-        &event_loop,
-        Arc::new(|path: &Path| hypertk_video::probe(path)),
-        classify,
-        PROBE_TIMEOUT,
-    ) {
-        Ok(probes) => probes,
-        Err(error) => {
-            log::warn!("video: {error}");
-            return None;
-        }
-    };
-    let outputs = match WaylandOutputs::new(&app.connection(), &app.globals(), &event_loop) {
-        Ok(outputs) => Some(Rc::new(outputs)),
-        Err(error) => {
-            log::info!("video: no HDR surfaces: {error}");
-            None
-        }
-    };
-    let colors = OutputColors::new(&app.connection(), &app.globals()).ok();
-    let screen_colors = ScreenColors::new(shell, app, colors.clone());
-    log::info!(
-        "video: hypertk-video on the app's device{}",
-        if outputs.is_some() {
-            ", HDR surfaces available"
-        } else {
-            ""
-        }
-    );
-    Some(Rc::new(ClientBackend {
-        shell: Rc::downgrade(shell),
-        app: app.clone(),
-        context,
-        outputs,
-        colors,
-        screen_colors,
-        probes,
-    }))
-}
-
-/// hypertk-video on the app.
-struct ClientBackend {
-    shell: Weak<ShellContext>,
-    app: App,
-    context: VideoContext,
-    /// The subsurface side (HDR passthrough); `None` without `wl_subcompositor`.
-    outputs: Option<Rc<WaylandOutputs>>,
-    /// The outputs' colour descriptions; `None` without `wp_color_manager_v1`.
-    colors: Option<OutputColors>,
-    /// Every screen's description, followed from the start.
-    screen_colors: Rc<ScreenColors>,
-    probes: Rc<ProbeQueue<ProbeAnswer>>,
-}
-
-impl VideoBackend for ClientBackend {
-    fn probe(&self, path: &Path, done: Box<dyn FnOnce(ProbeResult)>) {
-        self.probes.push(path.to_owned(), done);
-    }
-
-    fn player(&self, request: &PlayerRequest) -> Result<Rc<dyn VideoPlayer>, String> {
-        let player = Player::new(
-            &self.context,
-            PlayerOptions {
-                role: video_role(request.role),
-                hdr: video_hdr(&request.hdr),
-                ..PlayerOptions::default()
-            },
-        );
-        let color = self.output_color(&request.screen);
-        let raised = self
-            .shell
-            .upgrade()
-            .filter(|_| request.role == Role::Wallpaper)
-            .map(|shell| {
-                let state = shell.shell_state.clone();
-                let screen = request.screen.clone();
-                Memo::new(move || {
-                    state
-                        .desktop_raised
-                        .with(|raised| raised.get(&screen).copied() == Some(true))
-                })
-            });
-        let client = ClientPlayer::new(player, request, self.outputs.clone(), color, raised);
-        client.player.set_source(Some(&request.path));
-        Ok(client)
-    }
-
-    fn color_management(&self) -> bool {
-        self.outputs
-            .as_ref()
-            .map(|outputs| outputs.color_support())
-            .is_some_and(|support| support.available && support.set_luminances)
-    }
-
-    fn output_is_pq(&self, screen: &str) -> bool {
-        self.screen_colors.is_pq(screen)
-    }
-}
-
-/// Every screen's colour description, followed from the backend's start (mpvbackground's `color` module follows every
-/// output's and makes a surface only once its output's description is known): a surface made later knows at once
-/// whether its output runs PQ.
-struct ScreenColors {
-    app: App,
-    /// `None` without `wp_color_manager_v1`: no output is PQ.
-    colors: Option<OutputColors>,
-    watches: RefCell<Vec<(String, OutputColor)>>,
-    screens: RefCell<Option<Subscription>>,
-}
-
-impl ScreenColors {
-    fn new(shell: &Shell, app: &App, colors: Option<OutputColors>) -> Rc<ScreenColors> {
-        let screen_colors = Rc::new(ScreenColors {
-            app: app.clone(),
-            colors,
-            watches: RefCell::new(Vec::new()),
-            screens: RefCell::new(None),
-        });
-        if screen_colors.colors.is_some() {
-            screen_colors.sync(&shell.screen_names.get_untracked());
-            let weak = Rc::downgrade(&screen_colors);
-            let subscription = shell.screen_names.on_change(move |names| {
-                if let Some(screen_colors) = weak.upgrade() {
-                    screen_colors.sync(names);
-                }
-            });
-            *screen_colors.screens.borrow_mut() = Some(subscription);
-        }
-        screen_colors
-    }
-
-    /// A watch per screen in `names`; the watches of screens that went are dropped.
-    fn sync(&self, names: &[String]) {
-        let Some(colors) = self.colors.as_ref() else {
-            return;
-        };
-        let mut watches = self.watches.borrow_mut();
-        watches.retain(|(name, _)| names.contains(name));
-        for name in names {
-            if watches.iter().any(|(watched, _)| watched == name) {
-                continue;
-            }
-            let Some(output) = self
-                .app
-                .screens()
-                .by_name(name)
-                .and_then(|screen| screen.wl_output())
-                .and_then(|output| output.proxy())
-            else {
-                continue;
-            };
-            match colors.watch(&output) {
-                Ok(color) => watches.push((name.clone(), color)),
-                Err(error) => log::debug!("video: no colour description of {name}: {error}"),
-            }
-        }
-    }
-
-    fn is_pq(&self, screen: &str) -> bool {
-        self.watches
-            .borrow()
-            .iter()
-            .find(|(name, _)| name == screen)
-            .is_some_and(|(_, color)| description_is_pq(color.description().as_ref()))
-    }
-}
-
-/// mpvbackground's `is_pq`: the output's description names the PQ transfer function (ST 2084); unknown is not PQ.
-fn description_is_pq(description: Option<&ImageDescription>) -> bool {
-    matches!(
-        description.and_then(|description| description.transfer_function.as_ref()),
-        Some(TransferFunction::Named(NamedTransfer::St2084Pq))
-    )
-}
-
-impl ClientBackend {
-    /// The colour description of the screen named `screen`, followed (`None` without a colour manager or output).
-    fn output_color(&self, screen: &str) -> Option<OutputColor> {
-        let colors = self.colors.as_ref()?;
-        let output = self.app.screens().by_name(screen)?.wl_output()?.proxy()?;
-        match colors.watch(&output) {
-            Ok(color) => Some(color),
-            Err(error) => {
-                log::debug!("video: no colour description of {screen}: {error}");
-                None
-            }
-        }
-    }
+/// The backend of a running shell: the embedded backend on the compositor's device (`super::embedded::backend`).
+/// `None` in a headless context: surfaces then show black, as mpvbackground's surfaces do when mpv cannot start.
+pub fn current(shell: &Shell) -> Option<Rc<dyn VideoBackend>> {
+    super::embedded::backend(shell)
 }
 
 /// hypertk-video's role of a function.
-fn video_role(role: Role) -> hypertk_video::Role {
+pub(super) fn video_role(role: Role) -> hypertk_video::Role {
     match role {
         Role::Screensaver => hypertk_video::Role::Screensaver,
         Role::Wallpaper => hypertk_video::Role::Wallpaper,
@@ -266,8 +39,9 @@ fn video_role(role: Role) -> hypertk_video::Role {
 }
 
 /// hypertk-video's HDR settings of the shell's: a curve it does not implement falls back to its default (BT.2390),
-/// logged once at debug.
-fn video_hdr(hdr: &HdrSettings) -> hypertk_video::HdrSettings {
+/// logged once at debug. The peak keeps its meaning: 0 follows the output in both (hypertk-video's shared output takes
+/// the output's peak from `SharedOutput::set_display_peak`), any other value is the user's.
+pub(super) fn video_hdr(hdr: &HdrSettings) -> hypertk_video::HdrSettings {
     static FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
     let nick = hdr.tone_mapping.nick();
     let tone_mapping = hypertk_video::ToneMapping::from_mpv_name(nick);
@@ -298,7 +72,7 @@ fn mpv_codec_name(codec: Codec) -> &'static str {
 }
 
 /// The reason a hypertk-video notice gives.
-fn notice_reason(notice: &VideoNotice) -> String {
+pub(super) fn notice_reason(notice: &VideoNotice) -> String {
     match notice {
         VideoNotice::Unsupported { reason, .. } => reason.clone(),
         other => other.details().join(": "),
@@ -306,20 +80,20 @@ fn notice_reason(notice: &VideoNotice) -> String {
 }
 
 /// What hypertk-video's probe answers on its thread.
-type ProbeAnswer = Result<StreamInfo, VideoNotice>;
+pub(super) type ProbeAnswer = Result<StreamInfo, VideoNotice>;
 
-/// What a probe thread runs (`hypertk_video::probe` in the client).
-type ProbeRun<A> = Arc<dyn Fn(&Path) -> A + Send + Sync>;
+/// What a probe thread runs (`hypertk_video::probe` in a running shell).
+pub(super) type ProbeRun<A> = Arc<dyn Fn(&Path) -> A + Send + Sync>;
 
 /// What turns a thread's answer into the result, on the main thread.
-type ProbeClassify<A> = Box<dyn Fn(A) -> ProbeResult>;
+pub(super) type ProbeClassify<A> = Box<dyn Fn(A) -> ProbeResult>;
 
 /// The callback of a probe.
 type ProbeDone = Box<dyn FnOnce(ProbeResult)>;
 
 /// A probe thread's answer: the format checked against the device on the main thread (`Playable` or `SoftwareOnly`),
 /// hypertk-video's notice as `Unplayable`.
-fn classify_answer(context: &VideoContext, answer: ProbeAnswer) -> ProbeResult {
+pub(super) fn classify_answer(context: &VideoContext, answer: ProbeAnswer) -> ProbeResult {
     match answer {
         Ok(info) => {
             let codec = mpv_codec_name(info.format.codec).to_owned();
@@ -340,7 +114,7 @@ fn classify_answer(context: &VideoContext, answer: ProbeAnswer) -> ProbeResult {
 
 /// Probes taking turns (mpvbackground's `probe::probe`): one probe thread at a time, each answered on the main loop
 /// or after its timeout, when the turn passes on; an answer that comes after its timeout is ignored.
-struct ProbeQueue<A: Send + 'static> {
+pub(super) struct ProbeQueue<A: Send + 'static> {
     run: ProbeRun<A>,
     classify: ProbeClassify<A>,
     timeout: Duration,
@@ -354,7 +128,7 @@ struct ProbeQueue<A: Send + 'static> {
 }
 
 impl<A: Send + 'static> ProbeQueue<A> {
-    fn new(
+    pub(super) fn new(
         event_loop: &EventLoop,
         run: ProbeRun<A>,
         classify: ProbeClassify<A>,
@@ -394,7 +168,7 @@ impl<A: Send + 'static> ProbeQueue<A> {
         Ok(queue)
     }
 
-    fn push(&self, path: PathBuf, done: ProbeDone) {
+    pub(super) fn push(&self, path: PathBuf, done: ProbeDone) {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         self.waiting.borrow_mut().push_back((id, path, done));
@@ -461,337 +235,37 @@ impl<A: Send + 'static> ProbeQueue<A> {
     }
 }
 
-/// One screen's player: the scene texture in a `CaptureView` on black, and for HDR passthrough a subsurface under
-/// the window's surface.
-struct ClientPlayer {
-    player: Player,
-    item: Item,
-    black: Rectangle,
-    view: CaptureView,
-    outputs: Option<Rc<WaylandOutputs>>,
-    surface: RefCell<Option<SurfaceOutput>>,
-    /// The output's description says PQ.
-    display_hdr: Prop<bool>,
-    /// The stream is HDR (PQ or HLG).
-    stream_hdr: Prop<bool>,
-    /// Passthrough is asked for in the settings.
-    passthrough_mode: bool,
-    /// The HDR subsurface may be shown now: the item is shown opaque, untransformed and not raised.
-    surface_allowed: Memo<bool>,
-    /// Paused as asked (`set_paused`); a pause waits for the first frame.
-    pause: PauseGate,
-    failure: Prop<Option<PlayerFailure>>,
-    /// The screen, for the log.
-    screen: String,
-    /// The HDR path is in use: the subsurface output passes the frames through with a PQ description.
-    hdr_output: Cell<bool>,
-    /// The output's colour description, followed while the player lives.
-    color: Option<OutputColor>,
-    subscriptions: RefCell<Vec<hypertk::core::Subscription>>,
-    effects: RefCell<Vec<hypertk::Effect>>,
-}
-
 /// The pause of a player: a pause asked before the first frame waits for it (a paused player that never presented
 /// would show black instead of the video's first frame); playing applies at once.
 #[derive(Default)]
-struct PauseGate {
+pub(super) struct PauseGate {
     paused: Cell<bool>,
     first_frame: Cell<bool>,
 }
 
 impl PauseGate {
     /// Asks for `paused`; returns what to apply to the player now.
-    fn set(&self, paused: bool) -> Option<bool> {
+    pub(super) fn set(&self, paused: bool) -> Option<bool> {
         self.paused.set(paused);
         (!paused || self.first_frame.get()).then_some(paused)
     }
 
     /// The first frame was shown; returns the pause that waited for it.
-    fn first_frame(&self) -> Option<bool> {
+    pub(super) fn first_frame(&self) -> Option<bool> {
         self.first_frame.set(true);
         self.paused.get().then_some(true)
     }
 
     /// Paused as asked.
-    fn paused(&self) -> bool {
+    pub(super) fn paused(&self) -> bool {
         self.paused.get()
-    }
-}
-
-/// The HDR subsurface (passthrough) is made: passthrough is asked for, the stream and the output are HDR, and the
-/// compositor's colour manager describes parametric PQ/BT.2020 surfaces with luminances (`None`: no subsurface side).
-fn passthrough_wanted(
-    passthrough_mode: bool,
-    stream_hdr: bool,
-    display_hdr: bool,
-    support: Option<ColorSupport>,
-) -> bool {
-    passthrough_mode
-        && stream_hdr
-        && display_hdr
-        && support.is_some_and(|support| {
-            support.available
-                && support.parametric
-                && support.set_luminances
-                && support.pq
-                && support.bt2020
-        })
-}
-
-/// The HDR subsurface is shown (else the tone-mapped scene texture): the item's window is mapped, the item and its
-/// ancestors are shown opaque and untransformed, and (the wallpaper) the desktop is not raised over the windows
-/// (tracked).
-fn surface_shown(item: &Item, raised: bool) -> bool {
-    item.window().is_some_and(|window| window.mapped()) && shown_untransformed(item) && !raised
-}
-
-/// Whether `item` and its ancestors are visible, fully opaque and not scaled or rotated (tracked).
-fn shown_untransformed(item: &Item) -> bool {
-    let mut current = Some(item.clone());
-    while let Some(item) = current {
-        if !item.visible.get()
-            || item.opacity.get() < 1.0
-            || item.scale.get() != 1.0
-            || item.rotation.get() != 0.0
-        {
-            return false;
-        }
-        current = item.parent();
-    }
-    true
-}
-
-impl ClientPlayer {
-    fn new(
-        player: Player,
-        request: &PlayerRequest,
-        outputs: Option<Rc<WaylandOutputs>>,
-        color: Option<OutputColor>,
-        raised: Option<Memo<bool>>,
-    ) -> Rc<ClientPlayer> {
-        let item = Item::new();
-        item.set_debug_name("VideoPlayer");
-        let black = Rectangle::new();
-        item.add_child(&black);
-        black.anchors().fill(Some(&item));
-        black.color.set(Color::BLACK);
-        let view = CaptureView::new();
-        item.add_child(&view);
-        view.anchors().fill(Some(&item));
-        view.fill_mode.set(FillMode::PreserveAspectFit);
-        view.source.set(Some(player.texture()));
-
-        // mpvbackground's `is_pq` (the field's rule): an HLG output does not take the PQ passthrough path.
-        let display_hdr = Prop::new(description_is_pq(
-            color.as_ref().and_then(OutputColor::description).as_ref(),
-        ));
-        let surface_allowed = {
-            let item = item.clone();
-            Memo::new(move || surface_shown(&item, raised.as_ref().is_some_and(Memo::get)))
-        };
-        let client = Rc::new(ClientPlayer {
-            player,
-            item,
-            black,
-            view,
-            outputs,
-            surface: RefCell::new(None),
-            display_hdr,
-            stream_hdr: Prop::new(false),
-            passthrough_mode: request.hdr.mode == HdrMode::Passthrough,
-            surface_allowed,
-            pause: PauseGate::default(),
-            failure: Prop::new(None),
-            screen: request.screen.clone(),
-            hdr_output: Cell::new(false),
-            color,
-            subscriptions: RefCell::new(Vec::new()),
-            effects: RefCell::new(Vec::new()),
-        });
-        let mut subscriptions = Vec::new();
-        if let Some(color) = &client.color {
-            let display_hdr = client.display_hdr.clone();
-            subscriptions.push(color.subscribe(move |description| {
-                display_hdr.set(description_is_pq(Some(description)))
-            }));
-        }
-        let weak = Rc::downgrade(&client);
-        subscriptions.push(client.player.subscribe(move |event| {
-            if let Some(client) = weak.upgrade() {
-                client.on_event(event);
-            }
-        }));
-        client.subscriptions.borrow_mut().extend(subscriptions);
-        // The HDR subsurface: made while passthrough is possible, shown while the item is opaque and untransformed.
-        let weak = Rc::downgrade(&client);
-        let surface_effect = hypertk::effect(move || {
-            if let Some(client) = weak.upgrade() {
-                client.update_surface();
-            }
-        });
-        client.effects.borrow_mut().push(surface_effect);
-        client
-    }
-
-    /// The player's events: the first frame (a pause asked before it now applies), the stream's information, a
-    /// notice (its failure).
-    fn on_event(&self, event: &PlayerEvent) {
-        match event {
-            PlayerEvent::FirstFrame => {
-                if let Some(paused) = self.pause.first_frame() {
-                    self.player.set_paused(paused);
-                }
-                self.update_hdr_output();
-            }
-            PlayerEvent::Info(info) => {
-                self.stream_hdr
-                    .set(info.as_ref().is_some_and(StreamInfo::is_hdr));
-            }
-            PlayerEvent::Notice(Some(notice)) => {
-                self.failure
-                    .set(Some(PlayerFailure::Error(notice_reason(notice))));
-            }
-            PlayerEvent::Notice(None) | PlayerEvent::State(_) | PlayerEvent::Looped(_) => {
-                self.update_hdr_output()
-            }
-        }
-    }
-
-    fn update_hdr_output(&self) {
-        let passthrough = self
-            .surface
-            .borrow()
-            .as_ref()
-            .is_some_and(|surface| surface.path() == Some(OutputPath::Passthrough));
-        // The surface's log line named the path it asked for (`wants_hdr_path`); this says when the path in use
-        // changes (mpvbackground: a refused PQ description sends the screen down the SDR path).
-        if self.hdr_output.replace(passthrough) != passthrough {
-            if passthrough {
-                log::info!(
-                    "video: {}: the HDR path is in use (passthrough)",
-                    self.screen
-                );
-            } else {
-                log::info!(
-                    "video: {}: the SDR path is in use (tone mapped)",
-                    self.screen
-                );
-            }
-        }
-    }
-
-    /// Makes, places and shows or hides the HDR subsurface (tracked: runs as an effect).
-    fn update_surface(&self) {
-        let wanted = passthrough_wanted(
-            self.passthrough_mode,
-            self.stream_hdr.get(),
-            self.display_hdr.get(),
-            self.outputs.as_ref().map(|outputs| outputs.color_support()),
-        );
-        let window = self.item.window();
-        let parent = window
-            .as_ref()
-            .filter(|window| window.mapped())
-            .and_then(|window| window.surface());
-        let (Some(window), Some(parent), true) = (window.clone(), parent, wanted) else {
-            if self.surface.borrow_mut().take().is_some() {
-                show_texture(&self.view, &self.black, true);
-            }
-            return;
-        };
-        let size = window.size();
-        let allowed = self.surface_allowed.get();
-        hypertk::untracked(|| {
-            if self.surface.borrow().is_none() {
-                let Some(outputs) = self.outputs.as_ref() else {
-                    return;
-                };
-                let options = SurfaceOutputOptions {
-                    display: DisplayColor { hdr: true },
-                    above_parent: false,
-                    visible: false,
-                    ..SurfaceOutputOptions::default()
-                };
-                match self.player.add_surface_output(outputs, &parent, options) {
-                    Ok(surface) => *self.surface.borrow_mut() = Some(surface),
-                    Err(error) => {
-                        log::info!("video: no HDR surface, the picture is tone mapped: {error}");
-                        return;
-                    }
-                }
-            }
-            let surface = self.surface.borrow();
-            let Some(surface) = surface.as_ref() else {
-                return;
-            };
-            let bounds = self.item.window_bounds();
-            let width = if bounds.width > 0.0 {
-                bounds.width
-            } else {
-                size.width
-            };
-            let height = if bounds.height > 0.0 {
-                bounds.height
-            } else {
-                size.height
-            };
-            surface.set_geometry(
-                bounds.x.round() as i32,
-                bounds.y.round() as i32,
-                width.round().max(1.0) as u32,
-                height.round().max(1.0) as u32,
-            );
-            surface.set_display(DisplayColor {
-                hdr: self.display_hdr.get_untracked(),
-            });
-            surface.set_visible(allowed);
-            show_texture(&self.view, &self.black, !allowed);
-            window.request_frame();
-        });
-        self.update_hdr_output();
-    }
-}
-
-/// The scene texture on its black, or nothing of the video in the window: the subsurface under the window shows
-/// through it then.
-fn show_texture(view: &CaptureView, black: &Rectangle, shown: bool) {
-    view.visible.set(shown);
-    black.visible.set(shown);
-}
-
-impl VideoPlayer for ClientPlayer {
-    fn item(&self) -> Item {
-        self.item.clone()
-    }
-
-    fn set_paused(&self, paused: bool) {
-        // A paused player that never presented draws its first frame: the pause waits for it.
-        if let Some(paused) = self.pause.set(paused) {
-            self.player.set_paused(paused);
-        }
-    }
-
-    fn is_paused(&self) -> bool {
-        self.pause.paused()
-    }
-
-    fn failure(&self) -> Memo<Option<PlayerFailure>> {
-        self.failure.read_only()
-    }
-}
-
-impl Drop for ClientPlayer {
-    fn drop(&mut self) {
-        self.effects.borrow_mut().clear();
-        self.subscriptions.borrow_mut().clear();
-        drop(self.surface.borrow_mut().take());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // The client backend's rules without a GPU or a compositor: the probe queue on the test's loop with probe threads
-    // the test answers, the pause gate, the HDR subsurface rules on headless items. The expectations are
+    // The shared rules without a GPU or a compositor: the probe queue on the test's loop with probe threads the test
+    // answers, and the pause gate. The expectations are
     // docs/SHELL-P5.md section 7 and mpvbackground's DESIGN.md ("Notices": probes take turns, a probe first waits for
     // the running one, then gets its own timeout), never the code's own output.
 
@@ -800,9 +274,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Instant;
 
-    use hypertk::core::geom::Size;
-    use hypertk::testing::HeadlessWindow;
-
+    use super::super::playback::PROBE_TIMEOUT;
     use super::*;
     use crate::core::nm_connections::test_support::{event_loop, run_for, run_until};
 
@@ -977,6 +449,29 @@ mod tests {
         assert_eq!(results.borrow()[1], ("next", playable("hevc", true)));
     }
 
+    // `hdr-peak-nits` 0 lets the player take the output's peak; the user's value wins over it.
+    #[test]
+    fn the_target_peak_is_the_outputs_unless_the_user_set_one() {
+        let follow = HdrSettings::default();
+        let video = video_hdr(&follow);
+        assert_eq!(video.peak_nits, 0);
+        assert_eq!(video.for_display(Some(1015.0)).peak_nits, 1015);
+        assert_eq!(
+            hypertk_video::player::hdr::target_peak(&video.for_display(Some(1015.0))),
+            1015.0
+        );
+        // The output's peak unknown: hypertk-video's default.
+        assert_eq!(
+            hypertk_video::player::hdr::target_peak(&video.for_display(None)),
+            1000.0
+        );
+        let chosen = video_hdr(&HdrSettings {
+            peak_nits: 800,
+            ..follow
+        });
+        assert_eq!(chosen.for_display(Some(1015.0)).peak_nits, 800);
+    }
+
     #[test]
     fn a_pause_before_the_first_frame_waits_for_it() {
         let gate = PauseGate::default();
@@ -991,122 +486,5 @@ mod tests {
         assert_eq!(gate.set(false), Some(false), "playing again before it");
         assert!(!gate.paused());
         assert_eq!(gate.first_frame(), None, "nothing waits");
-    }
-
-    #[test]
-    fn the_hdr_subsurface_needs_passthrough_hdr_content_an_hdr_output_and_the_colour_features() {
-        let full = ColorSupport {
-            available: true,
-            parametric: true,
-            set_luminances: true,
-            pq: true,
-            bt2020: true,
-        };
-        assert!(passthrough_wanted(true, true, true, Some(full)));
-        assert!(
-            !passthrough_wanted(false, true, true, Some(full)),
-            "tone-map mode"
-        );
-        assert!(
-            !passthrough_wanted(true, false, true, Some(full)),
-            "an SDR stream"
-        );
-        assert!(
-            !passthrough_wanted(true, true, false, Some(full)),
-            "an SDR output"
-        );
-        assert!(
-            !passthrough_wanted(true, true, true, None),
-            "no subsurface side"
-        );
-        for missing in [
-            ColorSupport {
-                available: false,
-                ..full
-            },
-            ColorSupport {
-                parametric: false,
-                ..full
-            },
-            ColorSupport {
-                set_luminances: false,
-                ..full
-            },
-            ColorSupport { pq: false, ..full },
-            ColorSupport {
-                bt2020: false,
-                ..full
-            },
-        ] {
-            assert!(
-                !passthrough_wanted(true, true, true, Some(missing)),
-                "{missing:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_hdr_subsurface_shows_only_while_opaque_untransformed_and_not_raised() {
-        let window = HeadlessWindow::new(Size::new(320.0, 180.0));
-        let parent = Item::new();
-        window.content_item().add_child(&parent);
-        let item = Item::new();
-        parent.add_child(&item);
-        let raised = Prop::new(false);
-        let allowed = {
-            let (item, raised) = (item.clone(), raised.clone());
-            Memo::new(move || surface_shown(&item, raised.get()))
-        };
-        assert!(allowed.get(), "opaque, untransformed, in a mapped window");
-        raised.set(true);
-        assert!(!allowed.get(), "the desktop raised over the windows");
-        raised.set(false);
-        parent.opacity.set(0.5);
-        assert!(
-            !allowed.get(),
-            "a translucent ancestor (the desktop's fade)"
-        );
-        parent.opacity.set(1.0);
-        parent.scale.set(1.05);
-        assert!(!allowed.get(), "a scaled ancestor (the desktop's grow)");
-        parent.scale.set(1.0);
-        item.rotation.set(90.0);
-        assert!(!allowed.get(), "rotated");
-        item.rotation.set(0.0);
-        parent.visible.set(false);
-        assert!(!allowed.get(), "hidden");
-        parent.visible.set(true);
-        assert!(allowed.get(), "shown again");
-        let lone = Item::new();
-        assert!(!surface_shown(&lone, false), "an item in no window");
-        // While the subsurface shows, the window draws nothing of the video; else the texture on black.
-        let view = CaptureView::new();
-        let black = Rectangle::new();
-        show_texture(&view, &black, false);
-        assert!(!view.visible.get() && !black.visible.get());
-        show_texture(&view, &black, true);
-        assert!(view.visible.get() && black.visible.get());
-    }
-
-    #[test]
-    fn an_output_is_pq_when_its_description_names_st2084() {
-        let described = |transfer| ImageDescription {
-            transfer_function: transfer,
-            ..ImageDescription::default()
-        };
-        assert!(description_is_pq(Some(&described(Some(
-            TransferFunction::Named(NamedTransfer::St2084Pq)
-        )))));
-        assert!(!description_is_pq(Some(&described(Some(
-            TransferFunction::Named(NamedTransfer::Hlg)
-        )))));
-        assert!(!description_is_pq(Some(&described(Some(
-            TransferFunction::Named(NamedTransfer::Gamma22)
-        )))));
-        assert!(!description_is_pq(Some(&described(Some(
-            TransferFunction::Power(2.2)
-        )))));
-        assert!(!description_is_pq(Some(&described(None))));
-        assert!(!description_is_pq(None), "unknown is not PQ");
     }
 }

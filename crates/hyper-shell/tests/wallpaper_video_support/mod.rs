@@ -313,25 +313,17 @@ pub fn first_output() -> (String, f64, f64) {
     (name, width, height)
 }
 
-/// Writes the wallpaper's keys (`wallpaper-video`) and turns the screensaver off (its status still answers) in the
-/// test's database before the shell starts.
+/// Writes the wallpaper's keys (`wallpaper_video`) and turns the screensaver off (its status still answers) in the
+/// test's hyper-shell.lua (a running shell follows the file at once).
 pub fn write_settings(dir: &Path, wallpaper: &[(&str, Variant)]) {
-    let client = common::dconf_client(dir);
-    client
-        .write(
-            "/org/hyperde/shell/screensaver/enabled",
-            Some(false.to_variant()),
-        )
-        .expect("a write");
+    common::set_shell_setting(dir, "screensaver.enabled", false.to_variant());
     for (key, value) in wallpaper {
-        client
-            .write(
-                &format!("/org/hyperde/shell/wallpaper-video/{key}"),
-                Some(value.clone()),
-            )
-            .expect("a write");
+        common::set_shell_setting(
+            dir,
+            &format!("/org/hyperde/shell/wallpaper-video/{key}"),
+            value.clone(),
+        );
     }
-    let _ = client.sync();
 }
 
 /// The shell with the wallpaper's settings: the wallpaper on, `video`, on every screen.
@@ -341,27 +333,40 @@ pub fn start(name: &str, video: &Path) -> (common::RunningShell, PathBuf) {
     (shell, dir)
 }
 
-/// [`start`] in a given test directory. The keys go in once the shell (and with it the test's dconf writer) runs: the
-/// settings apply at once, so the wallpaper starts as it would after a change in the settings app.
+/// [`start`] in a given test directory. The keys go in once the shell runs: the settings apply at once, so the
+/// wallpaper starts as it would after a change in the settings app.
 pub fn start_in(dir: &Path, video: &Path) -> common::RunningShell {
-    let settings = [
-        ("enabled", true.to_variant()),
-        ("video", video.display().to_string().to_variant()),
-    ];
+    let shell = start_without_video(dir);
+    write_video_settings(dir, video);
+    shell
+}
+
+/// The shell with the wallpaper's modules and an empty gamepad root, before any wallpaper key is written (a test that
+/// changes an output first, then writes [`write_video_settings`], so that the player is made for the output as it is).
+pub fn start_without_video(dir: &Path) -> common::RunningShell {
     let gamepads = dir.join("gamepads");
     std::fs::create_dir_all(gamepads.join("sys")).expect("an empty gamepad root");
     std::fs::create_dir_all(gamepads.join("dev")).expect("an empty gamepad root");
     let gamepads = gamepads.display().to_string();
-    let shell = common::start_shell_in(
+    common::start_shell_in(
         dir,
         &[
             ("HYPER_SHELL_MODULES", MODULES),
             ("HYPER_SHELL_GAMEPAD_ROOT", &gamepads),
         ],
         Duration::from_secs(60),
+    )
+}
+
+/// The wallpaper on, playing `video` on every screen ([`write_settings`]).
+pub fn write_video_settings(dir: &Path, video: &Path) {
+    write_settings(
+        dir,
+        &[
+            ("enabled", true.to_variant()),
+            ("video", video.display().to_string().to_variant()),
+        ],
     );
-    write_settings(dir, &settings);
-    shell
 }
 
 /// `screensaver status`'s `wallpaper` object.
@@ -404,23 +409,100 @@ pub fn count_near(shot: &(u32, u32, Vec<u8>), colour: [u8; 3], tolerance: u8) ->
         .count()
 }
 
-/// `hyprctl ARGS` in the rig.
-fn hyprctl(args: &[&str]) -> String {
-    let program = std::env::var_os("HYPERTK_RIG_HYPRCTL")
-        .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| "hyprctl".into());
-    let output = Command::new(program)
+/// The rig's hyperctl, chosen as `common::hyperctl` chooses it: `$HYPERTK_RIG_HYPERCTL`, else the first `hyperctl`
+/// in the running shell's rig's `PATH`.
+fn hyperctl_program() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("HYPERTK_RIG_HYPERCTL").filter(|path| !path.is_empty()) {
+        return path.into();
+    }
+    let path = crate::common::rig_var("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("hyperctl"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| "hyperctl".into())
+}
+
+/// `hyperctl ARGS` in the running shell's rig (its client environment: the test process itself has no
+/// `HYPERWM_INSTANCE_SIGNATURE` or `XDG_RUNTIME_DIR` of the rig); a failure names the program, its exit status and
+/// what it wrote on stderr.
+fn hyperctl(args: &[&str]) -> String {
+    let program = hyperctl_program();
+    let output = Command::new(&program)
         .args(args)
+        .env_clear()
+        .envs(crate::common::passed_env())
         .stdin(Stdio::null())
         .output()
-        .expect("hyprctl in the rig");
-    assert!(output.status.success(), "hyprctl {args:?} failed");
+        .unwrap_or_else(|error| panic!("{} {args:?} does not run: {error}", program.display()));
+    assert!(
+        output.status.success(),
+        "{} {args:?} failed ({}): stderr {:?}, stdout {:?}",
+        program.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// HyperTK's line when the embedded shell draws on the compositor's device (hypertk::embedded).
+pub const DEVICE_LINE: &str = "drawing on the compositor's device";
+/// The shell's line while the compositor's device has not come yet (wallpaper/video/embedded.rs).
+pub const DEVICE_WAITING: &str = "the compositor's device has not come yet";
+/// The shell's line when the device came after [`DEVICE_WAITING`].
+pub const DEVICE_CAME: &str = "the compositor's device came";
+/// The reason a test gives when the shell kept handing the video's frames to HyperWM (its first and its 30th frame
+/// are logged) and the screen still does not show them: the frames reached HyperWM, which does not show them (or does
+/// not recomposite for them); a pending HyperWM fix covers set_external_image.
+pub const NOT_SHOWN: &str = "the shell kept handing the frames to HyperWM (first and 30th frame logged) but they are \
+                             not shown: HyperWM's set_external_image or its recomposition (pending HyperWM fix: \
+                             set_external_image)";
+/// The reason a test gives when the shell handed over the first frame but not 30: the player stalled on the shell's
+/// side.
+pub const STALLED: &str = "the shell handed HyperWM the first frame but not 30: the player stalled after its first frame (shell side)";
+
+/// Why the video backend had no device, from the log: `None` when the device was there for it.
+pub fn device_failure(log: &str) -> Option<String> {
+    let device = log.contains(DEVICE_LINE);
+    if !device && log.contains("the host cannot take images yet") {
+        return Some(
+            "the compositor's device never came (HyperTK: \"the host cannot take images yet\")"
+                .to_owned(),
+        );
+    }
+    if log.contains(DEVICE_WAITING) {
+        if !device {
+            return Some("the compositor's device never came".to_owned());
+        }
+        if !log.contains(DEVICE_CAME) {
+            return Some(
+                "HyperTK found the device but the video backend was not told (on_device_ready)"
+                    .to_owned(),
+            );
+        }
+    }
+    None
+}
+
+/// Whether the shell handed `role`'s video (`wallpaper`, `screensaver`) to HyperWM on `output` as an external image:
+/// the line the embedded backend writes when `set_external_image` took the first frame.
+pub fn external_image_handed_over(log: &str, output: &str, role: &str) -> bool {
+    let shown_on = format!(" shown on {output} ({role} video)");
+    log.lines()
+        .any(|line| line.contains("video: external image ") && line.contains(&shown_on))
+}
+
+/// The shell logged that a player of `role` on `output` handed over its 30th frame (wallpaper/video/embedded.rs
+/// `STEADY_FRAMES`): it kept playing after its first frame.
+pub fn steady_frames_handed_over(log: &str, output: &str, role: &str) -> bool {
+    let handed = format!("video: 30 external images handed over on {output} ({role} video)");
+    log.lines().any(|line| line.contains(&handed))
 }
 
 /// The variables of the rig a Wayland client needs.
 fn client_env() -> Vec<(OsString, OsString)> {
-    std::env::vars_os()
+    crate::common::passed_env()
+        .into_iter()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
             [
@@ -450,9 +532,9 @@ impl Drop for Window {
 }
 
 impl Window {
-    /// A `hypertk-toplevel` of app id `class`, waited for until Hyprland lists it.
+    /// A `hypertk-toplevel` of app id `class`, waited for until HyperWM lists it.
     pub fn open(class: &str) -> Window {
-        let child = Command::new(common::hypertk_program(
+        let child = crate::common::rig_command(common::hypertk_program(
             "hypertk-toplevel",
             "HYPERTK_TOPLEVEL",
         ))
@@ -476,9 +558,9 @@ impl Window {
         window
     }
 
-    /// The window as `hyprctl clients -j` lists it.
+    /// The window as `hyperctl clients -j` lists it.
     pub fn client(&self) -> Option<Value> {
-        let text = hyprctl(&["-j", "clients"]);
+        let text = hyperctl(&["-j", "clients"]);
         serde_json::from_str::<Value>(&text)
             .ok()?
             .as_array()?
@@ -487,7 +569,7 @@ impl Window {
             .cloned()
     }
 
-    /// The monitor it is on (`hyprctl clients -j`'s `monitor` id, mapped to the monitor's name).
+    /// The monitor it is on (`hyperctl clients -j`'s `monitor` id, mapped to the monitor's name).
     pub fn monitor(&self) -> Option<String> {
         let id = self.client()?["monitor"].as_i64()?;
         common::monitors()
@@ -496,16 +578,11 @@ impl Window {
             .and_then(|monitor| monitor["name"].as_str().map(str::to_owned))
     }
 
-    /// `hl.dsp.window.fullscreen({ mode = "fullscreen", action })`, waited for until Hyprland reports `expected`.
+    /// `fullscreen fullscreen ACTION` on this window, waited for until HyperWM reports `expected`.
     pub fn fullscreen(&self, action: &str, expected: i64) {
-        let call = format!(
-            r#"hl.dsp.window.fullscreen({{ mode = "fullscreen", action = "{action}", window = "class:^{}$" }})"#,
-            self.class
-        );
-        assert_eq!(
-            hyprctl(&["dispatch", &call]).trim(),
-            "ok",
-            "dispatch {call}"
+        common::dispatch(
+            "fullscreen",
+            &format!("fullscreen {action},class:^{}$", self.class),
         );
         assert!(
             wait_for(Duration::from_secs(10), || {

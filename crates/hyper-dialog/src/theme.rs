@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use hyper_shell_logic::core::theme_source::image_of;
 use hypertk::core::geom::Color;
 use hypertk_color::utils::string::argb_from_hex;
 use hypertk_color::{OnContainerTones, ScoreOptions, SpecVersion};
@@ -110,12 +111,15 @@ pub fn pick(table: &RoleTable, role: &str, dark: bool) -> Color {
 
 /// The dialog's colours for the settings (an unusable wallpaper or seed: the baseline, logged).
 pub fn colors_for(settings: &ShellSettings) -> DialogColors {
-    let table = if settings.wallpaper.is_empty() {
+    // The shell's rule (`theme_source::image_of`): the image with `wallpaper` while `theme_wallpaper` is set, else the
+    // seed colour.
+    let image = image_of(&settings.theme_source, settings.theme_wallpaper.clone());
+    let table = if image.is_empty() {
         source_color_of_seed(&settings.seed_color)
             .map(|source| role_table_for(source, &settings.color_scheme))
             .ok_or_else(|| format!("the seed colour {:?} is not #rrggbb", settings.seed_color))
     } else {
-        source_color_of_image(Path::new(&settings.wallpaper))
+        source_color_of_image(Path::new(&image))
             .map(|source| role_table_for(source, &settings.color_scheme))
     };
     let table = table.unwrap_or_else(|error| {
@@ -175,11 +179,12 @@ mod tests {
         }
     }
 
-    fn settings(dark: bool, seed: &str, wallpaper: &str) -> ShellSettings {
+    /// The settings with the default colour source (`wallpaper`) and a theme image.
+    fn settings(dark: bool, seed: &str, theme_wallpaper: &str) -> ShellSettings {
         ShellSettings {
             dark_mode: dark,
             seed_color: seed.to_owned(),
-            wallpaper: wallpaper.to_owned(),
+            theme_wallpaper: theme_wallpaper.to_owned(),
             ..ShellSettings::default()
         }
     }
@@ -278,10 +283,57 @@ mod tests {
         // that colour.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blue.svg");
         assert_eq!(source_color_of_image(&path), Ok(0xff42_85f4));
-        // The wallpaper setting drives the colours the same way.
+        // The theme image drives the colours the same way.
         let colors = colors_for(&settings(true, "#6750A4", &path.to_string_lossy()));
         let table = role_table_for(0xff42_85f4, "scheme-tonal-spot");
         assert_eq!(colors, colors_of(&table, true));
         assert_ne!(colors, baseline_colors(true));
+    }
+
+    #[test]
+    fn the_accent_source_takes_the_seed_and_ignores_the_theme_image() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blue.svg");
+        let image = path.to_string_lossy();
+        for dark in [true, false] {
+            // With `accent` the seed colour decides, whatever image the theme still names.
+            let accent = ShellSettings {
+                theme_source: "accent".to_owned(),
+                ..settings(dark, "#E53935", &image)
+            };
+            let table = role_table_for(0xffe5_3935, "scheme-tonal-spot");
+            assert_eq!(colors_for(&accent), colors_of(&table, dark), "dark {dark}");
+            // An image that cannot be read does not matter either.
+            let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-image.png");
+            let accent = ShellSettings {
+                theme_wallpaper: missing.to_string_lossy().into_owned(),
+                ..accent
+            };
+            assert_eq!(colors_for(&accent), colors_of(&table, dark), "dark {dark}");
+        }
+    }
+
+    #[test]
+    fn the_wallpaper_source_takes_the_seed_while_the_theme_image_is_empty() {
+        for dark in [true, false] {
+            let table = role_table_for(0xffe5_3935, "scheme-tonal-spot");
+            assert_eq!(
+                colors_for(&settings(dark, "#E53935", "")),
+                colors_of(&table, dark),
+                "dark {dark}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wallpaper_key_is_not_read() {
+        // Only `theme_wallpaper` counts: a lookup that answers `wallpaper` alone gives the defaults.
+        let lookup = |key: &str| {
+            (key == "wallpaper")
+                .then(|| hypertk_luaconf::value::Value::Str("/some/image.png".into()))
+        };
+        assert_eq!(
+            ShellSettings::from_lookup(&lookup),
+            ShellSettings::default()
+        );
     }
 }

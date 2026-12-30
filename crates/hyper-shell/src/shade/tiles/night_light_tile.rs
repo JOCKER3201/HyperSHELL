@@ -178,9 +178,11 @@ mod tests {
     use hyper_shell_logic::core::night_light::Schedule;
 
     use super::*;
+    use crate::core::night_light::NightLight;
     use crate::core::night_light::testing::{
-        event_loop, fixture_program, headless_in, run_for, run_until, tile_state,
+        event_loop, headless_in, run_for, run_until, tile_state,
     };
+    use crate::idle::recording_host::{Call, RecordingHost};
 
     // Qt 6.12.1, `toLocaleTimeString(Qt.locale(name), Locale.ShortFormat)` of 22:00, 06:05, 00:30 and 12:00 (observed
     // with `qml`, offscreen).
@@ -252,23 +254,19 @@ mod tests {
         assert_eq!(time_label_in("en_US", "22:30"), "10:30\u{202f}PM");
     }
 
-    /// A stand-in wlsunset that runs until it is ended (Night Light is offered with it).
-    fn shell_with_sunset(name: &str, dry_run: bool) -> Shell {
-        headless_in(name, |hooks, dir| {
-            hooks.sunset = Some(
-                fixture_program(dir, "sunset", "exec sleep 60")
-                    .display()
-                    .to_string(),
-            );
-            hooks.dev_dryrun = dry_run;
-        })
-        .0
+    /// A headless context whose Night Light tints a recording host's output with a gamma table (Night Light is
+    /// offered with it).
+    fn shell_with_gamma(name: &str, dry_run: bool) -> (Shell, Rc<RecordingHost>) {
+        let (shell, _dir) = headless_in(name, |hooks, _| hooks.dev_dryrun = dry_run);
+        let host = RecordingHost::with_outputs(&[(0, "DP-1", 4, false)]);
+        shell.install_night_light(NightLight::with_compositor(&shell, Some(host.compositor())));
+        (shell, host)
     }
 
     #[test]
     fn states_secondary_by_schedule_and_the_toggle() {
         let event_loop = event_loop();
-        let shell = shell_with_sunset("tile-night", true);
+        let (shell, host) = shell_with_gamma("tile-night", true);
         let tile = new(&shell, "nightLight");
         assert_eq!(
             tile_state(&tile),
@@ -288,6 +286,12 @@ mod tests {
         tile.activate();
         assert!(shell.settings.night_light.get());
         run_until(&event_loop, "on", || tile.active.get());
+        assert!(
+            host.calls()
+                .iter()
+                .any(|call| matches!(call, Call::SetGamma(_, Some(_)))),
+            "the compositor got a ramp"
+        );
         // No schedule: no secondary label.
         assert_eq!(tile.secondary.get(), "");
 
@@ -311,6 +315,10 @@ mod tests {
         run_until(&event_loop, "off", || !tile.active.get());
         assert_eq!(tile.secondary.get(), "");
         assert!(!shell.settings.night_light.get());
+        assert!(
+            matches!(host.calls().last(), Some(Call::SetGamma(_, None))),
+            "the ramp is given back"
+        );
     }
 
     #[test]

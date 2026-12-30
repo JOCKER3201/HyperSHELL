@@ -1,18 +1,20 @@
 // hyper-shell, no QML counterpart: performance numbers of the shell in the rig (fleet-3 integration): the CPU time and
 // wake-ups while idle (no polling is expected: about zero), the memory after the start and after a long loop of
-// opening and closing modules, the frame pacing and the CPU time per frame of the shade, all apps, recents and the
-// on-screen keyboard opening and closing, and the CPU and GPU use of the video wallpaper playing a 1080p video.
+// opening and closing modules, the CPU time of the shade, all apps and the on-screen keyboard opening and closing, and
+// the CPU and GPU use of the video wallpaper playing a 1080p video. The shell runs inside HyperWM, so the process
+// measured is the compositor with the shell in it (its pid from the rig). Frame pacing is not measured: it came from
+// the client shell's Wayland trace of its `wl_surface.commit` requests, and the embedded shell has no Wayland
+// connection to trace.
 //
-// Numbers come from the kernel (`/proc/<pid>/stat`, `status`, `smaps_rollup`, the threads' context switches), from the
-// shell's own Wayland trace (`WAYLAND_DEBUG=1`: the time of every `wl_surface.commit`) and from `nvidia-smi
-// --query-gpu` (the whole GPU) when it is installed; the test prints them and writes them to `CARGO_TARGET_TMPDIR/performance/report.txt`. It
-// asserts only what the design promises: an idle shell uses (almost) no CPU and does not wake up periodically.
+// Numbers come from the kernel (`/proc/<pid>/stat`, `status`, `smaps_rollup`, the threads' context switches) and from
+// `nvidia-smi --query-gpu` (the whole GPU) when it is installed; the test prints them and writes them to
+// `CARGO_TARGET_TMPDIR/performance/report.txt`. It asserts only what the design promises: an idle shell uses (almost)
+// no CPU and does not wake up periodically.
 //
-// Run (a release build gives representative numbers): HYPERTK_RIG_HYPRLAND=<Hyprland> HYPERTK_TEST_REAL_GPU=1 cargo
-// xtask rig run --instance <slug> -- cargo test --offline --release -p hyper-shell --test rig_performance -- --ignored
-// --nocapture. `HYPERTK_PERF_CYCLES` sets the loop's length (default 120 cycles of six modules; the memory is
-// reported every 60 cycles). `HYPERTK_PERF_PER_MODULE=1` adds the memory each module keeps when it opens and
-// closes alone, and skips the trace and the video.
+// Run (a release build gives representative numbers): HYPERTK_TEST_REAL_GPU=1 cargo test --offline --release -p
+// hyper-shell --test rig_performance -- --ignored --nocapture, with HYPERTK_RIG_HYPERCTL set. `HYPERTK_PERF_CYCLES`
+// sets the loop's length (default 120 cycles of five modules; the memory is reported every 60 cycles). `HYPERTK_PERF_PER_MODULE=1` adds the memory each module keeps when it opens and
+// closes alone, and skips the video.
 
 mod common;
 
@@ -21,7 +23,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use hypertk::gvariant::ToVariant;
 
@@ -31,16 +33,13 @@ const TICKS_PER_SECOND: f64 = 100.0;
 /// The settings every run starts with: the idle policy and the screensaver off, so that nothing dims, blanks or plays
 /// while the numbers are taken.
 fn quiet_settings(dir: &Path) {
-    let client = common::dconf_client(dir);
-    for key in [
-        "/org/hyperde/shell/idle/enabled",
-        "/org/hyperde/shell/screensaver/enabled",
-    ] {
-        client
-            .write(key, Some(false.to_variant()))
-            .expect("a write");
-    }
-    let _ = client.sync();
+    common::set_shell_settings(
+        dir,
+        &[
+            ("idle.enabled", false.to_variant()),
+            ("screensaver.enabled", false.to_variant()),
+        ],
+    );
 }
 
 /// The CPU time of a process so far (user and system), in seconds.
@@ -131,54 +130,6 @@ fn memory(pid: u32) -> String {
     )
 }
 
-/// The wall clock as seconds of the day (UTC), the time base of the Wayland trace's `[HH:MM:SS.uuuuuu]` stamps.
-fn day_seconds() -> f64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    (now.as_secs() % 86_400) as f64 + f64::from(now.subsec_micros()) / 1e6
-}
-
-/// One `wl_surface.commit` request of the trace: its time (seconds of the day) and the surface's id.
-fn commits(log: &Path) -> Vec<(f64, u32)> {
-    let text = std::fs::read_to_string(log).unwrap_or_default();
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix('[') else {
-            continue;
-        };
-        let Some((stamp, request)) = rest.split_once(']') else {
-            continue;
-        };
-        // `[stamp] {Queue name}  -> wl_surface#N.commit()`: the queue's name is optional.
-        let request = request.trim_start();
-        let request = match request.strip_prefix('{') {
-            Some(rest) => rest.split_once('}').map_or(rest, |(_, after)| after),
-            None => request,
-        };
-        let Some(surface) = request
-            .trim_start()
-            .strip_prefix("-> wl_surface#")
-            .and_then(|r| r.strip_suffix(".commit()"))
-        else {
-            continue;
-        };
-        let parts: Vec<&str> = stamp.split(':').collect();
-        if parts.len() != 3 {
-            continue;
-        }
-        let (Ok(h), Ok(m), Ok(s)) = (
-            parts[0].parse::<f64>(),
-            parts[1].parse::<f64>(),
-            parts[2].parse::<f64>(),
-        ) else {
-            continue;
-        };
-        if let Ok(id) = surface.parse::<u32>() {
-            out.push((h * 3600.0 + m * 60.0 + s, id));
-        }
-    }
-    out
-}
-
 /// A module that opens and closes: its IPC calls.
 struct Animation {
     name: &'static str,
@@ -200,11 +151,6 @@ fn animations(output: &str) -> Vec<Animation> {
             close: v(&["appdrawer", "toggle", output]),
         },
         Animation {
-            name: "recents",
-            open: v(&["shell", "recents"]),
-            close: v(&["recents", "key", "escape"]),
-        },
-        Animation {
             name: "on-screen keyboard",
             open: v(&["keyboard", "fake", output, "normal"]),
             close: v(&["keyboard", "hide"]),
@@ -219,50 +165,14 @@ fn ipc(args: &[String]) -> String {
     answer
 }
 
-/// Opens and closes an animation `cycles` times with `hold` after each call; returns the windows of time (seconds of
-/// the day) from each call to the next.
-fn cycle(animation: &Animation, cycles: usize, hold: Duration) -> Vec<(f64, f64)> {
-    let mut windows = Vec::new();
+/// Opens and closes an animation `cycles` times with `hold` after each call.
+fn cycle(animation: &Animation, cycles: usize, hold: Duration) {
     for _ in 0..cycles {
         for call in [&animation.open, &animation.close] {
-            let start = day_seconds();
             ipc(call);
             sleep(hold);
-            windows.push((start, day_seconds()));
         }
     }
-    windows
-}
-
-/// Frame pacing within `windows`: the commits of the surface that committed most, their count and the intervals
-/// between consecutive commits within one window (median, 95th percentile, maximum), in ms.
-fn pacing(all: &[(f64, u32)], windows: &[(f64, f64)]) -> (usize, f64, f64, f64) {
-    let inside = |t: f64| windows.iter().any(|(a, b)| t >= *a && t <= *b);
-    let mut by_surface: HashMap<u32, usize> = HashMap::new();
-    for (t, id) in all {
-        if inside(*t) {
-            *by_surface.entry(*id).or_default() += 1;
-        }
-    }
-    let Some((&busiest, _)) = by_surface.iter().max_by_key(|(_, count)| **count) else {
-        return (0, 0.0, 0.0, 0.0);
-    };
-    let total: usize = by_surface.values().sum();
-    let mut intervals = Vec::new();
-    for (a, b) in windows {
-        let times: Vec<f64> = all
-            .iter()
-            .filter(|(t, id)| *id == busiest && t >= a && t <= b)
-            .map(|(t, _)| *t)
-            .collect();
-        intervals.extend(times.windows(2).map(|w| (w[1] - w[0]) * 1000.0));
-    }
-    if intervals.is_empty() {
-        return (total, 0.0, 0.0, 0.0);
-    }
-    intervals.sort_by(f64::total_cmp);
-    let at = |q: f64| intervals[((intervals.len() - 1) as f64 * q).round() as usize];
-    (total, at(0.5), at(0.95), *intervals.last().unwrap())
 }
 
 /// One sample of the whole GPU's use (`nvidia-smi --query-gpu`: utilization.gpu and utilization.decoder, percent).
@@ -351,7 +261,7 @@ fn first_output() -> String {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline --release -p hyper-shell --test rig_performance -- --ignored --nocapture"]
+#[ignore = "needs the rig programs: cargo test --offline --release -p hyper-shell --test rig_performance -- --ignored --nocapture with HYPERTK_RIG_HYPERCTL set"]
 fn performance_in_the_rig() {
     let cycles: usize = std::env::var("HYPERTK_PERF_CYCLES")
         .ok()
@@ -371,9 +281,8 @@ fn performance_in_the_rig() {
         "release"
     };
     line(format!("build: {profile}"));
-    let output = first_output();
-    let modules = "Wallpaper,Notifications,Shade,AppDrawer,Home,Recents,Navigation,Osd,PowerMenu,Lock,Keyboard,Idle,\
-                   Screensaver";
+    let modules =
+        "Wallpaper,Notifications,Shade,AppDrawer,Home,Osd,PowerMenu,Lock,Keyboard,Idle,Screensaver";
     // Tablet mode with touch, so that the on-screen keyboard shows for a focused field (as the keyboard's rig tests).
     let input = r#"{"touch":true,"pointer":true,"keyboard":true,"tabletMode":true}"#;
     let env = [
@@ -385,8 +294,9 @@ fn performance_in_the_rig() {
     // Phase 1: idle, memory, the CPU time of the animations, the loop.
     let dir = common::test_dir("performance");
     let shell = common::start_shell_in(&dir, &env, Duration::from_secs(60));
+    let output = first_output();
     quiet_settings(&dir);
-    let pid = shell.child.id();
+    let pid = shell.pid();
     sleep(Duration::from_secs(5));
     line(format!("memory after the start (5 s): {}", memory(pid)));
 
@@ -419,7 +329,6 @@ fn performance_in_the_rig() {
 
     let hold = Duration::from_millis(800);
     let animation_cycles = 10;
-    let mut cpu_per_animation = Vec::new();
     for animation in animations(&output) {
         // One open and close first, its answers in the report (they show the module did what was asked).
         let opened = ipc(&animation.open);
@@ -435,7 +344,10 @@ fn performance_in_the_rig() {
         let before = cpu_seconds(pid);
         cycle(&animation, animation_cycles, hold);
         let spent = cpu_seconds(pid) - before;
-        cpu_per_animation.push(spent);
+        line(format!(
+            "{}: {animation_cycles} open/close cycles: CPU {spent:.2} s",
+            animation.name
+        ));
     }
     let _ = common::ipc(&["keyboard", "fake", &output, ""]);
 
@@ -470,7 +382,7 @@ fn performance_in_the_rig() {
     let _ = common::ipc(&["keyboard", "fake", &output, ""]);
     sleep(Duration::from_secs(3));
     line(format!(
-        "loop of {cycles} cycles of six modules opened and closed ({:.0} s): {halfway}after {cycles} cycles {}",
+        "loop of {cycles} cycles of five modules opened and closed ({:.0} s): {halfway}after {cycles} cycles {}",
         start.elapsed().as_secs_f64(),
         memory(pid)
     ));
@@ -507,50 +419,14 @@ fn performance_in_the_rig() {
         return;
     }
 
-    // Phase 2: frame pacing from the shell's Wayland trace (the trace costs CPU, so phase 1 measured without it).
-    let dir = common::test_dir("performance-trace");
-    let traced_env = [
-        ("HYPER_SHELL_MODULES", modules),
-        ("HYPER_SHELL_DEV", "1"),
-        ("HYPER_SHELL_INPUT", input),
-        ("WAYLAND_DEBUG", "1"),
-    ];
-    let shell = common::start_shell_in(&dir, &traced_env, Duration::from_secs(60));
-    quiet_settings(&dir);
-    sleep(Duration::from_secs(5));
-    let mut windows_per_animation = Vec::new();
-    for animation in animations(&output) {
-        windows_per_animation.push(cycle(&animation, animation_cycles, hold));
-    }
-    let _ = common::ipc(&["keyboard", "fake", &output, ""]);
-    let all = commits(&shell.log);
-    for ((animation, windows), spent) in animations(&output)
-        .iter()
-        .zip(&windows_per_animation)
-        .zip(&cpu_per_animation)
-    {
-        let (frames, median, p95, max) = pacing(&all, windows);
-        let per_frame = if frames > 0 {
-            spent / frames as f64 * 1000.0
-        } else {
-            0.0
-        };
-        line(format!(
-            "{}: {animation_cycles} open/close cycles: {frames} commits, interval median {median:.1} ms, 95th \
-             percentile {p95:.1} ms, max {max:.1} ms; CPU {spent:.2} s, {per_frame:.2} ms per frame",
-            animation.name
-        ));
-    }
-    drop(shell);
-
-    // Phase 3: the video wallpaper (1080p30 H.264 and H.265) on the real GPU.
+    // Phase 2: the video wallpaper (1080p30 H.264 and H.265) on the real GPU.
     if std::env::var("HYPERTK_TEST_REAL_GPU").is_ok_and(|v| v == "1") {
         for (encoder, name, codec) in [
             ("libx264", "testsrc2-1080p.h264.mp4", "h264"),
             ("libx265", "testsrc2-1080p.h265.mp4", "hevc"),
         ] {
-            // A fresh directory (and so a fresh settings database) per codec: the run before must not leave the
-            // wallpaper on.
+            // A fresh directory (and so fresh settings files) per codec: the run before must not leave the wallpaper
+            // on.
             let dir = common::test_dir(&format!("performance-video-{codec}"));
             let Some(video) = encode_1080p(&dir, encoder, name) else {
                 line(format!(
@@ -561,30 +437,26 @@ fn performance_in_the_rig() {
             let shell = common::start_shell_in(&dir, &env, Duration::from_secs(60));
             quiet_settings(&dir);
             sleep(Duration::from_secs(5));
-            let (base_cpu, base_gpu) = cpu_and_gpu(shell.child.id(), 10);
+            let (base_cpu, base_gpu) = cpu_and_gpu(shell.pid(), 10);
             line(format!(
                 "the same shell before the video wallpaper ({codec} run): CPU {base_cpu:.2} %; {base_gpu}"
             ));
-            let client = common::dconf_client(&dir);
-            client
-                .write(
-                    "/org/hyperde/shell/wallpaper-video/video",
-                    Some(video.display().to_string().to_variant()),
-                )
-                .expect("a write");
-            client
-                .write(
-                    "/org/hyperde/shell/wallpaper-video/enabled",
-                    Some(true.to_variant()),
-                )
-                .expect("a write");
-            let _ = client.sync();
+            common::set_shell_settings(
+                &dir,
+                &[
+                    (
+                        "wallpaper_video.video",
+                        video.display().to_string().to_variant(),
+                    ),
+                    ("wallpaper_video.enabled", true.to_variant()),
+                ],
+            );
             let deadline = Instant::now() + Duration::from_secs(30);
             let marker = format!("video {}: {codec}", video.display());
             while !shell.log_text().contains(&marker) && Instant::now() < deadline {
                 sleep(Duration::from_millis(200));
             }
-            let pid = shell.child.id();
+            let pid = shell.pid();
             sleep(Duration::from_secs(5));
             let seconds = 20;
             let (cpu, gpu) = cpu_and_gpu(pid, seconds);

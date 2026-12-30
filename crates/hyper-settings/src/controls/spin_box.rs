@@ -1,4 +1,8 @@
-// hyper-shell, no QML counterpart: a spin box (numeric outlined field with decrement and increment buttons) for a number (docs/SETTINGS.md section 9.4).
+// Ported from DankMaterialShell (MIT):
+//   quickshell/DCommon/Widgets/DNumberStepper.qml
+// See LICENSES/MIT-DankMaterialShell.txt.
+//
+// PORT: a number field between − and + buttons for a number. Kept from the build of 26 December (its spin_box.rs).
 //
 // Owner: settings-core.
 
@@ -8,7 +12,7 @@ use hypertk::a11y::{NumericValue, Role};
 use hypertk::text::Weight;
 use hypertk::{HAlign, Item, Memo, TextInput};
 
-use super::kit::Kit;
+use super::parts::Parts;
 use super::{
     Control, ControlContext, NumberParams, Placement, format_number, number_of, number_variant,
     parse_number, snap,
@@ -32,7 +36,7 @@ pub(crate) struct NumberBox {
 
 /// Builds a number box showing `value` and calling `write` with each new number (stepped, typed and clamped).
 pub(crate) fn number_box(
-    kit: &Kit,
+    kit: &Parts,
     params: NumberParams,
     value: Memo<f64>,
     write: Rc<dyn Fn(f64)>,
@@ -168,7 +172,7 @@ pub struct SpinBoxControl {
 impl SpinBoxControl {
     /// Builds the control on the context's key.
     pub fn new(context: &ControlContext, params: NumberParams) -> Rc<SpinBoxControl> {
-        let kit = context.kit();
+        let kit = context.parts();
         let value = {
             let value = context.value.value();
             Memo::new(move || number_of(&value.get()).unwrap_or(0.0))

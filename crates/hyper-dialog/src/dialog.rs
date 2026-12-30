@@ -1,6 +1,6 @@
 // hyper-shell, no QML counterpart: the dialog window. Its look is the QML shell's Material 3 basic dialog
 // (Modules/Home/UninstallDialog.qml: the card, the heading, the message, the text buttons); its behaviour is
-// hyprland-dialog's (docs/DIALOG.md sections 5 and 6).
+// hyper-dialog's own contract for HyperWM's `hyperwm-dialog` (docs/DIALOG.md sections 5 and 6).
 //
 // Owner: app-dialog.
 
@@ -13,12 +13,13 @@ use hypertk::a11y::Role;
 use hypertk::core::geom::Size;
 use hypertk::focus::is_press;
 use hypertk::input::DeviceSet;
+use hypertk::shape::Shape;
 use hypertk::text::{Elide, Family, LineHeight, Weight, Wrap};
 use hypertk::{
     App, AppOptions, Column, HAlign, HoverHandler, Item, Memo, Prop, Rectangle, Signal, TapHandler,
     Text, TextFormat, ToplevelOptions, ToplevelWindow, VAlign,
 };
-use hypertk_svc_hyprland::{Ipc, Monitor, SocketPaths};
+use hypertk_svc_hyperwm::{Ipc, Monitor, SocketPaths};
 
 use crate::cli::Args;
 use crate::settings::ShellSettings;
@@ -54,8 +55,9 @@ pub const BUTTON_LABEL_WEIGHT: u16 = 500;
 /// instance where a text asks for `Font.Medium` (UninstallDialog.qml's buttons), and the owner chose that look for
 /// every `Font.Medium` text of the shell (docs/SHELL.md, hyper-shell's `widgets::icon::MEDIUM`).
 pub const BUTTON_LABEL_DRAWN_WEIGHT: u16 = 400;
-/// The app id and window class of the dialog: the name Hyprland's rules and tests know it by.
-pub const APP_ID: &str = "hyprland-dialog";
+/// The app id and window class of the dialog: the program name HyperWM runs (helpers/async_dialog_box.rs), which
+/// rules and tests know it by.
+pub const APP_ID: &str = "hyperwm-dialog";
 /// The state layer's opacity: pressed, hovered, focused by the keyboard.
 pub const STATE_PRESSED: f32 = 0.12;
 pub const STATE_HOVERED: f32 = 0.08;
@@ -338,6 +340,9 @@ impl Shared {
 pub struct DialogView {
     /// The card (a `Rectangle` filling the window).
     pub card: Item,
+    /// The card's rectangle (its corners follow the shape).
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests"))]
+    card_rectangle: Rectangle,
     /// The column inside the padding.
     pub column: Item,
     /// The buttons, in order.
@@ -376,6 +381,7 @@ impl DialogView {
         font_family: &str,
         dp: f32,
         width: f32,
+        shape: &Shape,
     ) -> DialogView {
         let padding = PADDING_DP * dp;
         let inner_width = (width - 2.0 * padding).max(0.0);
@@ -392,7 +398,8 @@ impl DialogView {
         let card = Rectangle::new();
         root.add_child(&card);
         card.width.set(width);
-        card.radius.set(RADIUS_DP * dp);
+        // The card's corners follow HyperWM's window rounding (RADIUS_DP while it is unknown).
+        shape.bind_rectangle(&card, move || RADIUS_DP * dp);
         card.color.set(colors.surface_container_high);
         {
             let accessible = card.accessible();
@@ -467,10 +474,7 @@ impl DialogView {
             button.add_child(&layer);
             layer.anchors().fill(Some(&button));
             layer.color.set(colors.primary);
-            {
-                let height = layer.height.clone();
-                layer.radius.bind(move || height.get() / 2.0);
-            }
+            shape.bind_pill_rectangle(&layer);
             button.add_child(&name);
             name.anchors().fill(Some(&button));
 
@@ -583,10 +587,12 @@ impl DialogView {
         pieces.push(Box::new(shared));
         let card_item = card.item.clone();
         let column_item = column.item.clone();
+        let card_rectangle = card.clone();
         pieces.push(Box::new(card));
         pieces.push(Box::new(column));
         DialogView {
             card: card_item,
+            card_rectangle,
             column: column_item,
             buttons,
             focus,
@@ -675,7 +681,7 @@ impl DialogView {
     }
 }
 
-/// The window: an App (app id `hyprland-dialog`), the settings, colours, density and font, a fixed-size
+/// The window: an App (app id `hyperwm-dialog`), the settings, colours, density and font, a fixed-size
 /// `ToplevelWindow` with the `DialogView`; prints the answer and returns the exit code.
 pub fn run(args: Args) -> ExitCode {
     match show(&args) {
@@ -712,7 +718,7 @@ fn show(args: &Args) -> Result<Outcome, String> {
     .map_err(|error| error.to_string())?;
 
     // The look, fixed before the window shows: the shell's settings, its colours, the font, the density.
-    let settings = ShellSettings::read(&app);
+    let settings = ShellSettings::read();
     let colors = theme::colors_for(&settings);
     let font = {
         let fonts = app.fonts();
@@ -721,12 +727,15 @@ fn show(args: &Args) -> Result<Outcome, String> {
     };
     let (dp, screen_width) = target_screen(&app, &settings);
     let dp = dp as f32;
+    // The corner radius: HyperWM's `decoration:rounding`, read before the window shows and followed while it is open.
+    let shape = Shape::new();
+    let _rounding = follow_rounding(&app, &shape);
     // A window's size is whole logical pixels.
     let width = card_width(screen_width, dp).round();
     let height = {
         // The content's height needs the text laid out at this width: a throwaway tree measures it.
         let scratch = Item::new();
-        let view = DialogView::new(&scratch, args, &colors, &font, dp, width);
+        let view = DialogView::new(&scratch, args, &colors, &font, dp, width, &shape);
         let height = view.implicit_height().ceil();
         drop(view);
         scratch.destroy();
@@ -740,7 +749,7 @@ fn show(args: &Args) -> Result<Outcome, String> {
             title: args.window_title(),
             app_id: APP_ID.to_owned(),
             size,
-            // A fixed size: Hyprland floats and centres such a window.
+            // A fixed size: HyperWM floats and centres such a window (min size = max size).
             min_size: size,
             max_size: size,
         },
@@ -748,7 +757,15 @@ fn show(args: &Args) -> Result<Outcome, String> {
     .map_err(|error| error.to_string())?;
     // Transparent outside the card's rounded corners.
     window.color().set(hypertk::core::geom::Color::TRANSPARENT);
-    let view = DialogView::new(&window.content_item(), args, &colors, &font, dp, width);
+    let view = DialogView::new(
+        &window.content_item(),
+        args,
+        &colors,
+        &font,
+        dp,
+        width,
+        &shape,
+    );
     view.card.height.set(height);
 
     let outcome: Rc<RefCell<Option<Outcome>>> = Rc::default();
@@ -792,10 +809,46 @@ fn show(args: &Args) -> Result<Outcome, String> {
     Ok(result.unwrap_or(Outcome::Closed))
 }
 
-/// The density and the width of the screen the dialog will open on: Hyprland's focused monitor, else the first
+/// Makes `shape` follow HyperWM's `decoration:rounding`: the value now (asked before the window shows), then every
+/// change (`configreloaded`). Without HyperWM the shape stays unknown and the card keeps its designed corners.
+fn follow_rounding(
+    app: &App,
+    shape: &Shape,
+) -> Option<(
+    hypertk_svc_hyperwm::Hyperwm,
+    hypertk_svc_hyperwm::Subscription,
+)> {
+    let paths = SocketPaths::from_env()?;
+    let event_loop = app.event_loop();
+    match event_loop
+        .block_on(Ipc::new(paths.clone()).get_option(hypertk_svc_hyperwm::ROUNDING_OPTION))
+    {
+        Ok(Ok(value)) => shape.set(value.as_f64()),
+        Ok(Err(error)) => log::warn!("HyperWM's rounding: {error}"),
+        Err(error) => log::warn!("HyperWM's rounding: {error}"),
+    }
+    let hyperwm = match hypertk_svc_hyperwm::Hyperwm::connect_to(&event_loop, paths) {
+        Ok(hyperwm) => hyperwm,
+        Err(error) => {
+            log::warn!("HyperWM: {error}");
+            return None;
+        }
+    };
+    let shape = shape.clone();
+    // Not answered yet is not a change: the value asked above stays until HyperWM says otherwise.
+    let subscription = hyperwm.follow_rounding(move |value| {
+        if let Some(value) = value {
+            shape.set_rounding(value);
+        }
+    });
+    // The service lives as long as the dialog does.
+    Some((hyperwm, subscription))
+}
+
+/// The density and the width of the screen the dialog will open on: HyperWM's focused monitor, else the first
 /// screen the compositor announced.
 fn target_screen(app: &App, settings: &ShellSettings) -> (f64, f32) {
-    if let Some(monitors) = hyprland_monitors(app)
+    if let Some(monitors) = hyperwm_monitors(app)
         && let Some(monitor) = metrics::focused(&monitors)
     {
         let input = metrics::input_for_monitor(monitor, settings);
@@ -819,18 +872,19 @@ fn target_screen(app: &App, settings: &ShellSettings) -> (f64, f32) {
     }
 }
 
-/// Hyprland's monitors (`j/monitors`), asked once before the window exists; `None` without Hyprland.
-fn hyprland_monitors(app: &App) -> Option<Vec<Monitor>> {
+/// HyperWM's desktop monitors (`j/monitors` without kiosk outputs, which are not part of the desktop), asked once
+/// before the window exists; `None` without HyperWM.
+fn hyperwm_monitors(app: &App) -> Option<Vec<Monitor>> {
     let paths = SocketPaths::from_env()?;
     let ipc = Ipc::new(paths);
     match app.event_loop().block_on(ipc.monitors(false)) {
-        Ok(Ok(monitors)) => Some(monitors),
+        Ok(Ok(monitors)) => Some(metrics::desktop_monitors(monitors)),
         Ok(Err(error)) => {
-            log::warn!("Hyprland's monitors: {error}");
+            log::warn!("HyperWM's monitors: {error}");
             None
         }
         Err(error) => {
-            log::warn!("Hyprland's monitors: {error}");
+            log::warn!("HyperWM's monitors: {error}");
             None
         }
     }
@@ -871,6 +925,40 @@ mod tests {
         family
     }
 
+    #[test]
+    fn the_card_and_the_buttons_follow_hyperwms_rounding_live() {
+        let shape = Shape::new();
+        let font = load_font();
+        let window = HeadlessWindow::new(Size::new(400.0, 600.0));
+        let view = DialogView::new(
+            &window.content_item(),
+            &args("Title", "Text", &["OK", "Cancel"]),
+            &colors(),
+            &font,
+            1.0,
+            400.0,
+            &shape,
+        );
+        view.card.height.set(200.0);
+        window.frame(Duration::from_millis(16));
+        let (card, button) = (
+            || view.card_rectangle.radius.get_untracked(),
+            || view.layers[0].radius.get_untracked(),
+        );
+        // Unknown: the designed 28 dp card and fully round buttons.
+        assert_eq!(card(), 28.0);
+        assert_eq!(button(), 20.0);
+        shape.set_rounding(16.0);
+        window.frame(Duration::from_millis(16));
+        assert_eq!((card(), button()), (16.0, 16.0));
+        shape.set_rounding(0.0);
+        window.frame(Duration::from_millis(16));
+        assert_eq!((card(), button()), (0.0, 0.0));
+        shape.set_rounding(500.0);
+        window.frame(Duration::from_millis(16));
+        assert_eq!((card(), button()), (100.0, 20.0));
+    }
+
     fn args(title: &str, text: &str, buttons: &[&str]) -> Args {
         Args {
             title: title.to_owned(),
@@ -892,7 +980,15 @@ mod tests {
         fn new(args: &Args, width: f32) -> Fixture {
             let font = load_font();
             let window = HeadlessWindow::new(Size::new(width, 600.0));
-            let view = DialogView::new(&window.content_item(), args, &colors(), &font, 1.0, width);
+            let view = DialogView::new(
+                &window.content_item(),
+                args,
+                &colors(),
+                &font,
+                1.0,
+                width,
+                &Shape::new(),
+            );
             let outcomes: Rc<RefCell<Vec<Outcome>>> = Rc::default();
             {
                 let outcomes = outcomes.clone();
@@ -1337,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn the_message_reads_hyprlands_markup() {
+    fn the_message_reads_hyperwms_markup() {
         // Three lines: the break tags are line breaks, the bold and italic runs are no extra text.
         let text = "Capture <b>x</b>?<br/>Allow it?<br/><i>Hint</i>";
         let fixture = Fixture::new(&args("", text, &["Deny"]), 400.0);

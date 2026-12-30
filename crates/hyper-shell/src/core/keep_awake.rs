@@ -4,39 +4,30 @@
 //
 // Keep awake, after DankMaterialShell's idle inhibitor (SessionService.idleInhibited, the Keep Awake tile with its
 // durations, CcDurationActions): while on, the compositor does not go idle (no screen blanking, no locking on idle),
-// until turned off or until a chosen time. The idle inhibitor needs a mapped surface, so a 1x1 transparent surface that
-// takes no input and reserves nothing exists only while it is on; it keeps the compositor from going idle, not the
-// machine from suspending (no logind inhibitor is taken).
+// until turned off or until a chosen time. It keeps the compositor from going idle, not the machine from suspending
+// (no logind inhibitor is taken).
 //
-// PORT: the 1x1 surface is a `LayerWindow` (bottom layer, anchors top and left, exclusive zone -1, empty input region,
-// keyboard none, namespace `hyper-shell:keep-awake`, transparent) on `screen_names[0]`, made while on; the
-// `IdleInhibitor` is hypertk-svc-wayland's `IdleInhibitors::inhibit` on its surface, made 500 ms after the window's
-// first frame (svc-wayland's contract, section 7: an inhibitor made with the first frame did not count). The settings
-// are the keys `keep-awake` and `keep-awake-until`. `Qt.callLater(disable)` is the loop's idle callback.
+// PORT: the QML's 1x1 transparent surface with a Wayland idle inhibitor has no counterpart: the shell runs inside
+// HyperWM (docs/SHELL-P7.md section 7.6), and while on it holds one idle inhibitor of the compositor
+// (`Compositor::inhibit_idle`, "Keep awake"), which the compositor lists with the clients' (`IdleState`); it is given
+// back when Keep awake goes off. When the compositor cannot take it (`NotSupported`) the idle policy is inactive in the
+// compositor anyway (docs/EMBEDDED.md section 6.4). The settings are the keys `keep-awake` and `keep-awake-until`.
+// `Qt.callLater(disable)` is the loop's idle callback. Headless (no compositor) nothing is held.
 //
-// Owner: p2-tiles-display.
+// Owner: p2-tiles-display; the compositor's inhibitor: shell-lock.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use hypertk::core::EventLoop;
-use hypertk::core::geom::{Color, Size};
-use hypertk::{
-    Anchors, KeyboardInteractivity, Layer, LayerWindow, LayerWindowOptions, Memo, Prop,
-    Subscription, Timer, batch,
-};
-use hypertk_svc_wayland::{IdleInhibitor, IdleInhibitors};
+use hypertk::embedded::contract::InhibitorId;
+use hypertk::embedded::services::Compositor;
+use hypertk::{Memo, Prop, Subscription, Timer, batch};
 
 use crate::context::Shell;
 use crate::core::now_ms;
 use crate::core::settings::Settings;
-
-/// The namespace of the keep-awake surface.
-pub const NAMESPACE: &str = "hyper-shell:keep-awake";
-
-/// How long the surface is shown before the inhibitor is made (svc-wayland's contract, section 7).
-const INHIBIT_DELAY: Duration = Duration::from_millis(500);
 
 /// Keep awake: while on, the compositor does not go idle, until turned off or until a chosen time.
 pub struct KeepAwake {
@@ -49,35 +40,24 @@ pub struct KeepAwake {
     /// `now`.
     pub now: Prop<f64>,
     keys: Rc<Settings>,
-    shell: Weak<crate::context::ShellContext>,
-    /// The LazyLoader's `active` with the screen it is on: `Some(screen)` while the surface should exist (`""` when
-    /// there is no screen).
-    surface_wanted: Memo<Option<String>>,
-    surface: RefCell<Option<Surface>>,
+    /// The compositor (`None` headless), and the inhibitor held while on.
+    compositor: Option<Compositor>,
+    held: RefCell<Option<InhibitorId>>,
     /// Ends a timed keep awake: wakes at the time (at most a minute late, so a suspended machine catches up).
     timer: Timer,
     subscriptions: RefCell<Vec<Subscription>>,
     this: Weak<KeepAwake>,
 }
 
-/// The 1x1 surface and its inhibitor.
-struct Surface {
-    window: LayerWindow,
-    inhibitor: Rc<RefCell<Option<IdleInhibitor>>>,
-    _first_frame: Option<hypertk::Subscription>,
-    _delay: Rc<Cell<Option<hypertk::core::Timer>>>,
-}
-
-impl Surface {
-    fn close(self) {
-        self.inhibitor.borrow_mut().take();
-        self.window.close();
-    }
-}
-
 impl KeepAwake {
     /// The singleton (`ShellContext::keep_awake`).
     pub fn new(shell: &Shell) -> Rc<KeepAwake> {
+        let compositor = hypertk::embedded::current().map(|context| context.compositor().clone());
+        KeepAwake::with_compositor(shell, compositor)
+    }
+
+    /// Keep awake on a compositor given (`None`: headless, nothing is held).
+    pub(crate) fn with_compositor(shell: &Shell, compositor: Option<Compositor>) -> Rc<KeepAwake> {
         let keys = shell.settings.clone();
         let now = Prop::new(now_ms());
         let until_ms = {
@@ -96,13 +76,6 @@ impl KeepAwake {
                 keys.keep_awake.get() && (until_ms.get() <= 0.0 || until_ms.get() > now.get())
             })
         };
-        let surface_wanted = {
-            let (on, names) = (on.clone(), shell.screen_names.clone());
-            Memo::new(move || {
-                on.get()
-                    .then(|| names.with(|names| names.first().cloned().unwrap_or_default()))
-            })
-        };
         let timer = Timer::new();
         timer.repeat.set(true);
         timer.triggered_on_start.set(true);
@@ -112,9 +85,8 @@ impl KeepAwake {
             on,
             now,
             keys,
-            shell: Rc::downgrade(shell),
-            surface_wanted,
-            surface: RefCell::new(None),
+            compositor,
+            held: RefCell::new(None),
             timer,
             subscriptions: RefCell::new(Vec::new()),
             this: this.clone(),
@@ -164,17 +136,17 @@ impl KeepAwake {
             let now = self.now.clone();
             subscriptions.push(self.timer.triggered.connect(move |_| now.set(now_ms())));
         }
-        // The LazyLoader.
+        // The QML's LazyLoader of the surface: the compositor's inhibitor while on.
         {
             let weak = self.this.clone();
-            subscriptions.push(self.surface_wanted.on_change(move |wanted| {
+            subscriptions.push(self.on.on_change(move |&on| {
                 if let Some(this) = weak.upgrade() {
-                    this.update_surface(wanted.clone());
+                    this.update_inhibitor(on);
                 }
             }));
         }
         *self.subscriptions.borrow_mut() = subscriptions;
-        self.update_surface(self.surface_wanted.get_untracked());
+        self.update_inhibitor(self.on.get_untracked());
     }
 
     /// `enable(minutes)`: on for `minutes`, or until turned off with 0.
@@ -212,99 +184,43 @@ impl KeepAwake {
         }
     }
 
-    /// Whether the surface should exist now (tests: a headless context makes no window).
-    #[cfg(test)]
-    pub(crate) fn surface_wanted(&self) -> Option<String> {
-        self.surface_wanted.get()
+    /// The compositor's inhibitor while on; nothing headless.
+    fn update_inhibitor(&self, wanted: bool) {
+        let Some(compositor) = &self.compositor else {
+            return;
+        };
+        let held = self.held.borrow_mut().take();
+        if wanted && let Some(held) = held {
+            // Already held: on again after a change that did not end it.
+            *self.held.borrow_mut() = Some(held);
+            return;
+        }
+        if let Some(held) = held
+            && let Err(error) = compositor.uninhibit_idle(held)
+        {
+            log::debug!("keep awake: {error}");
+        }
+        if wanted {
+            match compositor.inhibit_idle("Keep awake") {
+                Ok(id) => *self.held.borrow_mut() = Some(id),
+                Err(error) => log::warn!("keep awake: the compositor takes no inhibitor: {error}"),
+            }
+        }
     }
 
-    /// The surface while on, on the first screen; none otherwise.
-    fn update_surface(&self, wanted: Option<String>) {
-        if let Some(surface) = self.surface.borrow_mut().take() {
-            surface.close();
-        }
-        let Some(screen) = wanted else {
-            return;
-        };
-        let Some(shell) = self.shell.upgrade() else {
-            return;
-        };
-        let Some(app) = shell.app.as_ref() else {
-            return;
-        };
-        let window = match LayerWindow::new(
-            app,
-            LayerWindowOptions {
-                layer: Layer::Bottom,
-                anchors: Anchors::TOP | Anchors::LEFT,
-                size: Size::new(1.0, 1.0),
-                exclusive_zone: -1,
-                keyboard: KeyboardInteractivity::None,
-                namespace: NAMESPACE.to_owned(),
-                output: (!screen.is_empty()).then_some(screen),
-                ..LayerWindowOptions::default()
-            },
-        ) {
-            Ok(window) => window,
-            Err(error) => {
-                log::warn!("keep awake: {error}");
-                return;
-            }
-        };
-        window.window().color().set(Color::TRANSPARENT);
-        window.window().input_region().set(Some(Vec::new()));
-        let inhibitors = match IdleInhibitors::new(&app.connection(), &app.globals()) {
-            Ok(inhibitors) => Some(inhibitors),
-            Err(error) => {
-                log::warn!("keep awake: {error}");
-                None
-            }
-        };
-        let inhibitor: Rc<RefCell<Option<IdleInhibitor>>> = Rc::default();
-        let delay: Rc<Cell<Option<hypertk::core::Timer>>> = Rc::default();
-        // The inhibitor once the surface has been visible for a moment.
-        let first_frame = inhibitors.map(|inhibitors| {
-            let started = Rc::new(Cell::new(false));
-            let (inhibitor, delay) = (inhibitor.clone(), delay.clone());
-            window.on_frame(move |window, _| {
-                if started.replace(true) {
-                    return;
-                }
-                let Some(event_loop) = EventLoop::current() else {
-                    return;
-                };
-                let (inhibitor, inhibitors) = (inhibitor.clone(), inhibitors.clone());
-                let weak = window.window().downgrade();
-                let made = hypertk::core::Timer::new(&event_loop, move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    if let Some(surface) = window.surface() {
-                        *inhibitor.borrow_mut() = Some(inhibitors.inhibit(&surface));
-                    }
-                });
-                match made {
-                    Ok(timer) => {
-                        timer.start(INHIBIT_DELAY);
-                        delay.set(Some(timer));
-                    }
-                    Err(error) => log::warn!("keep awake: {error}"),
-                }
-            })
-        });
-        *self.surface.borrow_mut() = Some(Surface {
-            window,
-            inhibitor,
-            _first_frame: first_frame,
-            _delay: delay,
-        });
+    /// The inhibitor the shell holds in the compositor (tests).
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Option<InhibitorId> {
+        *self.held.borrow()
     }
 }
 
 impl Drop for KeepAwake {
     fn drop(&mut self) {
-        if let Some(surface) = self.surface.get_mut().take() {
-            surface.close();
+        if let Some(held) = self.held.get_mut().take()
+            && let Some(compositor) = &self.compositor
+        {
+            let _ = compositor.uninhibit_idle(held);
         }
     }
 }

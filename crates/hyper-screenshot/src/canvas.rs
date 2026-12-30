@@ -132,7 +132,7 @@ impl CanvasWindow {
         self.window.set_cursor(shape);
     }
 
-    /// The scroll phase hands the keyboard back (`None`) on Hyprland.
+    /// The scroll phase takes the keyboard on demand (`OnDemand`) on HyperWM.
     pub fn set_keyboard(&self, keyboard: KeyboardInteractivity) {
         self.window.set_keyboard_interactivity(keyboard);
     }

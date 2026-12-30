@@ -18,7 +18,7 @@ use crate::geometry::Rect;
 //   "phone"    a screen whose smaller side is under 600 dp: the grid of the phone's display option
 //   "tablet"   a large screen for fingers: the tablet's grid, six columns of cells that fill the width left by the
 //              sheet's side padding
-//   "desktop"  a large screen with a pointer: Android's desktop all apps, a fixed grid of 88 dp cells
+//   "desktop"  a large screen with a pointer: Android's desktop all apps, cells of about 88 dp, as many columns as the width holds
 
 /// The kind of all apps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,10 +145,6 @@ pub fn phone_grid(short_dp: f64, long_dp: f64) -> PhoneGrid {
     best
 }
 
-fn clamp(value: f64, low: f64, high: f64) -> f64 {
-    low.max(high.min(value))
-}
-
 // The columns a large screen's grid has by the width of the screen in dp.
 pub fn wide_columns(screen_width_dp: f64) -> i32 {
     if screen_width_dp >= EXTRA_WIDE_FROM_DP {
@@ -211,6 +207,10 @@ pub struct Layout {
     pub header_y: f64,
     pub grid_x: f64,
     pub grid_y: f64,
+    /// The part of the content's width the grid, the header and the scroll thumb stand in: the whole width, or a
+    /// box of the screen's height × 16 / 9 centred in it (`layout_for_screen`).
+    pub grid_area_x: f64,
+    pub grid_area_width: f64,
     pub content: Rect,
     pub sheet: Rect,
 }
@@ -255,14 +255,19 @@ pub fn layout(input: &Input) -> Layout {
     let cell: f64;
     let icon_size: f64;
     if kind == Mode::Desktop {
+        // The columns the width gives (cells of 88 dp, at least `MIN_DESKTOP_COLUMNS`); the cells then share the width
+        // between them, so that the grid takes the whole width less the padding (and, on a screen wider than 16:9, the
+        // width of a 16:9 screen of the same height: `layout_for_screen`).
         gutter = dp(DESKTOP_GUTTER_DP);
-        cell = dp(DESKTOP_CELL_DP);
-        let fit = ((content.width - 2.0 * padding + gutter) / (cell + gutter)).floor();
-        columns = clamp(
-            fit,
-            f64::from(MIN_DESKTOP_COLUMNS),
-            f64::from(wide_columns(input.screen_width / unit)),
-        ) as i32;
+        let nominal = dp(DESKTOP_CELL_DP);
+        let room = content.width - 2.0 * padding;
+        let fit = ((room + gutter) / (nominal + gutter)).floor();
+        columns = fit.max(f64::from(MIN_DESKTOP_COLUMNS)) as i32;
+        cell = if fit >= f64::from(MIN_DESKTOP_COLUMNS) {
+            (room + gutter) / f64::from(columns) - gutter
+        } else {
+            nominal
+        };
         icon_size = dp(DESKTOP_ICON_DP);
     } else if kind == Mode::Tablet {
         columns = wide_columns(input.screen_width / unit);
@@ -295,16 +300,12 @@ pub fn layout(input: &Input) -> Layout {
     // A cell: 12 dp above and below, the icon, 6 dp, the label.
     let cell_height = icon_size + dp(6.0) + label_lines * label_line_height + dp(24.0);
 
-    // The search field takes the grid's width on a large screen (Launcher3's search bar stands over the grid), and the
-    // content's less its padding on a phone, a little below the sheet's top.
-    let room = (content.width - 2.0 * padding).max(0.0);
-    let header_width = if kind == Mode::Phone {
-        room
-    } else {
-        room.min(grid_width - gutter)
-    };
+    // The search field stands a margin from the top of the area and the same margin from its left and right edges, in
+    // every mode: its gaps on three sides are equal (`header_y`, `header_x - content.x`, and the right one).
+    let header_margin = dp(16.0);
+    let header_width = (content.width - 2.0 * header_margin).max(0.0);
     let header_x = content.x + (content.width - header_width) / 2.0;
-    let header_y = content.y + dp(16.0);
+    let header_y = content.y + header_margin;
     let grid_x = content.x + (content.width - grid_width) / 2.0;
     let grid_y = header_y + search_height + dp(8.0);
     Layout {
@@ -327,6 +328,8 @@ pub fn layout(input: &Input) -> Layout {
         header_y,
         grid_x,
         grid_y,
+        grid_area_x: content.x,
+        grid_area_width: content.width,
         content,
         sheet: Rect {
             x: 0.0,
@@ -334,6 +337,72 @@ pub fn layout(input: &Input) -> Layout {
             width,
             height,
         },
+    }
+}
+
+// PORT: not in the QML. On a screen wider than 16:9 the grid does not run across the whole width;
+// it takes the width a 16:9 screen of the same height would have (the height × 16 / 9), centred in the available
+// width, with the cells, icons and columns a 16:9 screen of that height has. A screen of 16:9 or narrower keeps the
+// whole width.
+
+/// The widest the grid's box is, against the screen's height.
+pub const GRID_ASPECT: f64 = 16.0 / 9.0;
+
+/// Where the grid's box stands across the available width, and the columns of `cell_width` it holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridExtent {
+    pub grid_x: f64,
+    pub grid_width: f64,
+    pub columns: i32,
+}
+
+/// The grid's box: min(available width, output height × 16 / 9), centred in the available width that starts at
+/// `inset`; `columns` is how many cells of `cell_width` it holds (at least one). When the output's height × 16 / 9 is
+/// at least the available width, the box is the whole available width.
+pub fn grid_extent(
+    available_width: f64,
+    output_height: f64,
+    cell_width: f64,
+    inset: f64,
+) -> GridExtent {
+    let available = available_width.max(0.0);
+    let grid_width = available.min((output_height * GRID_ASPECT).max(0.0));
+    let columns = if cell_width > 0.0 {
+        ((grid_width / cell_width).floor() as i32).max(1)
+    } else {
+        1
+    };
+    GridExtent {
+        grid_x: inset + (available - grid_width) / 2.0,
+        grid_width,
+        columns,
+    }
+}
+
+/// All apps' layout on a screen: on a 16:9 screen (or a narrower one) the grid takes the whole width of the area; on a
+/// wider screen it takes the width a 16:9 screen of the same height would have (`screen_height` × 16 / 9, the box of
+/// `grid_extent`), centred in the area. The grid is laid out for that box exactly as [`layout`] lays it out for an
+/// area of that width on a screen of that width (the columns, the cells and the icons are those a 16:9 screen of the
+/// same height has); the header and the grid then stand in the box, and `content` and `sheet` stay the whole area.
+pub fn layout_for_screen(input: &Input) -> Layout {
+    let whole = layout(input);
+    let extent = grid_extent(input.area_width, input.screen_height, 1.0, 0.0);
+    if extent.grid_width >= input.area_width {
+        return whole;
+    }
+    let boxed = layout(&Input {
+        area_width: extent.grid_width,
+        screen_width: input.screen_width.min(extent.grid_width),
+        ..*input
+    });
+    Layout {
+        header_x: boxed.header_x + extent.grid_x,
+        grid_x: boxed.grid_x + extent.grid_x,
+        grid_area_x: extent.grid_x,
+        grid_area_width: extent.grid_width,
+        content: whole.content,
+        sheet: whole.sheet,
+        ..boxed
     }
 }
 
@@ -504,6 +573,52 @@ mod tests {
         assert_eq!(desktop.content, Rect::new(0.0, 0.0, 1200.0, 700.0));
     }
 
+    // The search field's gaps to the left, right and top edges of the area are one margin, in every mode, on a screen
+    // of any shape (a wide screen's area is the 16:9 box), at any density and with touch or pointer.
+    #[test]
+    fn the_search_field_has_the_same_gap_on_the_left_right_and_top() {
+        for mode in [Mode::Phone, Mode::Tablet, Mode::Desktop] {
+            for (area, screen) in [
+                ((411.0, 800.0), (411.0, 800.0)),
+                ((800.0, 360.0), (800.0, 360.0)),
+                ((1200.0, 700.0), (1280.0, 800.0)),
+                ((1500.0, 800.0), (1600.0, 900.0)),
+                // Wider than 16:9: the area is the box.
+                ((3400.0, 1400.0), (3440.0, 1440.0)),
+                ((2000.0, 600.0), (2560.0, 1080.0)),
+            ] {
+                for (touch_first, scale) in [(false, 1.0), (true, 1.0), (false, 2.0)] {
+                    let dp = move |value: f64| value * scale;
+                    let l = all_apps::layout_for_screen(&Input {
+                        mode,
+                        area_width: area.0,
+                        area_height: area.1,
+                        screen_width: screen.0,
+                        screen_height: screen.1,
+                        px_per_dp: Some(scale),
+                        dp: Some(&dp),
+                        touch_first,
+                        dock_edge: DockEdge::Right,
+                    });
+                    let top = l.header_y - l.content.y;
+                    let left = l.header_x - l.grid_area_x;
+                    let right = (l.grid_area_x + l.grid_area_width) - (l.header_x + l.header_width);
+                    let what =
+                        format!("{mode:?} {area:?} on {screen:?}, touch {touch_first}, x{scale}");
+                    assert!(top > 0.0, "{what}");
+                    assert!(
+                        (left - top).abs() < 1e-9,
+                        "left {left} vs top {top}: {what}"
+                    );
+                    assert!(
+                        (right - top).abs() < 1e-9,
+                        "right {right} vs top {top}: {what}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn phone_fills_the_area_with_its_grid() {
         let l = layout(Mode::Phone, 411.0, 800.0);
@@ -540,33 +655,49 @@ mod tests {
             l.grid_x * 2.0 + l.grid_width,
             2.0 * l.content.x + l.content.width,
         );
-        // The search field has the grid's width, without the gutter after the last cell.
-        assert!(l.header_width <= l.grid_width);
+        // The search field spans the content less the same margin on each side.
+        assert!(l.header_width > l.grid_width);
         assert_close(l.grid_y, l.header_y + l.search_height + 8.0);
     }
 
     #[test]
-    fn desktop_grid_has_fixed_cells() {
+    fn desktop_grid_takes_the_width_with_cells_of_about_88_dp() {
         let l = layout(Mode::Desktop, 1500.0, 800.0);
         assert_close(l.label_lines, 2.0);
-        assert_eq!(l.columns, 6);
-        assert_close(l.cell_width, 88.0);
-        assert_close(l.icon_size, 48.0);
-        assert_close(l.slot_width, 100.0);
+        // (1500 - 2 x 24 + 12) / (88 + 12) = 14 columns, sharing the width.
+        assert_eq!(l.columns, 14);
         assert_close(l.padding, 24.0);
+        assert_close(l.icon_size, 48.0);
+        assert!(l.cell_width >= 88.0 && l.cell_width < 100.0);
+        assert_close(l.slot_width, l.cell_width + 12.0);
+        // The grid is the width less the padding (the last gutter is trailing space).
+        assert_close(l.grid_width, 1500.0 - 2.0 * 24.0 + 12.0);
         assert_close(l.grid_x * 2.0 + l.grid_width, 1500.0);
     }
 
-    // Launcher3 takes the columns from the width of the device in dp: eight from 2400 dp.
+    // On a 16:9 screen the desktop grid uses the whole width; on a wider one the width of a 16:9 screen of the same height.
+    #[test]
+    fn the_desktop_grid_follows_the_sixteen_by_nine_rule() {
+        let plain = for_screen(Mode::Desktop, (1920.0, 1080.0), (1920.0, 1080.0));
+        assert_close(plain.grid_area_width, 1920.0);
+        assert_eq!(plain.columns, 18);
+        assert!(plain.grid_width > 1920.0 - 2.0 * 24.0);
+        let wide = for_screen(Mode::Desktop, (2560.0, 1080.0), (2560.0, 1080.0));
+        assert_close(wide.grid_area_width, 1920.0);
+        assert_close(wide.grid_area_x, 320.0);
+        assert_eq!(wide.columns, plain.columns);
+        assert_close(wide.grid_width, plain.grid_width);
+        assert_close(wide.grid_x * 2.0 + wide.grid_width, 2560.0);
+    }
+
+    // Launcher3 takes the tablet's columns from the width of the device in dp: eight from 2400 dp.
     #[test]
     fn wide_screens_have_more_columns() {
-        assert_eq!(layout(Mode::Desktop, 2399.0, 1200.0).columns, 6);
-        assert_eq!(layout(Mode::Desktop, 2600.0, 1300.0).columns, 8);
         assert_eq!(layout(Mode::Tablet, 2600.0, 1300.0).columns, 8);
         assert_eq!(layout(Mode::Tablet, 2399.0, 1200.0).columns, 6);
         // The width is the screen's in dp, not pixels.
         let l = layout_with(
-            Mode::Desktop,
+            Mode::Tablet,
             2600.0,
             1300.0,
             Extra {
@@ -575,6 +706,8 @@ mod tests {
             },
         );
         assert_eq!(l.columns, 6);
+        // The desktop's columns follow the area's width instead.
+        assert!(layout(Mode::Desktop, 2600.0, 1300.0).columns > 8);
     }
 
     #[test]
@@ -591,6 +724,144 @@ mod tests {
         assert!(l.grid_x >= 0.0);
         assert!(l.grid_x + l.grid_width <= 900.0);
         assert!(!l.vertical);
+    }
+
+    // The grid's box: a 16:9 output keeps the whole width.
+    #[test]
+    fn a_sixteen_by_nine_output_keeps_the_whole_width() {
+        let extent = all_apps::grid_extent(1280.0, 720.0, 100.0, 0.0);
+        assert_close(extent.grid_width, 1280.0);
+        assert_close(extent.grid_x, 0.0);
+        assert_eq!(extent.columns, 12);
+        // A work area narrower than the output (a dock on the side) is still taken whole.
+        let narrower = all_apps::grid_extent(1200.0, 720.0, 100.0, 16.0);
+        assert_close(narrower.grid_width, 1200.0);
+        assert_close(narrower.grid_x, 16.0);
+    }
+
+    #[test]
+    fn a_wide_area_gets_a_centred_sixteen_by_nine_box() {
+        let extent = all_apps::grid_extent(3440.0, 1440.0, 100.0, 0.0);
+        assert_close(extent.grid_width, 2560.0);
+        assert_close(extent.grid_x, (3440.0 - 2560.0) / 2.0);
+        assert_eq!(extent.columns, 25);
+        let inset = all_apps::grid_extent(3440.0, 1440.0, 100.0, 24.0);
+        assert_close(inset.grid_x, 24.0 + 440.0);
+    }
+
+    #[test]
+    fn a_phone_keeps_the_whole_width() {
+        let extent = all_apps::grid_extent(411.0, 845.0, 70.0, 0.0);
+        assert_close(extent.grid_width, 411.0);
+        assert_close(extent.grid_x, 0.0);
+        assert_eq!(extent.columns, 5);
+    }
+
+    #[test]
+    fn columns_follow_the_width() {
+        let narrow = all_apps::grid_extent(3440.0, 720.0, 100.0, 0.0);
+        let wide = all_apps::grid_extent(3440.0, 1440.0, 100.0, 0.0);
+        assert_close(narrow.grid_width, 1280.0);
+        assert_eq!(narrow.columns, 12);
+        assert_eq!(wide.columns, 25);
+        // At least one column, also in a box narrower than a cell.
+        assert_eq!(all_apps::grid_extent(50.0, 720.0, 100.0, 0.0).columns, 1);
+        assert_eq!(all_apps::grid_extent(0.0, 0.0, 100.0, 0.0).columns, 1);
+    }
+
+    // `layout_for_screen` with the screen and the area given apart (the dock and the frame take the difference).
+    fn for_screen(mode: Mode, area: (f64, f64), screen: (f64, f64)) -> Layout {
+        let dp = |value: f64| value;
+        all_apps::layout_for_screen(&Input {
+            mode,
+            area_width: area.0,
+            area_height: area.1,
+            screen_width: screen.0,
+            screen_height: screen.1,
+            px_per_dp: Some(1.0),
+            dp: Some(&dp),
+            touch_first: mode != Mode::Desktop,
+            dock_edge: DockEdge::Right,
+        })
+    }
+
+    #[test]
+    fn on_a_sixteen_by_nine_screen_the_grid_takes_the_whole_width() {
+        for mode in [Mode::Phone, Mode::Tablet, Mode::Desktop] {
+            let area = (1800.0, 1000.0);
+            let screen = (1920.0, 1080.0);
+            let l = for_screen(mode, area, screen);
+            let plain = layout_with(
+                mode,
+                area.0,
+                area.1,
+                Extra {
+                    screen: Some(screen),
+                    ..at_edge(DockEdge::Right)
+                },
+            );
+            assert_eq!(l, plain, "{mode:?}");
+            assert_close(l.grid_area_x, 0.0);
+            assert_close(l.grid_area_width, area.0);
+        }
+    }
+
+    #[test]
+    fn on_a_wider_screen_the_grid_takes_the_width_of_a_sixteen_by_nine_screen_of_its_height() {
+        // A 21:9 screen, 3440 × 1440: the box is 1440 × 16 / 9 = 2560 wide, centred in the area.
+        let screen = (3440.0, 1440.0);
+        let area = (3360.0, 1380.0);
+        let box_width = screen.1 * 16.0 / 9.0;
+        for mode in [Mode::Phone, Mode::Tablet, Mode::Desktop] {
+            let l = for_screen(mode, area, screen);
+            // The same grid a 16:9 screen of the same height has.
+            let reference = layout_with(
+                mode,
+                box_width,
+                area.1,
+                Extra {
+                    screen: Some((box_width, screen.1)),
+                    ..at_edge(DockEdge::Right)
+                },
+            );
+            let shift = (area.0 - box_width) / 2.0;
+            assert_close(l.grid_area_width, box_width);
+            assert_close(l.grid_area_x, shift);
+            assert_eq!(l.columns, reference.columns, "{mode:?}");
+            assert_close(l.cell_width, reference.cell_width);
+            assert_close(l.icon_size, reference.icon_size);
+            assert_close(l.grid_width, reference.grid_width);
+            assert_close(l.header_width, reference.header_width);
+            assert_close(l.grid_x, reference.grid_x + shift);
+            assert_close(l.header_x, reference.header_x + shift);
+            // Both stand in the middle of the area, and the area itself is whole.
+            assert_close(l.grid_x * 2.0 + l.grid_width, area.0);
+            assert_close(l.header_x * 2.0 + l.header_width, area.0);
+            assert_eq!(l.sheet, Rect::new(0.0, 0.0, area.0, area.1));
+            assert_eq!(l.content, l.sheet);
+        }
+    }
+
+    #[test]
+    fn an_area_narrower_than_the_box_is_taken_whole() {
+        // 21:9, but the dock and the frame leave less than the box: the grid takes all of it.
+        let screen = (3440.0, 1440.0);
+        let area = (2400.0, 1380.0);
+        let l = for_screen(Mode::Tablet, area, screen);
+        assert_close(l.grid_area_x, 0.0);
+        assert_close(l.grid_area_width, 2400.0);
+        assert_eq!(
+            l,
+            layout_with(
+                Mode::Tablet,
+                area.0,
+                area.1,
+                Extra {
+                    screen: Some(screen),
+                    ..at_edge(DockEdge::Right)
+                },
+            )
+        );
     }
 
     #[test]

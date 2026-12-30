@@ -29,8 +29,8 @@ use hypertk::{
 
 use crate::context::Shell;
 use crate::core::screen_profile::ScreenProfile;
-use crate::core::theme::Theme;
 use crate::notifications::notification_store::clock;
+use crate::widgets::close_button::{CLOSE_BUTTON_DP, CLOSE_ICON, CLOSE_ICON_DP};
 use crate::widgets::icon::Icon;
 use crate::widgets::touch_drag_handler::TouchDragHandler;
 
@@ -57,8 +57,11 @@ enum SwipeAxis {
     Y,
 }
 
+/// What the row's content keeps clear right of it besides the button, while the button can show.
+const CLOSE_BUTTON_GAP_DP: f64 = 6.0;
+
 /// A row of the notification list or a heads-up card: a surface a finger swipes sideways to dismiss (and up, for a
-/// heads-up, to put away), with Android's escape velocities (`swipe.js`), a dismiss button for pointers, a focus ring.
+/// heads-up, to put away), with Android's escape velocities (`swipe.js`), a dismiss button (always shown), a focus ring.
 pub struct SwipeRow {
     pub item: Item,
     /// `profile`.
@@ -86,7 +89,7 @@ pub struct SwipeRow {
     pub touch_enabled: Prop<bool>,
     /// `collapseWhenDismissed`.
     pub collapse_when_dismissed: Prop<bool>,
-    /// `dismissButton`: `!touchFirst` unless set.
+    /// `dismissButton`: the cross button shows (default true, for fingers and pointers).
     pub dismiss_button: Prop<bool>,
     /// `buttonSpace`.
     pub button_space: Memo<f64>,
@@ -195,12 +198,12 @@ impl SwipeRow {
             Prop::bound(move || dp(72.0))
         };
         let top_radius = {
-            let dp = dp.clone();
-            Prop::bound(move || dp(28.0))
+            let profile = profile.clone();
+            Prop::bound(move || profile.surface_radius(28.0))
         };
         let bottom_radius = {
-            let dp = dp.clone();
-            Prop::bound(move || dp(28.0))
+            let profile = profile.clone();
+            Prop::bound(move || profile.surface_radius(28.0))
         };
         let color = {
             let theme = theme.clone();
@@ -210,13 +213,17 @@ impl SwipeRow {
         let swipe_down_enabled = Prop::new(false);
         let touch_enabled = Prop::new(true);
         let collapse_when_dismissed = Prop::new(true);
-        let dismiss_button = {
-            let touch_first = touch_first.clone();
-            Prop::bound(move || !touch_first.get())
-        };
+        // Always there, for a finger as for a pointer: the row's content keeps clear of it (`button_space`).
+        let dismiss_button = Prop::new(true);
         let button_space = {
             let (dismiss_button, dp) = (dismiss_button.clone(), dp.clone());
-            Memo::new(move || if dismiss_button.get() { dp(28.0) } else { 0.0 })
+            Memo::new(move || {
+                if dismiss_button.get() {
+                    dp(CLOSE_BUTTON_DP + CLOSE_BUTTON_GAP_DP)
+                } else {
+                    0.0
+                }
+            })
         };
         let focus_ring = Prop::new(false);
         let pointer_focus = Prop::new(false);
@@ -387,7 +394,7 @@ impl SwipeRow {
         }
         surface.add_child(&ring);
 
-        let drag = TouchDragHandler::new(&item, &shell.services.hyprland);
+        let drag = TouchDragHandler::new(&item, &shell.services.hyperwm);
         let x_behavior = slider
             .x
             .behavior(Anim::spring(SNAP_BACK_STIFFNESS, SNAP_BACK_DAMPING_RATIO));
@@ -414,31 +421,18 @@ impl SwipeRow {
             Memo::new(move || active.get() || lifting.get() || pressed.get())
         };
 
-        // The dismiss button of a pointer: it shows while the pointer rests on the row (Android 18 dp, here larger for
-        // a pointer's comfort).
+        // The dismiss button: always shown, a cross in a circle of the shell's
+        // close button size ([`CLOSE_BUTTON_DP`]).
         let close_button = Rectangle::new();
         close_button.set_debug_name("SwipeRow.closeButton");
         let side = {
             let dp = dp.clone();
-            Memo::new(move || dp(22.0))
+            Memo::new(move || dp(CLOSE_BUTTON_DP))
         };
         {
-            let (dismiss_button, opacity) = (dismiss_button.clone(), close_button.opacity.clone());
-            close_button
-                .visible
-                .bind(move || dismiss_button.get() && opacity.get() > 0.0);
+            let dismiss_button = dismiss_button.clone();
+            close_button.visible.bind(move || dismiss_button.get());
         }
-        {
-            let (hovered, swiping) = (hovered.clone(), swiping.clone());
-            close_button.opacity.bind(move || {
-                if hovered.get() && !swiping.get() {
-                    1.0
-                } else {
-                    0.0
-                }
-            });
-        }
-        behaviors.push(close_button.opacity.behavior(Anim::duration_ms(120)));
         {
             let (width, side, dp) = (item.width.clone(), side.clone(), dp.clone());
             close_button
@@ -466,26 +460,29 @@ impl SwipeRow {
         close_tap.gesture_policy.set(GesturePolicy::WithinBounds);
         {
             let (theme, pressed) = (theme.clone(), close_tap.pressed.clone());
+            // The circle is the secondary container: unlike the row's surface (and its state veil, which is the text
+            // colour at 6 to 10 %) it stays a visible circle in every state; a little of its text colour makes it
+            // stronger while pressed.
             close_button.color.bind(move || {
-                let color = theme.surface_container_highest.get();
+                let color = theme.secondary_container.get();
                 if pressed.get() {
-                    color
+                    color.mix(theme.secondary_container_text.get(), 0.12)
                 } else {
-                    Theme::with_alpha(color, 0.9)
+                    color
                 }
             });
         }
         let close_icon = Icon::new(shell);
-        close_icon.name.set("close".to_owned());
+        close_icon.name.set(CLOSE_ICON.to_owned());
         {
             let dp = dp.clone();
-            close_icon.size.bind(move || dp(14.0));
+            close_icon.size.bind(move || dp(CLOSE_ICON_DP));
         }
         {
             let theme = theme.clone();
             close_icon
                 .color
-                .bind(move || theme.surface_variant_text.get());
+                .bind(move || theme.secondary_container_text.get());
         }
         close_button.add_child(&close_icon.item);
         close_icon
@@ -517,7 +514,7 @@ impl SwipeRow {
             tap.enabled.bind(move || !leaving.get());
         }
 
-        // A finger's or a pen's swipe; a mouse dismisses with the button that shows while it rests on the row. A
+        // A finger's or a pen's swipe; a mouse dismisses with the button. A
         // cancelled touch (Qt or the compositor took it) dismisses nothing: the row springs back, as SwipeHelper does
         // on ACTION_CANCEL (TouchDragHandler).
         {
@@ -887,6 +884,12 @@ impl SwipeRow {
 
     /// Whether the dismiss button shows (tests).
     #[cfg(test)]
+    #[cfg(test)]
+    pub(crate) fn close_icon_color(&self) -> Color {
+        self._parts._icons[1].color.get()
+    }
+
+    #[cfg(test)]
     pub(crate) fn close_button_shown(&self) -> bool {
         self.close_button.visible.get()
     }
@@ -1020,6 +1023,20 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_corners_follow_the_windows_rounding() {
+        let f = fixture(r#"{"pointer": true}"#);
+        // Unknown rounding: the designed 28 dp.
+        assert_eq!(f.row.top_radius.get(), f.profile.dp(28.0));
+        assert_eq!(f.row.bottom_radius.get(), f.profile.dp(28.0));
+        // HyperWM's rounding is the one radius.
+        f._shell.window_decoration.rounding.set(9.0);
+        assert_eq!(f.row.top_radius.get(), 9.0);
+        assert_eq!(f.row.bottom_radius.get(), 9.0);
+        f._shell.window_decoration.rounding.set(0.0);
+        assert_eq!(f.row.top_radius.get(), 0.0);
+    }
+
+    #[test]
     fn the_rows_defaults() {
         let f = fixture(r#"{"pointer": true}"#);
         let dp = |v: f64| f.profile.dp(v);
@@ -1028,7 +1045,10 @@ mod tests {
         assert_eq!(f.row.top_radius.get(), dp(28.0));
         assert!(!f.row.touch_first.get());
         assert!(f.row.dismiss_button.get());
-        assert_eq!(f.row.button_space.get(), dp(28.0));
+        assert_eq!(
+            f.row.button_space.get(),
+            dp(CLOSE_BUTTON_DP + CLOSE_BUTTON_GAP_DP)
+        );
         // Collapsing: the row's height follows `openness`, and it clips while it closes.
         f.row.openness.set(0.5);
         assert_eq!(f.row.item.height.get(), js_round(dp(72.0) * 0.5) as f32);
@@ -1037,8 +1057,13 @@ mod tests {
         assert!(!f.row.item.clip.get());
         let touch = fixture(r#"{"touch": true, "pointer": false, "keyboard": false}"#);
         assert!(touch.row.touch_first.get());
-        assert!(!touch.row.dismiss_button.get());
-        assert_eq!(touch.row.button_space.get(), 0.0);
+        // The dismiss button is there for a finger too, and the content keeps clear of it.
+        assert!(touch.row.dismiss_button.get());
+        assert!(touch.row.close_button_shown());
+        assert_eq!(
+            touch.row.button_space.get(),
+            dp(CLOSE_BUTTON_DP + CLOSE_BUTTON_GAP_DP)
+        );
     }
 
     fn js_round(value: f64) -> f64 {
@@ -1297,6 +1322,42 @@ mod tests {
         assert!(!mouse.row.touched.get());
     }
 
+    /// The circle's colour against the row's surface with a state veil of the text colour over it.
+    fn contrast(a: Color, b: Color) -> f32 {
+        (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs()
+    }
+
+    #[test]
+    fn the_close_circle_contrasts_with_the_row_in_every_state() {
+        let f = fixture(r#"{"pointer": true}"#);
+        let theme = &f._shell.theme;
+        let row = f.row.color.get();
+        let text = theme.surface_text.get();
+        // The row's colour as drawn: normal, hovered (veil 6 %) and pressed (veil 10 %).
+        let states = [row, row.mix(text, 0.06), row.mix(text, 0.1)];
+        let circle = f.row.close_button.color.get();
+        assert_eq!(circle, theme.secondary_container.get());
+        for background in states {
+            assert!(
+                contrast(circle, background) > 0.05,
+                "circle {circle:?} against {background:?}"
+            );
+        }
+        // The cross stays readable on it.
+        assert!(contrast(f.row.close_icon_color(), circle) > 0.5);
+        // Pointing at the row does not change the circle; pressing it makes it stronger.
+        f.window.mouse(
+            MotionAction::HoverMove,
+            Button::Primary,
+            Point::new(100.0, 130.0),
+            ms(4000),
+        );
+        f.window.frames(ms(4000), ms(4200), ms(16));
+        assert!(f.row.hovered.get());
+        assert_eq!(f.row.close_button.color.get(), circle);
+        assert!(f.row.close_button_shown());
+    }
+
     #[test]
     fn a_mouse_taps_and_uses_the_dismiss_button() {
         let f = fixture(r#"{"pointer": true}"#);
@@ -1311,7 +1372,8 @@ mod tests {
         click(Button::Tertiary, 60.0, 140.0, 3000);
         assert_eq!(*f.taps.borrow(), ["tap 50 30", "menu 60 40", "middle"]);
         assert!(f.row.pointer_focus.get());
-        // Resting on the row shows the dismiss button; a mouse drag does not swipe.
+        // The dismiss button is there before the pointer rests on the row; a mouse drag does not swipe.
+        assert!(f.row.close_button_shown());
         f.window.mouse(
             MotionAction::HoverMove,
             Button::Primary,
@@ -1341,11 +1403,12 @@ mod tests {
         );
         assert_eq!(f.row.offset_x.get(), 0.0);
         assert!(!f.row.is_leaving());
-        // The button: 22 dp, 8 dp from the top and the end.
+        // The button: CLOSE_BUTTON_DP (48 dp) across, 8 dp from the top and the end; its centre.
         let dp = |v: f64| f.profile.dp(v) as f32;
+        let half = dp(CLOSE_BUTTON_DP) / 2.0;
         let (bx, by) = (
-            400.0 - dp(22.0) - dp(8.0) + dp(11.0),
-            100.0 + dp(8.0) + dp(11.0),
+            400.0 - dp(CLOSE_BUTTON_DP) - dp(8.0) + half,
+            100.0 + dp(8.0) + half,
         );
         f.window.mouse(
             MotionAction::HoverMove,

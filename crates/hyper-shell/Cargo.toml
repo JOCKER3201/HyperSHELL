@@ -7,6 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "hyper-shell"
 path = "src/main.rs"
@@ -14,6 +17,11 @@ path = "src/main.rs"
 [dependencies]
 # The QML shell's JS modules (phase P0), which the modules call.
 hyper-shell-logic.workspace = true
+# HyperDE's settings application's library: the dispatcher list and the session tasks the shell runs
+# (docs/SETTINGS.md).
+hyper-settings.workspace = true
+# The compositor this binary is: `hyperwm_compositor::main::main(args, Some(shell_factory))`.
+hyperwm-compositor.workspace = true
 # The toolkit, with HyperTK's layer-B crates re-exported (`hypertk::core`, `hypertk::dconf`, `hypertk::gvariant`,
 # `hypertk::image`, `hypertk::input`, ...).
 hypertk.workspace = true
@@ -31,8 +39,9 @@ hypertk-svc-bluetooth.workspace = true
 hypertk-svc-desktop.workspace = true
 # Backlight (in place of brightnessctl), the torch's LED, rfkill (in place of `rfkill`).
 hypertk-svc-hardware.workspace = true
-# Hyprland's IPC: monitors, events, dispatch, options, devices.
-hypertk-svc-hyprland.workspace = true
+# HyperWM's data types (events, monitors, clients) the shell's model is written in; the shell runs inside HyperWM and
+# never connects to its IPC.
+hypertk-svc-hyperwm.workspace = true
 # NetworkManager: devices, Wi-Fi, profiles, the hotspot, VPN, the secret agent (in place of nmcli).
 hypertk-svc-network.workspace = true
 # polkit's authentication agent and its helper.
@@ -40,8 +49,8 @@ hypertk-svc-polkit.workspace = true
 # UPower (the panel's battery), logind (the power menu; in P4 the lock's session and LockedHint), power profiles, MPRIS,
 # the notification server, the tray, DBusMenu.
 hypertk-svc-system.workspace = true
-# Foreign toplevels, idle inhibition (keep awake), gamma and CTM (night light); in P4 the input method and the virtual
-# keyboard of the on-screen keyboard (docs/SHELL-P4.md).
+# The night light's gamma ramp of a colour temperature (`GammaRamp::from_temperature`), handed to the compositor as the
+# embed contract's ramp.
 hypertk-svc-wayland.workspace = true
 # The lock screen's PAM conversations (P4, docs/SHELL-P4.md): libpam opened at run time.
 hypertk-svc-pam.workspace = true
@@ -50,6 +59,9 @@ hypertk-svc-pam.workspace = true
 hypertk-a11y.workspace = true
 # The video wallpaper's and the screensaver's player on Vulkan Video (P5, docs/SHELL-P5.md section 7).
 hypertk-video.workspace = true
+# hyper-shell.lua and the state file (the settings source, the writer and the GTK bridge's values).
+hypertk-luaconf = { workspace = true, features = ["core-loop", "gvariant", "edit"] }
+hypertk-luaedit.workspace = true
 futures-lite.workspace = true
 # `localtime_r` for the panel's clock.
 libc.workspace = true
@@ -57,14 +69,15 @@ log.workspace = true
 # PNG encoding of pixel data the services hand over (notification images, tray pixmaps, menu icons) for the image
 # loader.
 png.workspace = true
-# mpvbackground's config.ron for the screensaver's one-time migration (P5, docs/SHELL-P5.md section 6).
-ron.workspace = true
 # statvfs for the disk usage (in place of df); the effective user, whose AppImages the uninstaller may delete
 # (Modules/Home/Uninstaller.qml, P3).
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zbus.workspace = true
+# org.hyperde.Shell.ScreenShield and EndSessionDialog served to HyperDE, its SessionManager's inhibitors read (P7,
+# docs/SHELL-P7.md section 8).
+hyperde-dbus.workspace = true
 
 [build-dependencies]
 # frame.frag, wallpaper.frag and silhouette.frag compile to SPIR-V at build time.

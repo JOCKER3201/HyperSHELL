@@ -32,7 +32,7 @@ use crate::idle::{IdleParts, LockLink};
 use crate::wallpaper::video::VideoWallpaperParts;
 use crate::wallpaper::video::notice::Notice;
 use crate::wallpaper::video::playback::fake::{FakeVideoBackend, capture_log_lines};
-use crate::wallpaper::video::playback::{PlayerFailure, ProbeResult};
+use crate::wallpaper::video::playback::{PlayerFailure, ProbeResult, VideoPlayer};
 use crate::wallpaper::video::settings::WallpaperVideoSettings;
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -810,6 +810,7 @@ fn the_content_shows_black_a_notice_or_the_video() {
         role: Role::Screensaver,
         screen: "HEADLESS-1".to_owned(),
     };
+    assert!(harness.content.black.visible.get(), "black behind a notice");
     let player = backend.player(&request).unwrap();
     let item = player.item();
     harness.content.show(Shows::Video(player));
@@ -817,7 +818,14 @@ fn the_content_shows_black_a_notice_or_the_video() {
     assert!(!harness.content.notice_view().item.visible.get());
     assert_eq!(item.parent().as_ref(), Some(&harness.content.item));
     assert_eq!(backend.live_players("HEADLESS-1").len(), 1);
+    // Under a video the content's black is hidden: the player's item draws its own black, or nothing over its HDR
+    // subsurface under the (transparent) window, which would show black otherwise.
+    assert!(
+        !harness.content.black.visible.get(),
+        "no black under a video"
+    );
     harness.content.show(Shows::Black);
+    assert!(harness.content.black.visible.get(), "black again");
     assert!(item.parent().is_none(), "the player's item leaves the tree");
     assert!(
         backend.live_players("HEADLESS-1").is_empty(),
@@ -979,4 +987,52 @@ fn the_log_line_names_the_path_the_screen_asks_for() {
     screensaver.handle_request(Request::Reload);
     harness.until("the probe", || !screensaver.probe.pending.get());
     assert!(!screensaver.hdr_path_on("DP-3"), "a notice");
+}
+
+/// Decision 6 of the fix fleet: inside HyperWM the screensaver's video plays through the embedded backend, its frames
+/// handed to the screensaver's own window as external images (the recording window stands in for
+/// `set_external_image`), and the window goes back to its scene (black, the notice) when the player goes, as it does
+/// when the screensaver hides (`ScreensaverWindow::close` releases the content first).
+#[test]
+fn the_video_plays_through_the_embedded_backend_and_goes_with_the_window() {
+    use crate::wallpaper::video::embedded::test_support::{frame, recording_player};
+    let harness = ContentHarness::new();
+    let (player, window, released) = recording_player(
+        vec![frame(0, false, 1), frame(1, true, 2)],
+        "HEADLESS-1",
+        "screensaver",
+    );
+    let weak = Rc::downgrade(&player);
+    harness.content.show(Shows::Video(player.clone()));
+    assert_eq!(harness.content.shows().name(), "video");
+    // The poll timer's ticks: each frame becomes the window's whole content, SDR as sRGB and HDR as PQ/BT.2020.
+    player.pump().tick();
+    player.pump().tick();
+    {
+        let shown = window.shown.borrow();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(matches!(shown[0], Some((_, 3840, 2160, false, Some(1)))));
+        assert!(matches!(shown[1], Some((_, 3840, 2160, true, Some(2)))));
+    }
+    // Paused (the last frame stays) and playing on.
+    VideoPlayer::set_paused(&*player, true);
+    assert!(player.is_paused());
+    VideoPlayer::set_paused(&*player, false);
+    assert!(!player.is_paused());
+    drop(player);
+    // Hidden: the content lets the player go, and the window shows its scene again.
+    harness.content.show(Shows::Black);
+    assert!(weak.upgrade().is_none(), "the player went with the content");
+    assert_eq!(
+        window.shown.borrow().last(),
+        Some(&None),
+        "back to the scene"
+    );
+    assert!(harness.content.black.visible.get());
+    // The compositor gives the frames back afterwards: the slots return to the (retired) player's ring.
+    let callbacks: Vec<_> = window.callbacks.borrow_mut().drain(..).collect();
+    for callback in callbacks {
+        callback();
+    }
+    assert_eq!(*released.borrow(), vec![0, 1]);
 }

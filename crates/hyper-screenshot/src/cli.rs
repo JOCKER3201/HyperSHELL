@@ -13,6 +13,7 @@
 use std::process::ExitCode;
 
 use crate::config::{Config, CursorMode, Format, Mode};
+use crate::scroll::binds::{CANCEL_COMMAND, CONFIRM_COMMAND};
 
 /// The colour-pick output format (`colorpicker.OutputFormat`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -59,6 +60,9 @@ pub enum Command {
     ClipboardServe,
     /// Hidden: wait for a notification's action (section 8.4).
     NotifyAction { id: u32, path: String },
+    /// Hidden: `scroll-confirm PID` (`confirm`) or `scroll-cancel PID`, the commands of the scroll phase's global
+    /// Return/Escape binds (SIGUSR1/SIGUSR2 to the capture; scroll/binds.rs).
+    ScrollSignal { confirm: bool, pid: u32 },
 }
 
 /// A command line error: the lines for stderr (cobra's `Error: …` and the usage hint); exit status 1.
@@ -130,9 +134,9 @@ const SCROLL_LONG: &str = "\
 Select a region, then scroll the content beneath with the mouse wheel or
 touchpad while frames are captured and stitched vertically. Finish with the
 on-screen done button; cancel with the cancel button. Enter and Esc work
-everywhere: the keyboard stays with the application, so keyboard scrolling
-works, and Enter/Esc act through temporary global binds for the session. The
-cursor is never included in frames.
+everywhere: the keyboard stays with the application beneath, so keyboard
+scrolling works, and Enter/Esc act through temporary global binds for the
+session. The cursor is never included in frames.
 
 Frames are stitched continuously while scrolling, and revisited content is
 never duplicated — scrolling up past the starting point extends the image
@@ -474,6 +478,18 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
                 )),
             };
         }
+        Some(command @ (CONFIRM_COMMAND | CANCEL_COMMAND)) => {
+            let pid = args.get(1).and_then(|pid| pid.parse::<u32>().ok());
+            return match (pid, args.len()) {
+                (Some(pid), 2) if pid > 0 => Ok(Command::ScrollSignal {
+                    confirm: command == CONFIRM_COMMAND,
+                    pid,
+                }),
+                _ => Err(UsageError(format!(
+                    "Error: {command} needs the pid of a scroll capture\n"
+                ))),
+            };
+        }
         Some("color") => return parse_color(&args[1..]),
         Some("help") => {
             let topic = args.get(1).map(String::as_str);
@@ -794,6 +810,9 @@ pub fn main() -> ExitCode {
         }
         Ok(Command::ClipboardServe) => crate::clipboard::serve_main(),
         Ok(Command::NotifyAction { id, path }) => crate::notify::action_main(id, &path),
+        Ok(Command::ScrollSignal { confirm, pid }) => {
+            crate::scroll::binds::signal_main(confirm, pid)
+        }
         Err(UsageError(text)) => {
             eprint!("{text}");
             ExitCode::FAILURE
@@ -1016,6 +1035,37 @@ mod tests {
             })
         );
         assert!(parse(&args(&["notify-action", "x"])).is_err());
+        // The commands of the scroll phase's global binds.
+        assert_eq!(
+            parse(&args(&["scroll-confirm", "4242"])),
+            Ok(Command::ScrollSignal {
+                confirm: true,
+                pid: 4242
+            })
+        );
+        assert_eq!(
+            parse(&args(&["scroll-cancel", "4242"])),
+            Ok(Command::ScrollSignal {
+                confirm: false,
+                pid: 4242
+            })
+        );
+        for bad in [
+            &["scroll-confirm"][..],
+            &["scroll-confirm", "0"],
+            &["scroll-cancel", "-1"],
+            &["scroll-cancel", "12", "13"],
+            &["scroll-cancel", "x"],
+        ] {
+            assert_eq!(
+                parse(&args(bad)),
+                Err(UsageError(format!(
+                    "Error: {} needs the pid of a scroll capture\n",
+                    bad[0]
+                ))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 // See LICENSES/MIT-mpvbackground.txt.
 //
 // PORT: the same table, inputs, actions and tests. `StartFullscreenPolling` and `StopFullscreenPolling` keep their
-// names; the caller follows `FullscreenOutputs` while polling instead of asking Hyprland every 5 s.
+// names; the caller follows `FullscreenOutputs` while polling instead of asking HyperWM every 5 s.
 //
 // Owner: p5-screensaver.
 

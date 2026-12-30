@@ -255,8 +255,9 @@ impl NotificationGroupHeader {
             pill.height.bind(move || dp(24.0) as f32);
         }
         {
-            let height = pill.height.clone();
-            pill.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (pill.height.clone(), profile.clone());
+            pill.radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let theme = theme.clone();

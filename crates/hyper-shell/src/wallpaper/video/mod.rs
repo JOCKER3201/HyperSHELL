@@ -6,14 +6,16 @@
 //
 // PORT: the video is an item in the shell's own wallpaper window (Modules/Wallpaper's `WallpaperWindow`, under the
 // desktop's icons, in place of the image while it covers the screen) instead of a second background layer surface,
-// so no layer rule orders the two and the raised desktop (home) shows the video too; the HDR description is the video
-// backend's business (docs/SHELL-P5.md, "Video seam"). Settings changes apply at once (a change of the section
-// remakes the players, turning it off removes them), as a reload did. Pausing also follows the idle policy's displays
-// going off.
+// so nothing has to order the two and home (HyperWM hides the windows over the desktop) shows the video too; the HDR
+// description is the video backend's business (docs/SHELL-P5.md, "Video seam"). Settings changes apply at once (a
+// change of the section remakes the players, turning it off removes them), as a reload did, and so does a switch of
+// the screen between SDR and HDR (or a new peak while `hdr-peak-nits` follows it), which mpvbackground learnt from
+// its surface's preferred description. Pausing also follows the idle policy's displays going off.
 //
 // Owner: p5-wallpaper-video.
 
 pub mod backend;
+pub mod embedded;
 pub mod fullscreen;
 pub mod notice;
 pub mod playback;
@@ -29,8 +31,8 @@ use hypertk::{Item, Memo, Prop, Rectangle, Subscription};
 use self::fullscreen::FullscreenOutputs;
 use self::notice::{Notice, NoticeView};
 use self::playback::{
-    Content, HdrSettings, PlayerRequest, Role, VideoBackend, VideoPlayer, VideoProbe,
-    failure_notice, surface_log_line, wants_hdr_path,
+    Content, HdrMode, HdrSettings, PEAK_FROM_OUTPUT, PlayerRequest, Role, VideoBackend,
+    VideoPlayer, VideoProbe, failure_notice, surface_log_line, wants_hdr_path,
 };
 use self::settings::{WallpaperVideoSettings, WallpaperVideoValues};
 use crate::context::Shell;
@@ -64,17 +66,21 @@ pub struct VideoWallpaper {
 }
 
 impl VideoWallpaper {
-    /// On the client backends: `WallpaperVideoSettings::open`, `backend::client`, `FullscreenOutputs::from_hyprland(
-    /// &shell.services.hyprland)`, `shell.idle_policy().displays_off`; headless: in-memory settings, no backend.
+    /// In a running shell: `WallpaperVideoSettings::open` on the shell's settings source, `backend::current` (the
+    /// embedded backend), `FullscreenOutputs::from_hyperwm(&shell.services.hyperwm)`,
+    /// `shell.idle_policy().displays_off`; headless: in-memory settings, no backend.
     pub fn new(shell: &Shell) -> Rc<VideoWallpaper> {
         let (settings, backend) = match &shell.app {
-            Some(app) => (WallpaperVideoSettings::open(app), backend::client(shell)),
+            Some(_) => (
+                WallpaperVideoSettings::open_or_in_memory(shell.settings.source()),
+                backend::current(shell),
+            ),
             None => (WallpaperVideoSettings::in_memory(), None),
         };
         let parts = VideoWallpaperParts {
             settings,
             backend,
-            fullscreen: FullscreenOutputs::from_hyprland(&shell.services.hyprland),
+            fullscreen: FullscreenOutputs::from_hyperwm(&shell.services.hyperwm),
             displays_off: shell.idle_policy().displays_off.clone(),
         };
         VideoWallpaper::with_parts(shell, parts)
@@ -250,6 +256,32 @@ struct PlayerKey {
     path: PathBuf,
     hdr: HdrSettings,
     generation: u64,
+    /// The screen's colours the player was made for: the passthrough or tone-mapped path and the target peak are
+    /// chosen when it is made.
+    output: OutputColor,
+}
+
+/// What of a screen's colour description a player depends on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutputColor {
+    /// The screen runs PQ (HDR): passthrough is possible.
+    pq: bool,
+    /// Its peak luminance, cd/m², while `hdr` is passthrough and follows it (`None` otherwise or while unknown).
+    peak: Option<f64>,
+}
+
+impl OutputColor {
+    /// The colours of `screen` that matter to a player with `hdr` (tracked where the backend tracks them).
+    fn of(backend: &dyn VideoBackend, screen: &str, hdr: &HdrSettings) -> OutputColor {
+        let pq = backend.output_is_pq(screen);
+        // Only passthrough aims at the output's peak; the tone-mapped path ignores it.
+        let peak = if pq && hdr.mode == HdrMode::Passthrough && hdr.peak_nits == PEAK_FROM_OUTPUT {
+            backend.output_peak(screen)
+        } else {
+            None
+        };
+        OutputColor { pq, peak }
+    }
 }
 
 /// A view's player and what keeps its failure followed.
@@ -297,7 +329,15 @@ impl VideoWallpaperView {
         item.set_debug_name("VideoWallpaper");
         let covering = {
             let (applied, screen) = (wallpaper.applied.clone(), screen.clone());
-            Memo::new(move || applied.with(|applied| wants_wallpaper(&applied.values, &screen)))
+            // The embedded backend cannot show video while the host takes no images: the still wallpaper shows then.
+            let usable = wallpaper
+                .backend
+                .as_ref()
+                .and_then(|backend| backend.usable());
+            Memo::new(move || {
+                applied.with(|applied| wants_wallpaper(&applied.values, &screen))
+                    && usable.as_ref().is_none_or(Memo::get)
+            })
         };
         let paused = {
             let (covering, screen) = (covering.clone(), screen.clone());
@@ -339,20 +379,22 @@ impl VideoWallpaperView {
                 wallpaper.probe.clone(),
                 wallpaper.applied.clone(),
             );
-            let has_backend = wallpaper.backend.is_some();
+            let (backend, screen) = (wallpaper.backend.clone(), screen.clone());
             Memo::new(move || {
-                if !has_backend || !covering.get() || probe.pending.get() {
+                let backend = backend.as_ref()?;
+                if !covering.get() || probe.pending.get() {
                     return None;
                 }
                 let Content::Video(path) = probe.content.get() else {
                     return None;
                 };
-                applied.with(|applied| {
-                    Some(PlayerKey {
-                        path,
-                        hdr: applied.values.hdr,
-                        generation: applied.generation,
-                    })
+                let (hdr, generation) =
+                    applied.with(|applied| (applied.values.hdr, applied.generation));
+                Some(PlayerKey {
+                    path,
+                    hdr,
+                    generation,
+                    output: OutputColor::of(&**backend, &screen, &hdr),
                 })
             })
         };
@@ -616,7 +658,7 @@ mod tests {
     use hypertk::testing::HeadlessWindow;
 
     use super::playback::fake::FakeVideoBackend;
-    use super::playback::{HdrMode, PlayerFailure, ProbeResult};
+    use super::playback::{PlayerFailure, ProbeResult};
     use super::*;
     use crate::context::{HeadlessOptions, ShellContext};
 
@@ -941,6 +983,25 @@ mod tests {
         );
     }
 
+    /// docs/SHELL-P7.md section 7.4: a backend that cannot show video now (the embedded host takes no images) leaves
+    /// the still wallpaper: the view does not cover, makes no player, and covers again when the host can.
+    #[test]
+    fn a_backend_that_cannot_show_video_leaves_the_still_wallpaper() {
+        let f = fixture();
+        f.backend.usable.set(false);
+        turn_on(&f, &video_file("unusable.mp4"));
+        for (_, view) in &f.screens {
+            assert!(!view.covering.get(), "the still shows");
+            assert!(!view.item.visible.get());
+        }
+        assert_eq!(f.backend.made_for("DP-3"), 0, "no player is made");
+        assert!(f.wallpaper.shown_and_paused().is_empty());
+        // The host takes images now (a device came): the video covers and plays.
+        f.backend.usable.set(true);
+        assert!(f.view("DP-3").covering.get());
+        assert_eq!(f.player_count("DP-3"), 1);
+    }
+
     /// docs/SHELL-P5.md section 7 and mpvbackground's `new_screen` line (`{name}: wallpaper playing {path} (HDR path)`,
     /// `... showing the notice "{notice}" (SDR path)`): every wallpaper screen logs the path it asks for when its
     /// player is made (`wants_hdr_path`), and the notice it shows (the wallpaper logged neither before).
@@ -1194,6 +1255,100 @@ mod tests {
         let status = f.wallpaper.status(&names(&["DP-3"]));
         assert_eq!(status["enabled"], false);
         assert_eq!(status["notice"], serde_json::Value::Null);
+    }
+
+    // The audit's finding: the player chose passthrough or tone mapping once, from the screen's colours when it was
+    // made, and kept that path when the screen switched between SDR and HDR.
+    #[test]
+    fn a_switch_between_sdr_and_hdr_remakes_that_screens_player() {
+        let f = fixture();
+        turn_on(&f, &video_file("switch.mkv"));
+        assert_eq!(f.backend.made_for("DP-3"), 1);
+        assert_eq!(f.backend.made_for("HDMI-A-1"), 1);
+        let key = |screen: &str| f.view(screen).key.get_untracked().expect("a key");
+        assert_eq!(
+            key("DP-3").output,
+            OutputColor {
+                pq: false,
+                peak: None
+            }
+        );
+        // DP-3 turns HDR on: its player is made again for the PQ output, the other screen's is kept.
+        f.backend.set_output_hdr("DP-3", true, Some(1000.0));
+        assert_eq!(f.backend.made_for("DP-3"), 2, "remade for HDR");
+        assert_eq!(f.player_count("DP-3"), 1, "the SDR player is gone");
+        assert_eq!(f.backend.made_for("HDMI-A-1"), 1, "another screen is kept");
+        assert_eq!(
+            key("DP-3").output,
+            OutputColor {
+                pq: true,
+                peak: Some(1000.0)
+            }
+        );
+        // The same state again changes nothing.
+        f.backend.set_output_hdr("DP-3", true, Some(1000.0));
+        assert_eq!(f.backend.made_for("DP-3"), 2);
+        // Back to SDR: made again.
+        f.backend.set_output_hdr("DP-3", false, None);
+        assert_eq!(f.backend.made_for("DP-3"), 3, "remade for SDR");
+        assert!(!key("DP-3").output.pq);
+    }
+
+    // `hdr-peak-nits` 0 (the default) follows the screen's peak: a new peak makes the player again with it; an
+    // explicit peak is the user's and the screen's peak no longer matters.
+    #[test]
+    fn the_target_peak_follows_the_screen_unless_the_user_set_one() {
+        let f = fixture();
+        f.backend.set_output_hdr("DP-3", true, Some(1000.0));
+        turn_on(&f, &video_file("peak.mkv"));
+        assert_eq!(
+            f.wallpaper.settings.hdr_peak_nits.get(),
+            0,
+            "the default follows"
+        );
+        assert_eq!(f.backend.made_for("DP-3"), 1);
+        assert_eq!(key_peak(&f, "DP-3"), Some(1000.0));
+        f.backend.set_output_hdr("DP-3", true, Some(600.0));
+        assert_eq!(f.backend.made_for("DP-3"), 2, "a new peak to follow");
+        assert_eq!(key_peak(&f, "DP-3"), Some(600.0));
+        // The user's peak: the request carries it, and the screen's peak is no longer part of the key.
+        f.wallpaper.settings.hdr_peak_nits.set(800);
+        assert_eq!(f.backend.made_for("DP-3"), 3);
+        assert_eq!(f.backend.live_players("DP-3")[0].request.hdr.peak_nits, 800);
+        assert_eq!(key_peak(&f, "DP-3"), None);
+        f.backend.set_output_hdr("DP-3", true, Some(1500.0));
+        assert_eq!(
+            f.backend.made_for("DP-3"),
+            3,
+            "an explicit peak ignores the screen's"
+        );
+        // Following again.
+        f.wallpaper.settings.hdr_peak_nits.set(PEAK_FROM_OUTPUT);
+        assert_eq!(f.backend.made_for("DP-3"), 4);
+        assert_eq!(f.backend.live_players("DP-3")[0].request.hdr.peak_nits, 0);
+        assert_eq!(key_peak(&f, "DP-3"), Some(1500.0));
+        // Tone mapping does not aim at the screen's peak, so a new one keeps the player.
+        f.wallpaper
+            .settings
+            .hdr_mode
+            .set(HdrMode::Tonemap.nick().to_owned());
+        assert_eq!(f.backend.made_for("DP-3"), 5);
+        assert_eq!(key_peak(&f, "DP-3"), None);
+        f.backend.set_output_hdr("DP-3", true, Some(700.0));
+        assert_eq!(
+            f.backend.made_for("DP-3"),
+            5,
+            "the tone-mapped path ignores the screen's peak"
+        );
+    }
+
+    fn key_peak(f: &Fixture, screen: &str) -> Option<f64> {
+        f.view(screen)
+            .key
+            .get_untracked()
+            .expect("a key")
+            .output
+            .peak
     }
 
     #[test]

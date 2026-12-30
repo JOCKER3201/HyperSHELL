@@ -1,4 +1,4 @@
-// hyper-shell, no QML counterpart: the flags of a flags key as a list of checkboxes (docs/SETTINGS.md section 9.4).
+// hyper-shell, no QML counterpart: the flags of a flags key as a list of checkboxes (docs/SETTINGS.md section 6.4; kept from the build of 26 December).
 //
 // Owner: settings-core.
 
@@ -8,7 +8,7 @@ use hypertk::a11y::Role;
 use hypertk::dconf::Variant;
 use hypertk::{Item, Memo, VAlign};
 
-use super::kit::{checked_states, clickable};
+use super::parts::{checked_states, clickable};
 use super::{ChoiceOption, Control, ControlContext, Placement};
 use crate::style;
 use crate::theme::roles;
@@ -22,7 +22,7 @@ pub struct ChecklistControl {
 impl ChecklistControl {
     /// Builds the control on the context's key.
     pub fn new(context: &ControlContext, options: Vec<ChoiceOption>) -> Rc<ChecklistControl> {
-        let kit = context.kit();
+        let kit = context.parts();
         let root = Item::new();
         {
             let enabled = context.enabled.clone();

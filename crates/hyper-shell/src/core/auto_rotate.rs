@@ -2,39 +2,39 @@
 //   Core/AutoRotate.qml
 // See LICENSES/Apache-2.0.txt.
 //
-// Automatic rotation of the built-in panel, which HyperDE does with the accelerometer (its README, "Automatic
-// rotation"): the state from the JSON file $HYPERDE_ROTATION_FILE names, and Android's auto-rotate switch
-// (RotationLockController, the Auto-rotate tile), which `hyperde rotation` turns. Without HyperDE, or without an
-// accelerometer, it is not available.
+// Automatic rotation of the built-in panel and Android's auto-rotate switch (RotationLockController, the Auto-rotate
+// tile). The QML read the state from the JSON file $HYPERDE_ROTATION_FILE names, written by HyperDE from the
+// accelerometer (its README, "Automatic rotation"), and turned the switch with `hyperde rotation`; without HyperDE, or
+// without an accelerometer, it was not available. The port replaces both with the compositor's tablet mode (below).
 //
-// PORT: HyperDE turns the panel with the accelerometer; the shell only shows and flips HyperDE's switch, as the QML
-// does: the JSON file (`HYPER_SHELL_ROTATION_FILE`, else `HYPERDE_ROTATION_FILE`) watched with hypertk-svc-desktop's
-// `files::watch_file`, `hyperde rotation on|off` (`HYPER_SHELL_HYPERDE` names the program) run detached through its
-// processes. Reading the accelerometer here as well would turn the panel twice. The FileView's first load is read at
-// once; its directory must exist to be watched (a missing directory reads as `{}` and is not followed).
+// PORT: the shell runs inside HyperWM (docs/SHELL-P7.md section 7.8), which rotates the panel itself, so nothing here
+// reads an accelerometer or HyperDE's file, and nothing runs `hyperde rotation`. The state is
+// `Compositor::tablet_mode()`, followed through `TabletModeChanged`: `available` is an accelerometer reporting the
+// orientation (`orientation_available`), `isOn` is automatic rotation not locked, `active` is the panel following the
+// device now (tablet mode, available and on). The tile's switch calls `set_rotation_lock`; a host that cannot
+// (`NotSupported`) makes the tile unavailable. Headless (no compositor) the info is `{}`: not available.
 //
-// Owner: p2-tiles-display.
+// Owner: p2-tiles-display; the embedded state: shell-media.
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
-use hypertk::core::EventLoop;
+use hypertk::embedded::contract::tablet::{Orientation, TabletModeState};
+use hypertk::embedded::contract::{Event, HostError};
+use hypertk::embedded::services::{Change, Compositor};
 use hypertk::{Memo, Prop};
-use hypertk_svc_desktop::files::FileWatch;
-use hypertk_svc_desktop::{Process, ProcessBuilder};
 use serde_json::Value;
 
 use crate::context::Shell;
 
-/// Automatic rotation of the built-in panel, which HyperDE does.
+/// Automatic rotation of the built-in panel, which HyperWM does.
 pub struct AutoRotate {
-    /// `info`: the file's JSON object (`{}` when missing or broken).
+    /// `info`: the rotation info as JSON, derived from the compositor's tablet mode; `{}` headless.
     #[allow(
         dead_code,
         reason = "the stub's public member; the tile reads `available` and `isOn`"
     )]
     pub info: Prop<Value>,
-    /// `available`: `info.available === true`.
+    /// `available`: `info.available === true` (embedded: and the host takes the rotation lock).
     pub available: Memo<bool>,
     /// `isOn`: `info.on !== false`.
     pub is_on: Memo<bool>,
@@ -44,24 +44,78 @@ pub struct AutoRotate {
         reason = "the stub's public member; the tile reads `available` and `isOn`"
     )]
     pub active: Memo<bool>,
-    /// `HYPER_SHELL_HYPERDE`, else `hyperde`.
-    program: String,
-    _watch: Option<FileWatch>,
+    /// The compositor's tablet mode and rotation lock (docs/SHELL-P7.md section 7.8); `None` headless.
+    embedded: Option<EmbeddedRotation>,
 }
 
-/// `JSON.parse(text()) ?? {}`, `{}` when it does not parse (or the file cannot be read).
-fn read_info(path: &PathBuf) -> Value {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(|value| !value.is_null())
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+/// The compositor's rotation state followed by an embedded `AutoRotate`.
+struct EmbeddedRotation {
+    compositor: Compositor,
+    /// The host answered the rotation lock with `NotSupported`: the tile is unavailable.
+    unsupported: Prop<bool>,
+    _changes: hypertk::core::subscription::Subscription,
+}
+
+/// The rotation info (the QML state file's JSON shape) for the compositor's tablet mode and orientation.
+fn info_of(state: &TabletModeState) -> Value {
+    let on = !state.rotation_lock;
+    serde_json::json!({
+        "available": state.orientation_available,
+        "on": on,
+        "active": state.tablet_mode && state.orientation_available && on,
+        "orientation": match state.orientation {
+            Orientation::LeftUp => "left-up",
+            Orientation::BottomUp => "bottom-up",
+            Orientation::RightUp => "right-up",
+            _ => "normal",
+        },
+    })
 }
 
 impl AutoRotate {
     /// The singleton (`ShellContext::auto_rotate`).
-    pub fn new(shell: &Shell) -> Rc<AutoRotate> {
-        let info = Prop::new(Value::Object(serde_json::Map::new()));
+    pub fn new(_shell: &Shell) -> Rc<AutoRotate> {
+        match hypertk::embedded::current() {
+            Some(context) => AutoRotate::embedded(context.compositor()),
+            None => AutoRotate::headless(),
+        }
+    }
+
+    /// Inside HyperWM: the compositor's tablet mode and orientation, and its rotation lock (docs/SHELL-P7.md section
+    /// 7.8); the accelerometer and HyperDE's file are not read.
+    pub fn embedded(compositor: &Compositor) -> Rc<AutoRotate> {
+        let info = Prop::new(info_of(&compositor.tablet_mode()));
+        let unsupported = Prop::new(false);
+        let (available, is_on, active) = AutoRotate::members(&info);
+        let available = {
+            let unsupported = unsupported.clone();
+            Memo::new(move || available.get() && !unsupported.get())
+        };
+        // The event carries the new state; the closure holds no handle of the compositor (no cycle through its
+        // subscribers).
+        let changes = {
+            let info = info.clone();
+            compositor.subscribe(move |change| {
+                if let Change::Event(Event::TabletModeChanged(state)) = change {
+                    info.set(info_of(state));
+                }
+            })
+        };
+        Rc::new(AutoRotate {
+            info,
+            available,
+            is_on,
+            active,
+            embedded: Some(EmbeddedRotation {
+                compositor: compositor.clone(),
+                unsupported,
+                _changes: changes,
+            }),
+        })
+    }
+
+    /// `available`, `isOn` and `active` of an info value.
+    fn members(info: &Prop<Value>) -> (Memo<bool>, Memo<bool>, Memo<bool>) {
         let available = {
             let info = info.clone();
             Memo::new(move || info.with(|info| info.get("available") == Some(&Value::Bool(true))))
@@ -74,53 +128,34 @@ impl AutoRotate {
             let info = info.clone();
             Memo::new(move || info.with(|info| info.get("active") == Some(&Value::Bool(true))))
         };
-        let watch = shell.hooks.rotation_file.clone().and_then(|path| {
-            info.set(read_info(&path));
-            let event_loop = EventLoop::current()?;
-            let reloaded = {
-                let (info, path) = (info.clone(), path.clone());
-                move |_event| info.set(read_info(&path))
-            };
-            match hypertk_svc_desktop::files::watch_file(&event_loop, &path, reloaded) {
-                Ok(watch) => Some(watch),
-                Err(error) => {
-                    log::debug!("auto-rotate: {}: {error}", path.display());
-                    None
-                }
-            }
-        });
+        (available, is_on, active)
+    }
+
+    /// Without a compositor (headless): `{}`, not available.
+    fn headless() -> Rc<AutoRotate> {
+        let info = Prop::new(Value::Object(serde_json::Map::new()));
+        let (available, is_on, active) = AutoRotate::members(&info);
         Rc::new(AutoRotate {
             info,
             available,
             is_on,
             active,
-            program: shell
-                .hooks
-                .hyperde
-                .clone()
-                .unwrap_or_else(|| "hyperde".to_owned()),
-            _watch: watch,
+            embedded: None,
         })
     }
 
-    /// `toggle()`: `hyperde rotation on|off`.
+    /// `toggle()`: the compositor's rotation lock (the QML's `hyperde rotation on|off`).
     pub fn toggle(&self) {
-        let state = if self.is_on.get_untracked() {
-            "off"
+        if let Some(embedded) = &self.embedded {
+            // On now: lock the rotation; off: unlock it.
+            let locked = self.is_on.get_untracked();
+            match embedded.compositor.set_rotation_lock(locked) {
+                Ok(()) => {}
+                Err(HostError::NotSupported(_)) => embedded.unsupported.set(true),
+                Err(error) => log::warn!("auto-rotate: {error}"),
+            }
         } else {
-            "on"
-        };
-        let Some(event_loop) = EventLoop::current() else {
-            log::warn!("auto-rotate: no event loop to run {} on", self.program);
-            return;
-        };
-        // `Quickshell.execDetached`: started and left to itself.
-        match Process::spawn(
-            &event_loop,
-            ProcessBuilder::new([self.program.as_str(), "rotation", state]),
-        ) {
-            Ok(process) => process.detach(),
-            Err(error) => log::warn!("auto-rotate: {}: {error}", self.program),
+            log::debug!("auto-rotate: no compositor to lock the rotation on");
         }
     }
 }

@@ -5,25 +5,28 @@
 // The colour picker's details, after DMS's ColorPickerTile: the recent colours as swatches (a tap copies one to the
 // clipboard again) and "Choose color", which closes the shade and picks from the screen (`color_picker_tile::pick`).
 //
-// PORT: a colour is copied with hypertk-svc-wayland's `DataControl::set_selection` (`SelectionData::text`:
-// text/plain;charset=utf-8 and the other text types), as `Quickshell.clipboardText = colour` set the clipboard; the
-// `DataControl` is made on the first copy and kept for the process (it serves the selection), and a shell without an
-// app (headless) copies nothing. The `PillButton` and `SectionLabel` components are rows.rs' (screen_record_details.rs).
+// PORT: a colour is copied with the compositor's `Host::set_selection` (hypertk-svc-embed's
+// `Compositor::set_selection`, since contract 1.5): the shell owns the clipboard with a text source (`TextSelection`:
+// text/plain;charset=utf-8 and the other text types, as hypertk-svc-wayland's `SelectionData::text` offers them), as
+// `Quickshell.clipboardText = colour` set the clipboard. HyperWM keeps the source until another selection replaces it.
+// A shell without a compositor (headless) copies nothing and logs it. The `PillButton` and `SectionLabel` components are rows.rs' (screen_record_details.rs).
 //
 // Owner: p2-tiles-tools.
 
-use std::cell::RefCell;
+use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
 use hypertk::a11y::Role;
 use hypertk::core::geom::Color;
+use hypertk::embedded::contract::clipboard::{SelectionKind, SelectionSource};
+use hypertk::embedded::services::Compositor;
 use hypertk::focus::is_press;
 use hypertk::input::{CursorShape, Keysym};
 use hypertk::model::model_from_prop;
 use hypertk::{
     Column, Flow, HoverHandler, Item, Memo, Prop, Rectangle, Repeater, TapHandler, Text,
 };
-use hypertk_svc_wayland::{DataControl, SelectionData, SelectionKind};
 
 use crate::context::Shell;
 use crate::shade::tiles::color_picker_tile;
@@ -33,38 +36,58 @@ use crate::shade::tiles::screen_record_details::rows::{
 };
 use crate::widgets::icon::Icon;
 
-thread_local! {
-    /// The clipboard's data control, made on the first copy.
-    static CLIPBOARD: RefCell<Option<DataControl>> = const { RefCell::new(None) };
+/// The text types a copied colour is offered in (hypertk-svc-wayland's `SelectionData::text`).
+const TEXT_MIME_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "STRING",
+    "TEXT",
+];
+
+/// The shell's clipboard source of one text: every text type gets the same UTF-8 bytes.
+struct TextSelection {
+    text: String,
 }
 
-/// `Quickshell.clipboardText = text`.
-pub(crate) fn copy_to_clipboard(shell: &Shell, text: &str) {
-    let Some(app) = shell.app.as_ref() else {
-        return;
+impl SelectionSource for TextSelection {
+    fn mime_types(&self) -> Vec<String> {
+        TEXT_MIME_TYPES
+            .iter()
+            .map(|&mime| mime.to_owned())
+            .collect()
+    }
+
+    fn send(&self, mime_type: &str, fd: OwnedFd) {
+        // A colour is a few bytes, far below a pipe's buffer: written at once on the compositor's thread, then the fd
+        // closes, which ends the reader's transfer.
+        if let Err(error) = std::fs::File::from(fd).write_all(self.text.as_bytes()) {
+            log::debug!("quick settings: the clipboard's {mime_type} could not be sent: {error}");
+        }
+    }
+}
+
+/// `Quickshell.clipboardText = text`: the compositor's clipboard (`Host::set_selection`); headless, nothing is copied.
+pub(crate) fn copy_to_clipboard(_shell: &Shell, text: &str) {
+    copy_with(crate::embedded::compositor().as_ref(), text);
+}
+
+/// Makes the shell the clipboard's owner with `text` through `compositor`; returns whether the compositor took it.
+fn copy_with(compositor: Option<&Compositor>, text: &str) -> bool {
+    let Some(compositor) = compositor else {
+        log::info!("quick settings: no compositor (headless): {text} is not copied");
+        return false;
     };
-    CLIPBOARD.with(|clipboard| {
-        let mut clipboard = clipboard.borrow_mut();
-        if clipboard.as_ref().is_none_or(DataControl::is_finished) {
-            let Some(seat) = app.seat().wl_seat() else {
-                log::warn!("quick settings: no seat to copy {text} with");
-                return;
-            };
-            match DataControl::new(&app.connection(), &app.globals(), &seat) {
-                Ok(control) => *clipboard = Some(control),
-                Err(error) => {
-                    log::warn!("quick settings: the clipboard is not available: {error}");
-                    return;
-                }
-            }
-        }
-        if let Some(control) = clipboard.as_ref()
-            && let Err(error) =
-                control.set_selection(SelectionKind::Clipboard, SelectionData::text(text))
-        {
-            log::warn!("quick settings: {text} could not be copied: {error}");
-        }
+    let source = Rc::new(TextSelection {
+        text: text.to_owned(),
     });
+    match compositor.set_selection(SelectionKind::Clipboard, Some(source)) {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!("quick settings: {text} could not be copied: {error}");
+            false
+        }
+    }
 }
 
 /// One swatch (the Repeater's delegate).
@@ -373,6 +396,8 @@ pub fn factory() -> DetailsFactory {
 mod tests {
     use std::time::Duration;
 
+    use std::cell::RefCell;
+
     use hypertk::core::geom::{Point, Size};
     use hypertk::input::{DeviceClass, MotionAction};
     use hypertk::testing::HeadlessWindow;
@@ -415,12 +440,78 @@ mod tests {
         let profile = &details.args.profile;
         assert_eq!(swatches[0].width.get() as f64, profile.dp(40.0));
         assert_eq!(swatches[0].accessible().name.get(), "Copy #ffffff");
-        // A tap copies the dark one (headless: nothing reaches a clipboard) and shows it.
+        // A tap copies the dark one (headless: no compositor, nothing reaches a clipboard) and shows it.
         let at = swatches[1].map_to_item(Point::new(10.0, 10.0), None);
         window.motion(MotionAction::Down, DeviceClass::TouchScreen, at, ms(1100));
         window.motion(MotionAction::Up, DeviceClass::TouchScreen, at, ms(1150));
         assert_eq!(details.copied.get(), "#1a237e");
         assert_eq!(details.label.text.get(), "Copied #1a237e");
+    }
+
+    /// A selection the shell took: its kind and its source (`None` gives it up).
+    type TakenSelection = (SelectionKind, Option<Rc<dyn SelectionSource>>);
+
+    /// A host that records the selections the shell takes.
+    #[derive(Default)]
+    struct SelectionHost {
+        selections: RefCell<Vec<TakenSelection>>,
+    }
+
+    impl hypertk::embedded::contract::Host for SelectionHost {
+        fn set_selection(
+            &self,
+            kind: SelectionKind,
+            source: Option<Rc<dyn SelectionSource>>,
+        ) -> Result<(), hypertk::embedded::contract::HostError> {
+            self.selections.borrow_mut().push((kind, source));
+            Ok(())
+        }
+    }
+
+    /// What `source` writes for `mime_type`, read back as a client would.
+    fn read(source: &Rc<dyn SelectionSource>, mime_type: &str) -> String {
+        use std::io::Read;
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        source.send(mime_type, OwnedFd::from(writer));
+        let mut text = String::new();
+        reader.read_to_string(&mut text).expect("the transfer");
+        text
+    }
+
+    #[test]
+    fn a_copy_makes_the_shell_the_clipboards_owner_with_the_text() {
+        let host = Rc::new(SelectionHost::default());
+        let compositor = Compositor::new(
+            host.clone() as Rc<dyn hypertk::embedded::contract::Host>,
+            hypertk::embedded::contract::Snapshot::default(),
+        );
+        assert!(copy_with(Some(&compositor), "#1a237e"));
+        let selections = host.selections.borrow();
+        assert_eq!(selections.len(), 1);
+        let (kind, source) = &selections[0];
+        assert_eq!(*kind, SelectionKind::Clipboard);
+        let source = source.as_ref().expect("a source, not a cleared selection");
+        assert_eq!(source.mime_types(), TEXT_MIME_TYPES);
+        for mime_type in TEXT_MIME_TYPES {
+            assert_eq!(read(source, mime_type), "#1a237e", "{mime_type}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_refuses_the_selection_copies_nothing() {
+        // The default `Host::set_selection` answers `NotSupported`.
+        struct Refusing;
+        impl hypertk::embedded::contract::Host for Refusing {}
+        let compositor = Compositor::new(
+            Rc::new(Refusing) as Rc<dyn hypertk::embedded::contract::Host>,
+            hypertk::embedded::contract::Snapshot::default(),
+        );
+        assert!(!copy_with(Some(&compositor), "#ffffff"));
+    }
+
+    #[test]
+    fn headless_nothing_is_copied() {
+        assert!(!copy_with(None, "#ffffff"));
     }
 
     #[test]

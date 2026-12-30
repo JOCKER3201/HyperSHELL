@@ -207,14 +207,14 @@ impl KeyItem {
         let background = Rectangle::new();
         item.add_child(&background);
         background.anchors().fill(Some(&item));
-        cloned!(profile => background.radius.bind(move || profile.dp(6.0) as f32));
+        cloned!(profile => background.radius.bind(move || profile.surface_radius(6.0) as f32));
         cloned!(theme, style => background.color.bind(move || background_color(&theme, style.get())));
 
         // The pressed state: LatinIME's pressed key drawable, here a 12 % wash of the label's colour.
         let pressed_layer = Rectangle::new();
         item.add_child(&pressed_layer);
         pressed_layer.anchors().fill(Some(&item));
-        cloned!(profile => pressed_layer.radius.bind(move || profile.dp(6.0) as f32));
+        cloned!(profile => pressed_layer.radius.bind(move || profile.surface_radius(6.0) as f32));
         cloned!(pressed => pressed_layer.visible.bind(move || pressed.get()));
         cloned!(theme, action => pressed_layer.color.bind(move || {
             Theme::with_alpha(if action.get() { theme.primary_text.get() } else { theme.primary.get() }, 0.12)

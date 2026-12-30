@@ -436,8 +436,10 @@ impl HeadsUpContent {
             caster.height.bind(move || height.get());
         }
         {
-            let dp = dp.clone();
-            caster.radius.bind(move || dp(26.0) as f32);
+            let profile = profile.clone();
+            caster
+                .radius
+                .bind(move || profile.surface_radius(26.0) as f32);
         }
         caster.color.set(Color::BLACK);
         effect.add_child(&caster);
@@ -505,7 +507,7 @@ impl HeadsUpContent {
 
         // A finger resting on a heads-up before it swipes keeps its touch, and its long press is the shell's
         // (KeepTouch), last in the window.
-        let keep_touch = KeepTouch::new(root, &shell.services.hyprland);
+        let keep_touch = KeepTouch::new(root, &shell.services.hyperwm);
 
         let content = Rc::new(HeadsUpContent {
             shell: Rc::downgrade(shell),
@@ -929,14 +931,14 @@ mod tests {
         let (hide, _) = f.manager.timers();
         let (x, y) = card_middle(&f);
         assert!(hide.running.get());
-        let before = f.shell.services.hyprland.dispatched().len();
+        let before = f.shell.services.hyperwm.dispatched().len();
         touch(&f, MotionAction::Down, x, y, 1000);
         assert!(f.content.card_touched.get());
         assert!(f.content.held.get());
         assert!(f.manager.hovered.get(), "the pop-up waits under a finger");
         assert!(!hide.running.get());
         assert!(
-            f.shell.services.hyprland.dispatched().len() > before,
+            f.shell.services.hyperwm.dispatched().len() > before,
             "the finger keeps its touch (KeepTouch)"
         );
         // A short sideways move, too short to dismiss: still held while it lasts.

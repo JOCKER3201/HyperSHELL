@@ -38,6 +38,7 @@ use crate::core::now_ms;
 use crate::core::screen_profile::ScreenProfile;
 use crate::core::theme::Theme;
 use crate::home::played_key::played_key;
+use crate::widgets::close_button::{CLOSE_BUTTON_DP, CLOSE_ICON, CLOSE_ICON_DP};
 use crate::widgets::icon::{self, Icon, families};
 
 /// `cloned!(a, b => expr)`: `expr` evaluated with clones of the named handles in scope (for closures that keep them).
@@ -52,8 +53,8 @@ macro_rules! cloned {
 pub type KeyHandler = Rc<dyn Fn(&KeyEvent) -> bool>;
 
 /// The search field (`SearchField.qml`): a pill (`surfaceContainerHigh`, radius half its height) with the search icon
-/// (`dp(24)` at `dp(16)`), the text (`dp(16)`, `dp(12)` after the icon) and a clear button (`dp(32)`, its icon
-/// `dp(20)`), "Search apps" while empty. It keeps the keyboard focus while all apps is open; the keys that are not
+/// (`dp(24)` at `dp(16)`), the text (`dp(16)`, `dp(12)` after the icon) and a clear button (`CLOSE_BUTTON_DP`, its icon
+/// `CLOSE_ICON_DP`), "Search apps" while empty. It keeps the keyboard focus while all apps is open; the keys that are not
 /// typing go to the key handler. It announces itself to the on-screen keyboard (`KeyboardState::focus_shell_field`,
 /// id `search:<screen>`, purpose "normal", auto show only for a tap into the field).
 pub struct SearchField {
@@ -91,8 +92,10 @@ impl SearchField {
         let item: Item = background.item.clone();
         item.set_debug_name("SearchField");
         {
-            let height = item.height.clone();
-            background.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (item.height.clone(), profile.clone());
+            background
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         background
             .color
@@ -127,10 +130,10 @@ impl SearchField {
             anchors.right(Some(item.right()));
             anchors.vertical_center(Some(item.vertical_center()));
         }
-        clear
-            .anchors()
-            .right_margin
-            .bind(cloned!(profile => move || profile.dp(8.0) as f32));
+        // The circle's end is concentric with the pill's (a pill of the circle's height has no margin).
+        clear.anchors().right_margin.bind(
+            cloned!(profile, item => move || ((f64::from(item.height.get()) - profile.dp(CLOSE_BUTTON_DP)) / 2.0).max(0.0) as f32),
+        );
         let text = input.text.clone();
         clear
             .visible
@@ -139,7 +142,7 @@ impl SearchField {
             let (visible, profile) = (clear.visible.clone(), profile.clone());
             clear.width.bind(move || {
                 if visible.get() {
-                    profile.dp(32.0) as f32
+                    profile.dp(CLOSE_BUTTON_DP) as f32
                 } else {
                     0.0
                 }
@@ -157,10 +160,10 @@ impl SearchField {
         let clear_icon = Icon::new(shell);
         clear.add_child(&clear_icon.item);
         clear_icon.item.anchors().center_in(Some(&clear));
-        clear_icon.name.set("close".to_owned());
+        clear_icon.name.set(CLOSE_ICON.to_owned());
         clear_icon
             .size
-            .bind(cloned!(profile => move || profile.dp(20.0)));
+            .bind(cloned!(profile => move || profile.dp(CLOSE_ICON_DP)));
         clear_icon
             .color
             .bind(cloned!(theme => move || theme.surface_variant_text.get()));
@@ -568,7 +571,17 @@ mod tests {
         f.window.frame(ms(1016));
         assert!(f.field._clear.visible.get());
         let width = f.field._clear.width.get();
-        assert_eq!(f64::from(width), f.field.profile.dp(32.0));
+        // A circle of the shell's close button size with its cross.
+        assert_eq!(f64::from(width), f.field.profile.dp(CLOSE_BUTTON_DP));
+        assert_eq!(
+            f64::from(f.field._clear.height.get()),
+            f.field.profile.dp(CLOSE_BUTTON_DP)
+        );
+        assert_eq!(
+            f.field._clear_icon.size.get(),
+            f.field.profile.dp(CLOSE_ICON_DP)
+        );
+        assert_eq!(f.field._clear_icon.name.get(), CLOSE_ICON);
         let at = f
             .field
             ._clear

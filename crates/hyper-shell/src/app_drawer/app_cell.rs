@@ -450,14 +450,17 @@ mod tests {
     fn the_cell_is_a_slot_with_the_icon_centred() {
         let f = fixture();
         let metrics = layout();
-        assert_eq!(f64::from(f.cell.item.width.get()), metrics.slot_width);
-        assert_eq!(f64::from(f.cell.item.height.get()), metrics.slot_height);
+        assert!((f64::from(f.cell.item.width.get()) - metrics.slot_width).abs() < 1e-3);
+        assert!((f64::from(f.cell.item.height.get()) - metrics.slot_height).abs() < 1e-3);
         assert_eq!(f.cell.icon_size.get(), metrics.icon_size);
         let rect = f.cell.icon_rect.get();
         assert_eq!(rect.width, metrics.icon_size);
-        assert_eq!(
-            rect.x,
-            f64::from(f.cell.icon.item.x.get()) + (metrics.cell_width - metrics.icon_size) / 2.0
+        assert!(
+            (rect.x
+                - (f64::from(f.cell.icon.item.x.get())
+                    + (metrics.cell_width - metrics.icon_size) / 2.0))
+                .abs()
+                < 1e-3
         );
         assert_eq!(f.cell.key.get(), "org.example.A");
         assert!(!f.cell.is_folder.get());

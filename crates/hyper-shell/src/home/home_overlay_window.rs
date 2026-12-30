@@ -15,7 +15,7 @@
 //
 // Owner: p3-home.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use hyper_shell_logic::core::drag_motion;
@@ -26,7 +26,8 @@ use hyper_shell_logic::core::uninstall::FailureMessage;
 use hyper_shell_logic::geometry::{Point, Rect};
 use hypertk::core::geom::{Color, Size};
 use hypertk::handlers::PointEvent;
-use hypertk::input::{Button, Buttons, DeviceClass, DeviceSet, KeyEvent};
+use hypertk::input::{Button, Buttons, DeviceClass, DeviceSet, InputEvent, KeyEvent};
+use hypertk::wayland_client::Proxy;
 use hypertk::{
     Anchors, Anim, ClippingRectangle, Component, Item, KeyboardInteractivity, Layer, LayerWindow,
     LayerWindowOptions, Loader, Memo, PointHandler, Prop, Screen, Subscription,
@@ -46,7 +47,7 @@ use crate::home::drop_target_bar::DropTargetBar;
 use crate::home::home::Home;
 use crate::home::home_toast::HomeToast;
 use crate::home::uninstall_dialog::UninstallDialog;
-use crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH;
+use crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH;
 use crate::widgets::folder_panel::FolderPanel;
 use crate::widgets::item_menu::{ItemMenu, MenuAction, MenuSide};
 use crate::widgets::wallpaper_view::WallpaperView;
@@ -70,6 +71,12 @@ pub struct HomeOverlayWindow {
     pub profile: Rc<ScreenProfile>,
     /// Everything the window shows and does.
     pub overlay: Rc<HomeOverlay>,
+    /// The surface the window holds the keyboard on, from its last keyboard enter (none before it and after its
+    /// keyboard leave). Inside the compositor the window has no `wl_surface` (`Window::surface` is none: it is one of
+    /// HyperWM's elements), and this is the surface HyperTK names in the window's key events, so the dev hooks' played
+    /// keys (`home key`) name it too.
+    keyboard_surface: Rc<RefCell<Option<Proxy>>>,
+    _keyboard_enter: Subscription,
 }
 
 impl HomeOverlayWindow {
@@ -110,11 +117,36 @@ impl HomeOverlayWindow {
             let visible = overlay.visible.clone();
             window.visible().bind(move || visible.get());
         }
+        let keyboard_surface: Rc<RefCell<Option<Proxy>>> = Rc::new(RefCell::new(None));
+        let keyboard_enter = {
+            let keyboard_surface = keyboard_surface.clone();
+            window.window().on_input(move |_, event| match event {
+                InputEvent::KeyboardEnter { surface, .. } => {
+                    *keyboard_surface.borrow_mut() = Some(surface.clone());
+                }
+                InputEvent::KeyboardLeave { .. } => {
+                    keyboard_surface.borrow_mut().take();
+                }
+                _ => {}
+            })
+        };
         Ok(Rc::new(HomeOverlayWindow {
             window,
             profile,
             overlay,
+            keyboard_surface,
+            _keyboard_enter: keyboard_enter,
         }))
+    }
+
+    /// The surface the window's key events name: its `wl_surface`, or inside the compositor the surface of its last
+    /// keyboard enter; none while it has neither.
+    pub fn key_surface(&self) -> Option<Proxy> {
+        self.window
+            .window()
+            .surface()
+            .and_then(|surface| surface.proxy())
+            .or_else(|| self.keyboard_surface.borrow().clone())
     }
 
     pub fn close(&self) {
@@ -735,6 +767,26 @@ impl HomeOverlay {
                 }
             }));
         }
+        // The compositor's overview opened on this screen (embedded): the item menu and this screen's folder close.
+        {
+            let weak = weak.clone();
+            subscriptions.push(
+                self.shell
+                    .home_overlay_close
+                    .connect(move |screen: &String| {
+                        if let Some(overlay) = weak.upgrade()
+                            && *screen == overlay.screen_name
+                        {
+                            overlay.item_menu.close();
+                            if overlay.shell.folder_state.screen.get_untracked()
+                                == overlay.screen_name
+                            {
+                                overlay.shell.folder_state.close();
+                            }
+                        }
+                    }),
+            );
+        }
         // A dock item's popup (Modules/Dock/Dock.qml), drawn here.
         {
             let weak = weak.clone();
@@ -808,13 +860,13 @@ impl HomeOverlay {
                 let Some(overlay) = weak.upgrade() else {
                     return;
                 };
-                // HyperDE's Hyprland turns a finger resting half a second into a right click, cancelling the touch
-                // first: the long press of a folder's app and the drag after it would end there.
-                // hl.dsp.cancel_long_press keeps the touch; a Hyprland without it gets no_op.
+                // HyperWM turns a finger resting half a second into a right click, cancelling the touch first: the
+                // long press of a folder's app and the drag after it would end there. Its `cancellongpress`
+                // dispatcher keeps the touch.
                 overlay
                     .shell
                     .services
-                    .hyprland
+                    .hyperwm
                     .dispatch(CANCEL_LONG_PRESS_DISPATCH);
                 let touch = matches!(point.device, DeviceClass::TouchScreen | DeviceClass::Stylus)
                     || overlay.touch_down.get();
@@ -862,7 +914,7 @@ impl HomeOverlay {
                     overlay
                         .shell
                         .services
-                        .hyprland
+                        .hyperwm
                         .dispatch(CANCEL_LONG_PRESS_DISPATCH);
                 }
             }));
@@ -1033,13 +1085,14 @@ impl HomeOverlay {
                 }
                 "newWindow" => {
                     if let Some(entry) = &entry {
-                        let (home_items, entry) = (home_items.clone(), entry.clone());
+                        let (home_items, entry, screen) =
+                            (home_items.clone(), entry.clone(), self.screen_name.clone());
                         actions.push(MenuAction {
                             launches: true,
                             ..action(
                                 "New window",
                                 "open_in_new",
-                                Rc::new(move || home_items.launch(&entry, None)),
+                                Rc::new(move || home_items.launch_new(&entry, None, &screen)),
                             )
                         });
                     }
@@ -1109,15 +1162,21 @@ impl HomeOverlay {
                 "entry" => {
                     if let Some(entry) = &entry {
                         for desktop_action in &entry.entry().actions {
-                            let (home_items, entry, action_id) =
-                                (home_items.clone(), entry.clone(), desktop_action.id.clone());
+                            let (home_items, entry, action_id, screen) = (
+                                home_items.clone(),
+                                entry.clone(),
+                                desktop_action.id.clone(),
+                                self.screen_name.clone(),
+                            );
                             actions.push(MenuAction {
                                 icon_name: desktop_action.icon.clone().unwrap_or_default(),
                                 launches: true,
                                 ..action(
                                     &desktop_action.name,
                                     "open_in_new",
-                                    Rc::new(move || home_items.launch(&entry, Some(&action_id))),
+                                    Rc::new(move || {
+                                        home_items.launch(&entry, Some(&action_id), &screen)
+                                    }),
                                 )
                             });
                         }
@@ -1189,7 +1248,7 @@ impl HomeOverlay {
         let Some(entry) = entry else {
             return;
         };
-        home_items.launch(&entry, None);
+        home_items.launch(&entry, None, &self.screen_name);
         self.shell.folder_state.close();
         self.shell.shell_state.close_all();
     }
@@ -1588,6 +1647,32 @@ mod tests {
                 .is_none_or(|holds| !holds.iter().any(|key| key == KEYBOARD_HOLD)),
             "released"
         );
+    }
+
+    #[test]
+    fn a_close_request_for_its_screen_closes_the_item_menu() {
+        let f = fixture();
+        let id = f
+            .shell
+            .home_items
+            .place_app("org.example.Browser", &on_desktop(0, 0));
+        let item = MenuItem {
+            id,
+            kind: "app".to_owned(),
+            app: "org.example.Browser".to_owned(),
+            ..MenuItem::default()
+        };
+        let source = MenuSource {
+            container: "desktop".to_owned(),
+            rect: Rect::new(10.0, 10.0, 48.0, 48.0),
+            ..MenuSource::default()
+        };
+        f.overlay.open_menu(&item, &source);
+        assert!(f.overlay.menu_here.get());
+        f.shell.home_overlay_close.emit("ANOTHER-1".to_owned());
+        assert!(f.overlay.menu_here.get(), "another screen's request");
+        f.shell.home_overlay_close.emit(SCREEN.to_owned());
+        assert!(!f.overlay.menu_here.get());
     }
 
     #[test]
@@ -2067,7 +2152,7 @@ mod tests {
         assert!(
             f.shell
                 .services
-                .hyprland
+                .hyperwm
                 .dispatched()
                 .iter()
                 .any(|line| line == CANCEL_LONG_PRESS_DISPATCH)

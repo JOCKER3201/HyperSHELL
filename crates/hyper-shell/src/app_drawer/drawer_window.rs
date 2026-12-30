@@ -24,6 +24,8 @@ use hyper_shell_logic::core::home_items::Container;
 use hyper_shell_logic::core::profile;
 use hyper_shell_logic::geometry::Rect;
 use hypertk::core::geom::{Color, Size};
+use hypertk::input::InputEvent;
+use hypertk::wayland_client::Proxy;
 use hypertk::{
     Anchors, Item, KeyboardInteractivity, Layer, LayerWindow, LayerWindowOptions, Memo, Prop,
     Screen, Subscription,
@@ -88,6 +90,10 @@ pub struct DrawerWindow {
     /// `content` (`loader.item`), `None` until first used.
     pub content: RefCell<Option<Rc<DrawerContent>>>,
     drawer: Weak<AppDrawer>,
+    /// The surface of the window's last keyboard enter: inside the compositor the window has no `wl_surface`, and a
+    /// played key for an open folder or menu names this one (as `HomeOverlayWindow::key_surface`).
+    keyboard_surface: Rc<RefCell<Option<Proxy>>>,
+    _keyboard_enter: Subscription,
     _subscriptions: RefCell<Vec<Subscription>>,
 }
 
@@ -186,6 +192,19 @@ impl DrawerWindow {
         state: WindowState,
         window: LayerWindow,
     ) -> Rc<DrawerWindow> {
+        let keyboard_surface: Rc<RefCell<Option<Proxy>>> = Rc::new(RefCell::new(None));
+        let keyboard_enter = {
+            let keyboard_surface = keyboard_surface.clone();
+            window.window().on_input(move |_, event| match event {
+                InputEvent::KeyboardEnter { surface, .. } => {
+                    *keyboard_surface.borrow_mut() = Some(surface.clone());
+                }
+                InputEvent::KeyboardLeave { .. } => {
+                    keyboard_surface.borrow_mut().take();
+                }
+                _ => {}
+            })
+        };
         Rc::new(DrawerWindow {
             window,
             profile,
@@ -199,8 +218,20 @@ impl DrawerWindow {
             used: Prop::new(false),
             content: RefCell::new(None),
             drawer: Rc::downgrade(drawer),
+            keyboard_surface,
+            _keyboard_enter: keyboard_enter,
             _subscriptions: RefCell::new(Vec::new()),
         })
+    }
+
+    /// The surface the window's key events name: its `wl_surface`, or inside the compositor the surface of its last
+    /// keyboard enter; none while it has neither.
+    pub fn key_surface(&self) -> Option<Proxy> {
+        self.window
+            .window()
+            .surface()
+            .and_then(|surface| surface.proxy())
+            .or_else(|| self.keyboard_surface.borrow().clone())
     }
 
     /// `onVisibleChanged: if (visible) used = true`, and the `Loader` (`active: win.used`) on `root`.

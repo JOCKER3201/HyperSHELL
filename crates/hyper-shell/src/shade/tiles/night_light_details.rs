@@ -274,7 +274,7 @@ impl SectionLabel {
             label
                 .anchors()
                 .left_margin
-                .bind(move || profile.dp(4.0) as f32);
+                .bind(move || profile.group_radius(false) as f32);
         }
         label.anchors().bottom(Some(item.bottom()));
         {
@@ -303,7 +303,7 @@ impl SectionLabel {
             value
                 .anchors()
                 .right_margin
-                .bind(move || profile.dp(4.0) as f32);
+                .bind(move || profile.group_radius(false) as f32);
         }
         value.anchors().baseline(Some(label.baseline()));
         {
@@ -422,12 +422,12 @@ impl TemperatureSlider {
         }
         {
             let half = {
-                let track_height = track_height.clone();
-                move || (track_height.get() / 2.0) as f32
+                let (track_height, profile) = (track_height.clone(), profile.clone());
+                move || profile.pill(track_height.get()) as f32
             };
             let small = {
                 let profile = profile.clone();
-                move || profile.dp(4.0) as f32
+                move || profile.group_radius(false) as f32
             };
             active.top_left_radius.bind(half.clone());
             active.bottom_left_radius.bind(half);
@@ -458,12 +458,12 @@ impl TemperatureSlider {
         }
         {
             let half = {
-                let track_height = track_height.clone();
-                move || (track_height.get() / 2.0) as f32
+                let (track_height, profile) = (track_height.clone(), profile.clone());
+                move || profile.pill(track_height.get()) as f32
             };
             let small = {
                 let profile = profile.clone();
-                move || profile.dp(4.0) as f32
+                move || profile.group_radius(false) as f32
             };
             rest.top_right_radius.bind(half.clone());
             rest.bottom_right_radius.bind(half);
@@ -759,13 +759,13 @@ impl TimeRow {
         {
             let small = {
                 let profile = profile.clone();
-                move || profile.dp(4.0) as f32
+                move || profile.group_radius(false) as f32
             };
             background.top_left_radius.bind(small.clone());
             background.top_right_radius.bind(small);
             let bottom = {
                 let (profile, last) = (profile.clone(), last.clone());
-                move || profile.dp(if last.get() { 20.0 } else { 4.0 }) as f32
+                move || profile.group_radius(last.get()) as f32
             };
             background.bottom_left_radius.bind(bottom.clone());
             background.bottom_right_radius.bind(bottom);
@@ -834,7 +834,7 @@ impl TimeRow {
                 .item
                 .anchors()
                 .right_margin
-                .bind(move || profile.dp(4.0) as f32);
+                .bind(move || profile.group_radius(false) as f32);
         }
         later
             .item

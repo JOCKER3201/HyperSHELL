@@ -3,8 +3,8 @@
 // See LICENSES/MIT-DankMaterialShell.txt.
 //
 // PORT: frames come from hypertk-svc-wayland's screenshots (upright RGBA8; no y-inversion, 24-bit, 10-bit or transform
-// handling is left: HyperTK did it); the Hyprland branches are kept, the niri and Mango ones are not ported; outputs
-// and monitors come from the session (Screens, Hyprland's IPC) instead of wl_output events and hyprctl.
+// handling is left: HyperTK did it); the Hyprland branches are kept for HyperWM, the niri and Mango ones are not
+// ported; outputs and monitors come from the session (Screens, HyperWM's IPC) instead of wl_output events and hyprctl.
 //
 // Owner: app-screenshot.
 
@@ -24,7 +24,7 @@ pub struct CaptureResult {
     pub region: Region,
     /// The output scale of the capture (`maxScale` for `all`); ≤ 0 counts as 1.
     pub scale: f64,
-    /// The cICP tag of the output's encoding (`outputCICP`).
+    /// The cICP tag of the pixels (see [`capture_cicp`]); `None` for a geometry result.
     pub cicp: Option<Cicp>,
     /// Ctrl+C in the selector: clipboard only.
     pub copy_only: bool,
@@ -46,7 +46,7 @@ pub fn capture(session: &Session, config: &Config) -> Result<Option<CaptureResul
     let outputs = session.outputs();
     match config.mode {
         Mode::LastRegion => capture_last_region(session, config, &outputs),
-        Mode::Region | Mode::Scroll => capture_region(session, config, &outputs),
+        Mode::Region | Mode::Scroll => capture_region(session, config),
         Mode::Window => capture_window(session, config, &outputs).map(Some),
         Mode::Output => {
             let output = outputs
@@ -78,14 +78,14 @@ fn capture_last_region(
 ) -> Result<Option<CaptureResult>, String> {
     let last = crate::state::last_region();
     if last.is_empty() {
-        return capture_region(session, config, outputs);
+        return capture_region(session, config);
     }
     let output = outputs
         .iter()
         .find(|output| !last.output.is_empty() && output.name == last.output)
         .or_else(|| find_output_for_region(outputs, &last));
     let Some(output) = output else {
-        return capture_region(session, config, outputs);
+        return capture_region(session, config);
     };
     if config.geometry {
         return Ok(Some(geometry_result(last)));
@@ -93,41 +93,35 @@ fn capture_last_region(
     capture_region_on_output(session, config, output, &last).map(Some)
 }
 
-/// `captureRegion`: the interactive selector; the result's cICP from its output.
-fn capture_region(
-    session: &Session,
-    config: &Config,
-    outputs: &[OutputInfo],
-) -> Result<Option<CaptureResult>, String> {
+/// `captureRegion`: the interactive selector; the result is tagged like every capture.
+fn capture_region(session: &Session, config: &Config) -> Result<Option<CaptureResult>, String> {
     let Some(mut result) = RegionSelector::new(session, config).run()? else {
         return Ok(None);
     };
-    if !config.geometry
-        && let Some(output) = outputs.iter().find(|o| o.name == result.region.output)
-    {
-        result.cicp = output_cicp(session, output);
+    if !config.geometry {
+        result.cicp = capture_cicp();
     }
     Ok(Some(result))
 }
 
-/// `captureWindow` (the Hyprland branch: the active window cropped from its output).
+/// `captureWindow` (the Hyprland branch, kept for HyperWM: the active window cropped from its output).
 fn capture_window(
     session: &Session,
     config: &Config,
     outputs: &[OutputInfo],
 ) -> Result<CaptureResult, String> {
-    let hyprland = session
-        .hyprland
+    let hyperwm = session
+        .hyperwm
         .as_ref()
-        .ok_or_else(|| "window capture requires Hyprland".to_owned())?;
-    let ipc = hyprland.ipc();
+        .ok_or_else(|| "window capture requires HyperWM".to_owned())?;
+    let ipc = hyperwm.ipc();
     let window = session
         .block_on(ipc.active_window())?
-        .map_err(|error| format!("hyprctl activewindow: {error}"))?;
+        .map_err(|error| format!("hyperctl activewindow: {error}"))?;
     let monitors = session
         .block_on(ipc.monitors(false))?
-        .unwrap_or_else(|_| hyprland.monitors());
-    let found = crate::hyprland::active_window_region(window.as_ref(), &monitors)
+        .unwrap_or_else(|_| hyperwm.monitors());
+    let found = crate::hyperwm::active_window_region(window.as_ref(), &monitors)
         .ok_or_else(|| "no active window".to_owned())?;
     let region = Region {
         output: String::new(),
@@ -176,7 +170,7 @@ fn capture_region_on_output(
         pixmap,
         region: region.clone(),
         scale: output.scale,
-        cicp: output_cicp(session, output),
+        cicp: capture_cicp(),
         copy_only: false,
     })
 }
@@ -199,7 +193,7 @@ fn capture_whole_output(
         pixmap,
         region,
         scale: output.scale,
-        cicp: output_cicp(session, output),
+        cicp: capture_cicp(),
         copy_only: false,
     })
 }
@@ -232,13 +226,6 @@ fn capture_all_screens(
     if results.len() == 1 {
         return Ok(results.remove(0).1);
     }
-    // cICP only when every output agrees.
-    let first = results[0].1.cicp;
-    let cicp = if results.iter().all(|(_, result)| result.cicp == first) {
-        first
-    } else {
-        None
-    };
     let placed: Vec<PlacedCapture> = results
         .into_iter()
         .map(|(output, result)| PlacedCapture {
@@ -257,16 +244,20 @@ fn capture_all_screens(
         pixmap,
         region,
         scale,
-        cicp,
+        cicp: capture_cicp(),
         copy_only: false,
     })
 }
 
-/// `outputCICP`.
-fn output_cicp(session: &Session, output: &OutputInfo) -> Option<Cicp> {
-    session
-        .description(output)
-        .and_then(|description| Cicp::from_description(&description))
+/// The cICP tag of a capture (DMS's `outputCICP` took it from the output's colour description).
+///
+/// HyperWM delivers every capture as 8-bit sRGB, whatever the output: an HDR output's capture is tonemapped to sRGB
+/// SDR with 203 cd/m² at sRGB white, and SDR content is captured exactly. The output's own description (PQ and
+/// BT.2020 on an HDR output) therefore says nothing about the pixels, and tagging by it makes HDR-aware viewers read
+/// sRGB codes as PQ (audit finding capture-shell-screenshot-cicp-mislabel). Should a capture path ever deliver
+/// another encoding, the tag has to come from that encoding, not from the output.
+pub(crate) fn capture_cicp() -> Option<Cicp> {
+    Some(Cicp::SRGB)
 }
 
 /// `findOutputForRegion`: the output holding the region's centre, else its top-left corner.
@@ -291,9 +282,9 @@ pub fn find_output_for_region<'a>(
         })
 }
 
-/// `findFocusedOutput`: Hyprland's focused monitor, else the first output.
+/// `findFocusedOutput`: HyperWM's focused monitor, else the first output.
 pub fn focused_output<'a>(session: &Session, outputs: &'a [OutputInfo]) -> Option<&'a OutputInfo> {
-    let focused = session.hyprland.as_ref().and_then(|h| h.focused_monitor());
+    let focused = session.hyperwm.as_ref().and_then(|h| h.focused_monitor());
     focused
         .and_then(|name| outputs.iter().find(|output| output.name == name))
         .or_else(|| outputs.first())
@@ -426,6 +417,14 @@ mod tests {
             height,
             data: rgba.repeat((width * height) as usize),
         }
+    }
+
+    // An HDR output's capture is sRGB (HyperWM tonemaps it), so the tag is sRGB whatever the output's description is.
+    #[test]
+    fn captures_are_tagged_srgb() {
+        let tag = capture_cicp().expect("every capture is tagged");
+        assert_eq!(tag, Cicp::SRGB);
+        assert_ne!((tag.primaries, tag.transfer), (9, 16), "never PQ/BT.2020");
     }
 
     #[test]

@@ -420,3 +420,60 @@ impl Notifications {
 
 #[cfg(test)]
 mod tests;
+
+/// The bus name and path of the notification server (the shell's own, once `serving`).
+const NOTIFICATIONS_NAME: &str = "org.freedesktop.Notifications";
+const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
+
+/// Posts a warning of the shell itself (application `hyper-shell`, icon `dialog-warning`) once the shell's own server
+/// owns `org.freedesktop.Notifications` (at once when it already does): what the shell tells the user about its own
+/// files, such as a failing `hyper-shell.lua` or a corrupt state file. A failure to post is logged.
+pub fn post_own_warning(notifications: &Notifications, summary: String, body: String) {
+    let pending = Rc::new(RefCell::new(Some((summary, body))));
+    let send = move |serving: &bool| {
+        if *serving && let Some((summary, body)) = pending.borrow_mut().take() {
+            send_own_warning(summary, body);
+        }
+    };
+    if notifications.serving.get_untracked() {
+        send(&true);
+    } else {
+        notifications.serving.on_change(send).detach();
+    }
+}
+
+/// `Notify` on the session bus.
+fn send_own_warning(summary: String, body: String) {
+    hypertk::core::spawn_local(async move {
+        let bus = match Bus::session().await {
+            Ok(bus) => bus,
+            Err(error) => {
+                log::warn!("notifications: '{summary}' was not posted: {error}");
+                return;
+            }
+        };
+        let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+        let result = bus
+            .call(
+                NOTIFICATIONS_NAME,
+                NOTIFICATIONS_PATH,
+                NOTIFICATIONS_NAME,
+                "Notify",
+                &(
+                    "hyper-shell",
+                    0u32,
+                    "dialog-warning",
+                    summary.as_str(),
+                    body.as_str(),
+                    Vec::<&str>::new(),
+                    hints,
+                    -1i32,
+                ),
+            )
+            .await;
+        if let Err(error) = result {
+            log::warn!("notifications: '{summary}' was not posted: {error}");
+        }
+    })
+    .detach();
+}

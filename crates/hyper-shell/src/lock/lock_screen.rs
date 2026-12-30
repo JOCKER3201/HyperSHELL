@@ -637,7 +637,7 @@ impl LockScreen {
             let profile = profile.clone();
             card_background.radius.bind(move || {
                 profile
-                    .dp(keyboard_window::CARD_RADIUS_DP)
+                    .surface_radius(keyboard_window::CARD_RADIUS_DP)
                     .max(profile.cutout_radius.get()) as f32
             });
         }
@@ -817,8 +817,10 @@ impl LockScreen {
                 .bind(move || profile.dp(keyboard_window::HANDLE_HEIGHT_DP) as f32);
         }
         {
-            let height = handle_bar.height.clone();
-            handle_bar.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (handle_bar.height.clone(), profile.clone());
+            handle_bar
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         // `anchors.horizontalCenter: parent.horizontalCenter` (rounded to whole pixels, as Qt's centring anchors are).
         handle_bar

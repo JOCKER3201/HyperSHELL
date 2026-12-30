@@ -1,7 +1,8 @@
-// hyper-shell, no QML counterpart: the designed pages (docs/SETTINGS.md section 4.4): the shell's and the
-// compositor's, each set in its own directory and owned by its build agent.
+// hyper-shell, no QML counterpart: the page modules (docs/SETTINGS.md section 3.2), one per page builder.
 //
-// Owner: settings-core (this file only).
+// Owner: contract (final). Each module's `mod.rs` and every other file of its directory belong to its builder.
 
-pub mod compositor;
-pub mod shell;
+pub mod connectivity;
+pub mod desktop;
+pub mod devices;
+pub mod system;

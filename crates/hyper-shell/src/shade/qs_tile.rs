@@ -227,7 +227,7 @@ impl QsTile {
                 } else {
                     dims.inactive_tile_radius
                 };
-                (f64::from(height.get()) / 2.0).min(profile.dp(radius))
+                (f64::from(height.get()) / 2.0).min(profile.radius(radius, f64::from(height.get())))
             })
         };
         // Tile.kt TileDefaults: activeTileColors, activeDualTargetTileColors, inactiveDualTargetTileColors,
@@ -424,7 +424,8 @@ impl QsTile {
                 } else {
                     dims.inactive_icon_radius
                 };
-                (f64::from(height.get()) / 2.0).min(profile.dp(radius)) as f32
+                (f64::from(height.get()) / 2.0).min(profile.radius(radius, f64::from(height.get())))
+                    as f32
             });
         }
         icon_target

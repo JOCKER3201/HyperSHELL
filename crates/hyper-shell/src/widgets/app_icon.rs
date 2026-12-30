@@ -15,11 +15,11 @@ use std::rc::{Rc, Weak};
 
 use hyper_shell_logic::geometry::{Point, Rect};
 use hypertk::anim::{Easing, Interpolator, PathInterpolator};
-use hypertk::core::geom::Color;
+use hypertk::core::geom::{Color, Transform};
 use hypertk::text::{Elide, LineHeight, Wrap};
 use hypertk::{
-    Anim, Animation, HAlign, IconSource, ImageStatus, Item, Memo, Prop, PropertyAnimation,
-    Rectangle, Text, VAlign,
+    Anim, Animation, HAlign, IconSource, ImageStatus, Item, Loops, Memo, ParallelAnimation, Prop,
+    PropertyAnimation, Rectangle, SequentialAnimation, Text, VAlign,
 };
 
 use crate::context::Shell;
@@ -65,6 +65,9 @@ pub struct AppIcon {
     pub running_apps: Prop<Vec<String>>,
     /// `running`: `showLabel && runningApps.length > 0 && RunningApps.anyRunning(runningApps)`.
     pub running: Memo<bool>,
+    /// `launching`: one of `runningApps` was started from the shell and has no window yet
+    /// ([`crate::core::launch_feedback::LaunchFeedback`]); the icon pulses (its opacity only) while it does.
+    pub launching: Memo<bool>,
     /// `front`.
     pub front: Memo<bool>,
     /// `iconTop`.
@@ -84,6 +87,8 @@ pub struct AppIcon {
     /// `face`: the icon, scaled.
     face: Item,
     scale_animation: PropertyAnimation<f32>,
+    /// The launch pulse, running while `launching`.
+    pulse: SequentialAnimation,
     tile: Rectangle,
     letter: Text,
     image: hypertk::Icon,
@@ -93,6 +98,14 @@ pub struct AppIcon {
     /// For the folder preview's `Loader`.
     shell: Shell,
 }
+
+/// The launch pulse: the icon's scale goes between this and 1.0 about its own centre, never above 1.0 (the icon's current
+/// size), with a light dimming. The scale is a transform of the face: the layout slot and the neighbours stay as they are.
+pub const PULSE_MIN_SCALE: f32 = 0.85;
+/// The opacity at the pulse's smallest.
+pub const PULSE_MIN_OPACITY: f32 = 0.7;
+/// One way of the pulse (down, or back up), ms.
+pub const PULSE_HALF_MS: u64 = 550;
 
 /// `Easing.BezierSpline` `[0.05, 0.7, 0.1, 1, 1, 1]`: Material's emphasized decelerate path.
 fn emphasized_decelerate() -> Interpolator {
@@ -139,6 +152,10 @@ impl AppIcon {
                 show_label.get()
                     && apps.with(|apps| !apps.is_empty() && running_apps_state.any_running(apps))
             })
+        };
+        let launching = {
+            let (apps, launch_feedback) = (running_apps.clone(), shell.launch_feedback.clone());
+            Memo::new(move || apps.with(|apps| launch_feedback.is_launching(apps)))
         };
         let front = {
             let (running, apps, running_apps_state) = (
@@ -288,6 +305,40 @@ impl AppIcon {
             let scale = face.scale.clone();
             Memo::new(move || f64::from(scale.get()))
         };
+        // The launch pulse: the face shrinks to `PULSE_MIN_SCALE` about its centre and back while the app starts. It is the
+        // face's transform (the hover and press scale stays `face.scale`), so the icon never grows past its size and
+        // the layout, and so every neighbour, stays put.
+        let pulse_scale = Prop::new(1.0_f32);
+        {
+            let pulse_scale = pulse_scale.clone();
+            face.transform
+                .bind(move || Transform::scale(pulse_scale.get(), pulse_scale.get()));
+        }
+        let pulse = SequentialAnimation::new();
+        {
+            let motion = Anim::duration_ms(PULSE_HALF_MS).easing(Easing::InOutQuad);
+            let down = PropertyAnimation::new(&pulse_scale, motion.clone());
+            down.set_from(Some(1.0));
+            down.set_to(PULSE_MIN_SCALE);
+            let up = PropertyAnimation::new(&pulse_scale, motion.clone());
+            up.set_from(Some(PULSE_MIN_SCALE));
+            up.set_to(1.0);
+            let dim = PropertyAnimation::new(&face.opacity, motion.clone());
+            dim.set_from(Some(1.0));
+            dim.set_to(PULSE_MIN_OPACITY);
+            let brighten = PropertyAnimation::new(&face.opacity, motion);
+            brighten.set_from(Some(PULSE_MIN_OPACITY));
+            brighten.set_to(1.0);
+            let shrink = ParallelAnimation::new();
+            shrink.add(down);
+            shrink.add(dim);
+            let grow = ParallelAnimation::new();
+            grow.add(up);
+            grow.add(brighten);
+            pulse.add(shrink);
+            pulse.add(grow);
+            pulse.set_loops(Loops::Infinite);
+        }
 
         // An app without an icon in the theme: the first letter of its name on a tile (as the dock does).
         let image = hypertk::Icon::new();
@@ -476,6 +527,25 @@ impl AppIcon {
         }
 
         Rc::new_cyclic(|this: &Weak<AppIcon>| {
+            {
+                let (pulse, opacity, scale) =
+                    (pulse.clone(), face.opacity.clone(), pulse_scale.clone());
+                let apply = move |launching: bool| {
+                    if launching {
+                        pulse.start();
+                    } else {
+                        pulse.stop();
+                        opacity.set(1.0);
+                        scale.set(1.0);
+                    }
+                };
+                if launching.get_untracked() {
+                    apply(true);
+                }
+                launching
+                    .on_change(move |&launching| apply(launching))
+                    .detach();
+            }
             let weak = this.clone();
             pressed
                 .on_change(move |_| {
@@ -519,6 +589,7 @@ impl AppIcon {
                 accepting,
                 running_apps,
                 running,
+                launching,
                 front,
                 icon_top,
                 label_gap,
@@ -529,6 +600,7 @@ impl AppIcon {
                 outline,
                 face,
                 scale_animation,
+                pulse,
                 tile,
                 letter,
                 image,
@@ -725,6 +797,85 @@ mod tests {
         icon.pressed.set(true);
         window.frames(ms(2316), ms(2700), ms(16));
         assert!(icon.folder.borrow().is_some());
+    }
+
+    /// An app is launched from the shell and has no window yet: the icon pulses (its scale between 0.85 and 1.0 about
+    /// its centre) but never exceeds its size or changes its slot, and a neighbour that stands after it never moves.
+    #[test]
+    fn a_launch_pulses_the_icon_in_place() {
+        let (shell, profile, window) = setup();
+        let icon = AppIcon::new(&shell, profile.clone());
+        let neighbour = AppIcon::new(&shell, profile);
+        window.content_item().add_child(&icon.item);
+        window.content_item().add_child(&neighbour.item);
+        {
+            let first = icon.item.clone();
+            neighbour
+                .item
+                .x
+                .bind(move || first.x.get() + first.width.get() + 8.0);
+        }
+        icon.running_apps.set(vec!["org.example.files".to_owned()]);
+        window.frame(ms(1000));
+        assert!(!icon.launching.get());
+        let (neighbour_x, size) = (
+            neighbour.item.x.get(),
+            (icon.item.width.get(), icon.item.height.get()),
+        );
+        let face = (
+            icon.face.x.get(),
+            icon.face.y.get(),
+            icon.face.width.get(),
+            icon.face.height.get(),
+        );
+        shell.launch_feedback.begin("org.example.files");
+        assert!(icon.launching.get());
+        let mut lowest = 1.0_f32;
+        let mut now = 1016;
+        while now < 4000 {
+            window.frame(ms(now));
+            now += 16;
+            let pulse = icon.face.transform.get();
+            assert_eq!(pulse.a, pulse.d);
+            assert!(
+                (PULSE_MIN_SCALE - 1e-4..=1.0).contains(&pulse.a),
+                "scale {} out of the pulse's bounds",
+                pulse.a
+            );
+            assert!(icon.face.opacity.get() <= 1.0);
+            lowest = lowest.min(pulse.a);
+            // A transform only: never above the icon's size, the slot and the neighbours stay.
+            assert_eq!(icon.face.scale.get(), 1.0);
+            assert_eq!((icon.item.width.get(), icon.item.height.get()), size);
+            assert_eq!(
+                (
+                    icon.face.x.get(),
+                    icon.face.y.get(),
+                    icon.face.width.get(),
+                    icon.face.height.get()
+                ),
+                face
+            );
+            assert_eq!(neighbour.item.x.get(), neighbour_x);
+        }
+        assert!(lowest < 0.9, "the icon shrinks while it pulses: {lowest}");
+        // The program's window appears: the pulse ends and the icon is whole again.
+        let toplevel = crate::services::toplevels::Toplevel::new(
+            1,
+            "org.example.files",
+            "Files",
+            false,
+            vec![],
+            || {},
+        );
+        shell.services.toplevels.toplevels.set(vec![toplevel]);
+        assert!(!icon.launching.get());
+        window.frames(ms(4016), ms(4200), ms(16));
+        assert_eq!(icon.face.opacity.get(), 1.0);
+        assert_eq!(icon.face.transform.get(), Transform::IDENTITY);
+        // Another app's launch does not pulse this icon.
+        shell.launch_feedback.begin("org.example.other");
+        assert!(!icon.launching.get());
     }
 
     #[test]

@@ -2,24 +2,24 @@
 //   crates/common/src/config.rs (WallpaperSettings, WallpaperSettings::covers)
 // See LICENSES/MIT-mpvbackground.txt.
 //
-// PORT: the settings are the keys of org.hyperde.shell.wallpaper-video in dconf instead of config.ron's `wallpaper`
-// section (docs/SHELL-P5.md, "Settings"); every change applies at once, as a reload after the settings window saved;
-// `values()` is the section as one value, which the pure rules take.
+// PORT: the settings are the keys of hyper-shell.lua's `wallpaper_video` section (the former schema
+// org.hyperde.shell.wallpaper-video) instead of config.ron's `wallpaper` section (docs/SHELL-P5.md, "Settings");
+// every change applies at once, as a reload after the settings window saved; `values()` is the section as one value,
+// which the pure rules take.
 //
 // Complete in the contract (props, defaults, values); owner: p5-wallpaper-video.
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use hypertk::{App, Prop};
+use hypertk::Prop;
+use hypertk::settings::LuaSettings;
 
 use super::playback::{HdrMode, HdrSettings, ToneMapping};
 use crate::idle::keys::KeySet;
 
-/// The schema's id.
-pub const SCHEMA_ID: &str = "org.hyperde.shell.wallpaper-video";
-/// The schema's dconf path.
-pub const SCHEMA_PATH: &str = "/org/hyperde/shell/wallpaper-video/";
+/// The section of hyper-shell.lua.
+pub const SECTION: &str = "wallpaper_video";
 
 /// The wallpaper section as one value (mpvbackground's `WallpaperSettings`).
 #[derive(Clone, Debug, PartialEq)]
@@ -49,38 +49,46 @@ pub struct WallpaperVideoSettings {
     pub outputs: Prop<Vec<String>>,
     /// `hdr-mode`: a nick of [`HdrMode`].
     pub hdr_mode: Prop<String>,
-    /// `hdr-peak-nits`: 100 to 10000.
+    /// `hdr-peak-nits`: 100 to 10000 nits, or 0 (the default) for the output's peak.
     pub hdr_peak_nits: Prop<u32>,
     /// `tone-mapping`: a nick of [`ToneMapping`].
     pub tone_mapping: Prop<String>,
     /// `peak-detection`.
     pub peak_detection: Prop<bool>,
-    /// Holds the props' dconf bindings.
+    /// Holds the props' bindings.
     #[allow(dead_code, reason = "held for the bindings; read by `is_bound`")]
     keys: KeySet,
 }
 
 impl WallpaperVideoSettings {
-    /// Bound to dconf on the app's client (in memory without dconf).
-    pub fn open(app: &App) -> Rc<WallpaperVideoSettings> {
-        Rc::new(WallpaperVideoSettings::build(KeySet::open(app, SCHEMA_ID)))
+    /// Bound to the shell's settings source (`Settings::source`).
+    pub fn open(source: &LuaSettings) -> Rc<WallpaperVideoSettings> {
+        Rc::new(WallpaperVideoSettings::build(KeySet::bind(source, SECTION)))
     }
 
     /// Every key at its default, in memory.
     pub fn in_memory() -> Rc<WallpaperVideoSettings> {
-        Rc::new(WallpaperVideoSettings::build(KeySet::in_memory(SCHEMA_ID)))
+        Rc::new(WallpaperVideoSettings::build(KeySet::in_memory(SECTION)))
     }
 
-    /// The props of `keys` (fallbacks = the schema's defaults).
+    /// Bound to `source` when there is one, else in memory.
+    pub fn open_or_in_memory(source: Option<&LuaSettings>) -> Rc<WallpaperVideoSettings> {
+        source.map_or_else(
+            WallpaperVideoSettings::in_memory,
+            WallpaperVideoSettings::open,
+        )
+    }
+
+    /// The props of `keys` (fallbacks = the built-in defaults).
     pub fn build(keys: KeySet) -> WallpaperVideoSettings {
         WallpaperVideoSettings {
             enabled: keys.prop("enabled", false),
             video: keys.prop("video", String::new()),
             outputs: keys.prop("outputs", Vec::new()),
-            hdr_mode: keys.prop("hdr-mode", "passthrough".to_owned()),
-            hdr_peak_nits: keys.prop("hdr-peak-nits", 1000),
-            tone_mapping: keys.prop("tone-mapping", "auto".to_owned()),
-            peak_detection: keys.prop("peak-detection", true),
+            hdr_mode: keys.prop("hdr_mode", "passthrough".to_owned()),
+            hdr_peak_nits: keys.prop("hdr_peak_nits", 0),
+            tone_mapping: keys.prop("tone_mapping", "auto".to_owned()),
+            peak_detection: keys.prop("peak_detection", true),
             keys,
         }
     }
@@ -101,7 +109,7 @@ impl WallpaperVideoSettings {
         }
     }
 
-    /// Whether the props are bound to dconf.
+    /// Whether the props are bound to the settings source.
     #[allow(dead_code, reason = "the tests")]
     pub fn is_bound(&self) -> bool {
         self.keys.is_bound()
@@ -120,10 +128,10 @@ mod tests {
             ("enabled", settings.enabled.get().to_variant()),
             ("video", settings.video.get().to_variant()),
             ("outputs", settings.outputs.get().to_variant()),
-            ("hdr-mode", settings.hdr_mode.get().to_variant()),
-            ("hdr-peak-nits", settings.hdr_peak_nits.get().to_variant()),
-            ("tone-mapping", settings.tone_mapping.get().to_variant()),
-            ("peak-detection", settings.peak_detection.get().to_variant()),
+            ("hdr_mode", settings.hdr_mode.get().to_variant()),
+            ("hdr_peak_nits", settings.hdr_peak_nits.get().to_variant()),
+            ("tone_mapping", settings.tone_mapping.get().to_variant()),
+            ("peak_detection", settings.peak_detection.get().to_variant()),
         ]
     }
 
@@ -132,22 +140,11 @@ mod tests {
     }
 
     #[test]
-    fn every_key_has_its_schema_default() {
-        let schema = crate::idle::keys::schema(SCHEMA_ID).expect("the wallpaper-video schema");
-        assert_eq!(schema.path.as_deref(), Some(SCHEMA_PATH));
-        // A schema that does not exist leaves every prop at its fallback.
-        let fallbacks =
-            WallpaperVideoSettings::build(KeySet::in_memory("org.hyperde.shell.no-such-schema"));
-        let listed = values(&fallbacks);
-        let mut keys: Vec<&str> = listed.iter().map(|(name, _)| *name).collect();
-        let mut schema_keys: Vec<&str> = schema.keys.iter().map(|key| key.name.as_str()).collect();
-        keys.sort_unstable();
-        schema_keys.sort_unstable();
-        assert_eq!(keys, schema_keys, "every key has a prop");
-        for (name, fallback) in listed {
-            assert_eq!(schema.key(name).unwrap().default, fallback, "{name}");
-        }
-        // In memory, the props are the schema's defaults.
+    fn every_key_has_its_built_in_default() {
+        // A section that does not exist leaves every prop at its fallback.
+        let fallbacks = WallpaperVideoSettings::build(KeySet::in_memory("no_such_section"));
+        crate::idle::keys::assert_section_defaults(SECTION, &values(&fallbacks));
+        // In memory, the props are the built-in defaults.
         assert_eq!(
             values(&WallpaperVideoSettings::in_memory()),
             values(&fallbacks)

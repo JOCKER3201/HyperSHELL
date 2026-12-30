@@ -210,7 +210,7 @@ fn targets_come_in_the_order_shell_input_method_atspi_fake() {
     assert_eq!(f.key().as_deref(), Some("im:1"));
     let target = f.keyboard.target.get().unwrap();
     assert_eq!(target.content.purpose, "email");
-    // `imScreen`: the focused screen when it activated (Hyprland's focused monitor, else the first screen).
+    // `imScreen`: the focused screen when it activated (HyperWM's focused monitor, else the first screen).
     assert_eq!(target.screen, "HTK-1");
     let log = Rc::new(RefCell::new(Vec::new()));
     f.shell
@@ -1050,4 +1050,58 @@ fn a_new_field_with_the_same_content_type_starts_the_panels_afresh() {
     // A new fake field of the same purpose: equal content, a new field, the panel reset.
     v.f.keyboard.ipc_fake("HTK-1", "normal");
     assert_eq!(panel.element_name.get(), fresh);
+}
+
+// Embedded (docs/SHELL-P7.md section 7.3): the compositor's text input in place of the seat's input method.
+#[test]
+fn an_embedded_text_field_shows_the_keyboard_on_its_output_and_takes_text_and_backspace() {
+    use hypertk::embedded::contract::text_input::{SurroundingText, TextInputState};
+    use hypertk::embedded::contract::{Event, OutputId, Snapshot, WindowId};
+
+    use crate::services::input_method::testing::{compositor, output};
+
+    let f = fixture();
+    let mut snapshot = Snapshot::default();
+    snapshot.outputs = vec![
+        output(1, "HTK-1", 0.0, 0.0, 1280.0, 720.0),
+        output(2, "HTK-2", 1280.0, 0.0, 1920.0, 1080.0),
+    ];
+    let (host, compositor) = compositor(snapshot);
+    f.im().follow(&compositor);
+    assert_eq!(f.origin(), None);
+
+    let mut field = TextInputState::default();
+    field.window = Some(WindowId(1));
+    field.output = Some(OutputId(2));
+    let mut surrounding = SurroundingText::default();
+    surrounding.text = "ab".to_owned();
+    surrounding.cursor = 2;
+    surrounding.anchor = 2;
+    field.surrounding = Some(surrounding);
+    compositor.handle_event(&Event::TextInputChanged(Some(field)));
+    // The field's output places the keyboard (not the focused screen, HTK-1).
+    assert_eq!(f.origin(), Some(Origin::InputMethod));
+    assert_eq!(f.keyboard.target.get().unwrap().screen, "HTK-2");
+    assert!(f.keyboard.shown.get());
+    assert_eq!(f.keyboard.screen.get(), "HTK-2");
+
+    // Text is committed, Backspace deletes the character before the cursor (and what was typed since).
+    f.keyboard.type_text("c");
+    f.keyboard.press_key("BackSpace", &[]);
+    assert_eq!(
+        host.calls(),
+        ["text_input_commit c", "text_input_delete_surrounding 1 0"]
+    );
+    // A named key without a typed effect on the field goes through the virtual-key path.
+    f.keyboard.press_key("Tab", &[]);
+    assert_eq!(
+        host.calls().last().map(String::as_str),
+        Some("dispatch sendshortcut ,Tab,")
+    );
+
+    // The field goes: the keyboard hides after the grace time.
+    compositor.handle_event(&Event::TextInputChanged(None));
+    f.keyboard.grace_elapsed();
+    assert_eq!(f.origin(), None);
+    assert!(!f.keyboard.shown.get());
 }

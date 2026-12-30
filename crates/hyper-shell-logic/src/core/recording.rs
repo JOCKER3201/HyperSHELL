@@ -3,11 +3,12 @@
 //   tests/qml/tst_recording.qml (the tests, below)
 // See LICENSES/Apache-2.0.txt.
 //
-// PORT: `file_name` reads the local time with `localtime_r` (a JS `Date`'s getters are in the local time zone); the
-// audio source is `Audio`; a saved value is an `Option<&serde_json::Value>`.
+// PORT: `file_name` reads the local time with `localtime_r` (core/local_time.rs; a JS `Date`'s getters are in the local
+// time zone); the audio source is `Audio`; a saved value is an `Option<&serde_json::Value>`.
 
 use serde_json::Value;
 
+use super::local_time;
 use crate::js::{is_space, number_to_string, trim};
 
 // Screen record: the file name, the videos folder, the countdown label of SystemUI's ScreenRecordTile and the
@@ -46,26 +47,20 @@ fn pad(value: i64) -> String {
 // "Screen_Recording_" + date; here in words, as a file people keep).
 pub fn file_name(date_ms: f64) -> String {
     // `new Date(dateMs)`'s local fields, from the C library's time zone.
-    let seconds = (date_ms / 1000.0).floor() as _;
-    // SAFETY: `tm` is plain data that `localtime_r` fills in; both pointers are valid for the call.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&seconds, &mut tm).is_null() {
-            return "Screen recording Invalid Date.mp4".to_string();
-        }
-        tm
+    let Some(tm) = local_time::at((date_ms / 1000.0).floor() as i64) else {
+        return "Screen recording Invalid Date.mp4".to_string();
     };
     let day = format!(
         "{}-{}-{}",
-        i64::from(tm.tm_year) + 1900,
-        pad(i64::from(tm.tm_mon) + 1),
-        pad(i64::from(tm.tm_mday))
+        tm.year,
+        pad(i64::from(tm.month)),
+        pad(i64::from(tm.day))
     );
     let time = format!(
         "{}-{}-{}",
-        pad(i64::from(tm.tm_hour)),
-        pad(i64::from(tm.tm_min)),
-        pad(i64::from(tm.tm_sec))
+        pad(i64::from(tm.hour)),
+        pad(i64::from(tm.minute)),
+        pad(i64::from(tm.second))
     );
     format!("Screen recording {day} {time}.mp4")
 }

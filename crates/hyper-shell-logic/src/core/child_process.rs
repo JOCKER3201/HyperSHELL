@@ -9,7 +9,7 @@
 // it is stopped (a restart, a crash): they are left to the init process, still tinting the screen or recording, where
 // the next shell can neither see nor stop them. So each one's process id is kept in a file under
 // $XDG_RUNTIME_DIR/hyper-shell while it runs (Core/PidFile.qml), and a shell starting up ends what such a file names
-// before it starts its own (Hyprland gives wlr-gamma-control to one client per output, so a second wlsunset would not
+// before it starts its own (HyperWM gives wlr-gamma-control to one client per output, so a second wlsunset would not
 // even get the screen). The file names the process id on its first line and anything the shell wants back (the
 // recording's file) on the second. Pure functions, tested in tests/qml/tst_child_process.qml.
 

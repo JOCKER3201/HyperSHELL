@@ -77,8 +77,10 @@ impl Field {
             });
         }
         {
-            let dp = dp.clone();
-            background.radius.bind(move || dp(12.0) as f32);
+            let profile = profile.clone();
+            background
+                .radius
+                .bind(move || profile.surface_radius(12.0) as f32);
         }
         {
             let theme = theme.clone();

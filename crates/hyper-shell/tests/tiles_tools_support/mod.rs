@@ -1,7 +1,6 @@
 // hyper-shell, no QML counterpart: what tests/rig_tiles_tools.rs needs besides tests/common: the private PipeWire,
 // the stand-in programs for HYPER_SHELL_LPSTAT, HYPER_SHELL_CUPS_BIN, HYPER_SHELL_DF, HYPER_SHELL_RECORDER and
-// HYPER_SHELL_DMS (a few lines of POSIX sh written by the test, as the QML shell's README describes its mocks), the
-// pointer, and the pixel checks.
+// HYPER_SHELL_DMS (a few lines of POSIX sh written by the test), the pointer, and the pixel checks.
 //
 // Owner: p2-tiles-tools.
 
@@ -10,7 +9,6 @@
 pub mod pipewire;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The fixtures of the tools' tiles.
 pub fn fixtures() -> PathBuf {
@@ -113,14 +111,15 @@ pub fn fixture_dms(dir: &Path) -> String {
     )
 }
 
-/// `hypertk-pointer`: `$HYPERTK_POINTER`, else the test's own or HyperTK's target directory (`common::hypertk_program`).
+/// `hypertk-pointer`: `$HYPERTK_POINTER`, else the test's own or HyperTK's target directory
+/// (`common::hypertk_program`).
 pub fn pointer_program() -> PathBuf {
     super::common::hypertk_program("hypertk-pointer", "HYPERTK_POINTER")
 }
 
 /// A left click at a point of an output (logical px; `extent` is the output's logical size).
 pub fn click(output: &str, extent: (f64, f64), (x, y): (f64, f64)) {
-    let status = Command::new(pointer_program())
+    let status = crate::common::rig_command(pointer_program())
         .args(["--output", output, "--extent"])
         .args([extent.0.round().to_string(), extent.1.round().to_string()])
         // The virtual pointer needs a moment to join the seat; it stays a while after the click.
@@ -140,7 +139,7 @@ pub fn click(output: &str, extent: (f64, f64), (x, y): (f64, f64)) {
 /// Moves the pointer to a point of an output (logical px; `extent` is the output's logical size) without a click: what
 /// the point's hover handlers see.
 pub fn hover(output: &str, extent: (f64, f64), (x, y): (f64, f64)) {
-    let status = Command::new(pointer_program())
+    let status = crate::common::rig_command(pointer_program())
         .args(["--output", output, "--extent"])
         .args([extent.0.round().to_string(), extent.1.round().to_string()])
         .args([

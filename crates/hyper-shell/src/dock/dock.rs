@@ -27,6 +27,7 @@ use hyper_shell_logic::core::drag_motion;
 use hyper_shell_logic::core::drag_targets::{DockZone, Source, Target};
 use hyper_shell_logic::core::drawer::{self, Axis, Swipe};
 use hyper_shell_logic::core::home_items::{Container, Kind};
+use hyper_shell_logic::core::profile;
 use hyper_shell_logic::dock::dock_model::{self, PlaceInput, Placement, Slots, ZoneInput};
 use hyper_shell_logic::geometry::Rect;
 use hypertk::anim::Easing;
@@ -45,7 +46,7 @@ use crate::core::now_ms;
 use crate::core::screen_profile::ScreenProfile;
 use crate::core::shell_state::{DockEntry, PlayedPointer, PointerPhase};
 use crate::dock::dock_button::{DockAction, DockButton};
-use crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH;
+use crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH;
 use crate::widgets::drop_outline::DropOutline;
 use crate::widgets::folder_icon::PreviewItem;
 use crate::widgets::press_tracker::PressTracker;
@@ -117,8 +118,12 @@ pub struct Dock {
     pub spacing: Memo<f64>,
     /// `slot`: `iconSize + spacing`.
     pub slot: Memo<f64>,
-    /// `padding`: `max(0, (dockThickness - iconSize) / 2)`.
+    /// `padding`: how far the icons stand from the dock's window-side edge across the strip: `lead + margin`
+    /// (`profile::dock_icon_offset`).
     pub padding: Memo<f64>,
+    /// The clear space after the icons on the screen-edge side (`profile::dock_icon_margin`); the running line sits in
+    /// it.
+    pub margin: Memo<f64>,
     /// `tablet`: `Inputs.tabletMode`.
     pub tablet: Memo<bool>,
     /// `buttons`: 0 in tablet mode, else 3 (all apps, the overview and home).
@@ -202,9 +207,23 @@ impl Dock {
         let spacing = cloned!(profile => Memo::new(move || profile.dock_spacing.get()));
         let slot =
             cloned!(icon_size, spacing => Memo::new(move || icon_size.get() + spacing.get()));
-        // Across the strip, the icons are centred; the line that marks an app with windows sits in what is left.
-        let padding = cloned!(profile, icon_size => Memo::new(move || {
-            ((profile.dock_thickness.get() - icon_size.get()) / 2.0).max(0.0)
+        // Across the strip the icons stand so that the space between them and the windows equals the space between them
+        // and the screen's edge, the frame's band included: the strip adds the band on its window side (the lead) and
+        // the icons are centred in what the lead leaves. While all apps carries the dock away from the edge the lead
+        // shrinks to nothing and the icons are centred in the strip. The line that marks an app with windows sits in
+        // the space left after the icon.
+        let lead = cloned!(profile, shell, screen_name => Memo::new(move || {
+            let progress = shell
+                .shell_state
+                .drawer_progress
+                .with(|progress| progress.get(&screen_name).copied().unwrap_or(0.0));
+            profile.dock_band.get() * (1.0 - progress.clamp(0.0, 1.0))
+        }));
+        let margin = cloned!(profile, icon_size, lead => Memo::new(move || {
+            profile::dock_icon_margin(profile.dock_thickness.get(), icon_size.get(), lead.get())
+        }));
+        let padding = cloned!(profile, icon_size, lead => Memo::new(move || {
+            profile::dock_icon_offset(profile.dock_thickness.get(), icon_size.get(), lead.get())
         }));
         // A convertible folded into a tablet: the dock shows its items only.
         let inputs = shell.inputs.clone();
@@ -281,6 +300,7 @@ impl Dock {
         let place_for = cloned!(vertical, profile, icon_size, spacing, buttons => Rc::new(move |count: i32| {
             dock_model::place(&PlaceInput {
                 vertical: vertical.get(),
+                lead: profile.dock_band.get(),
                 strip: profile.dock_rect.get(),
                 span: profile.work_area.get(),
                 icon_size: icon_size.get(),
@@ -439,9 +459,7 @@ impl Dock {
             button
                 .vertical
                 .bind(cloned!(vertical => move || vertical.get()));
-            button
-                .padding
-                .bind(cloned!(padding => move || padding.get()));
+            button.padding.bind(cloned!(margin => move || margin.get()));
             button
                 .pressed
                 .bind(cloned!(press_shown, pressed_key => move || {
@@ -589,7 +607,7 @@ impl Dock {
         // is lifted, nor for a pointer pressed on an item (it drags the item). A finger's or a pen's only: a mouse
         // drags items and clicks the buttons, it does not swipe.
         let pointer_on_item = Prop::new(false);
-        let touch_drag = TouchDragHandler::new(&item, &shell.services.hyprland);
+        let touch_drag = TouchDragHandler::new(&item, &shell.services.hyperwm);
         let drag = &touch_drag.drag;
         let (active, lifting) = (drag.active.clone(), touch_drag.lifting.clone());
         drag.enabled
@@ -618,6 +636,7 @@ impl Dock {
             spacing,
             slot,
             padding,
+            margin,
             tablet,
             buttons,
             apps,
@@ -718,11 +737,11 @@ impl Dock {
                     return;
                 };
                 let touch = matches!(point.device, DeviceClass::TouchScreen | DeviceClass::Stylus);
-                // HyperDE's Hyprland turns a finger resting half a second into a right click, cancelling the touch
-                // first: a slow drag or a lifted icon would end there. hl.dsp.cancel_long_press keeps this touch (the
-                // items' long press is the dock's own); a Hyprland without it gets no_op.
+                // HyperWM turns a finger resting half a second into a right click, cancelling the touch first: a
+                // slow drag or a lifted icon would end there. Its `cancellongpress` dispatcher keeps this touch (the
+                // items' long press is the dock's own).
                 if touch && let Some(shell) = dock.shell.upgrade() {
-                    shell.services.hyprland.dispatch(CANCEL_LONG_PRESS_DISPATCH);
+                    shell.services.hyperwm.dispatch(CANCEL_LONG_PRESS_DISPATCH);
                 }
                 let at = point.window_position;
                 dock.item_press(f64::from(at.x), f64::from(at.y), now_ms(), touch);
@@ -841,12 +860,13 @@ impl Dock {
     /// One delegate of the repeater: a `DockButton` in its slot.
     fn delegate(&self, shell: &Shell, delegate: &Delegate<DockEntry>) -> Item {
         let button = DockButton::new(shell, self.profile.clone());
-        let (layout, buttons, slot, vertical, padding, icon_size) = (
+        let (layout, buttons, slot, vertical, padding, margin, icon_size) = (
             &self.layout,
             &self.buttons,
             &self.slot,
             &self.vertical,
             &self.padding,
+            &self.margin,
             &self.icon_size,
         );
         let index = delegate.index.clone();
@@ -881,9 +901,7 @@ impl Dock {
         button
             .vertical
             .bind(cloned!(vertical => move || vertical.get()));
-        button
-            .padding
-            .bind(cloned!(padding => move || padding.get()));
+        button.padding.bind(cloned!(margin => move || margin.get()));
         button.app.bind(cloned!(data => move || Some(data.get())));
         let (press_shown, pressed_key) = (&self.tracker.press_shown, &self.pressed_key);
         button.pressed.bind(cloned!(press_shown, pressed_key, data => move || {
@@ -904,9 +922,6 @@ impl Dock {
                     && drag.target.with(|target| target.kind() == "dock")
                     && drag.accepting_item.with(|accepting| *accepting == id)
             }));
-        button
-            .hover_enabled
-            .bind(cloned!(drag_here => move || !drag_here.get()));
         let long_pressed = &self.tracker.long_pressed;
         button
             .tap_blocked
@@ -1444,6 +1459,71 @@ mod tests {
         );
     }
 
+    /// Moves the dock to where the frame puts it for `progress` of all apps.
+    fn place_dock(f: &Fixture, progress: f64) -> Rect {
+        let geometry = f.profile.drawer_geometry(progress);
+        f.dock.item.x.set(geometry.dock.x as f32);
+        f.dock.item.y.set(geometry.dock.y as f32);
+        f.dock.item.width.set(geometry.dock.width as f32);
+        f.dock.item.height.set(geometry.dock.height as f32);
+        f.shell
+            .shell_state
+            .drawer_progress
+            .set(std::collections::BTreeMap::from([(
+                SCREEN.to_owned(),
+                progress,
+            )]));
+        geometry.dock
+    }
+
+    #[test]
+    fn the_icons_have_the_same_space_on_both_sides() {
+        use hypertk::gvariant::Variant;
+        let f = fixture(POINTER);
+        // A 14-inch screen has a frame.
+        f.shell
+            .settings
+            .displays
+            .set(std::collections::BTreeMap::from([(
+                SCREEN.to_owned(),
+                std::collections::BTreeMap::from([("diagonal".to_owned(), Variant::Double(14.0))]),
+            )]));
+        let band = f.profile.dock_band.get();
+        assert!(band > 0.0, "the frame's band");
+        assert!(f.profile.dock_vertical.get());
+        let icon = f.profile.dock_icon_size.get();
+        let strip = place_dock(&f, 0.0);
+        let work = f.profile.work_area.get();
+        // The windows end where the strip starts: they never overlap the dock.
+        assert_eq!(work.x + work.width, strip.x);
+        // Landscape: the dock is on the right edge. Every button stands the same distance from the windows as from the
+        // screen's edge: the dock's margin and the frame's band.
+        let margin = (f.profile.layout.get().dock_thickness - icon) / 2.0;
+        for button in [&f.dock.all_apps, &f.dock.overview, &f.dock.home] {
+            let left = f64::from(f.dock.item.x.get() + button.item.x.get());
+            let to_windows = left - (work.x + work.width);
+            let to_edge = 1280.0 - (left + icon);
+            assert!(
+                (to_windows - to_edge).abs() < 1e-3,
+                "{to_windows} {to_edge}"
+            );
+            assert!((to_windows - (margin + band)).abs() < 1e-3);
+        }
+        // The strip is thicker than the dock's own by the band.
+        assert!((strip.width - (f.profile.layout.get().dock_thickness + band)).abs() < 1e-3);
+        // The running line sits in the space the icon leaves on the screen's edge side.
+        assert!((f.dock.margin.get() - margin).abs() < 1e-3);
+        // With all apps open the dock lies against the frame's opposite band and its icons are centred in the strip.
+        let open = place_dock(&f, 1.0);
+        let left = f64::from(f.dock.item.x.get() + f.dock.all_apps.item.x.get());
+        let space_before = left - open.x;
+        let space_after = open.x + open.width - (left + icon);
+        assert!(
+            (space_before - space_after).abs() < 1e-3,
+            "{space_before} {space_after}"
+        );
+    }
+
     #[test]
     fn tablet_mode_shows_the_items_only() {
         let f = fixture(TABLET);
@@ -1473,11 +1553,16 @@ mod tests {
         );
         assert_eq!(
             f.dock.padding.get(),
-            ((profile.dock_thickness.get() - profile.dock_icon_size.get()) / 2.0).max(0.0)
+            profile::dock_icon_offset(
+                profile.dock_thickness.get(),
+                profile.dock_icon_size.get(),
+                profile.dock_band.get()
+            )
         );
         assert_eq!(f.dock.layout.get(), dock_model::layout_slots(3, 2, -1, -1));
         let expected = dock_model::place(&PlaceInput {
             vertical: profile.dock_vertical.get(),
+            lead: profile.dock_band.get(),
             strip: profile.dock_rect.get(),
             span: profile.work_area.get(),
             icon_size: profile.dock_icon_size.get(),

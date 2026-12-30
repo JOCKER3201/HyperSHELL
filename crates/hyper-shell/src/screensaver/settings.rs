@@ -3,25 +3,24 @@
 //   effective_gamepad_activity)
 // See LICENSES/MIT-mpvbackground.txt.
 //
-// PORT: the settings are the keys of org.hyperde.shell.screensaver in dconf instead of config.ron's `screensaver`
-// section; the idle timeout (`idle_timeout_secs`) moved to the idle policy's `screensaver-ac` and
-// `screensaver-battery` (org.hyperde.shell.idle), which the policy gives the screensaver as one value
-// (docs/SHELL-P5.md, "Settings"). Every change applies at once.
+// PORT: the settings are the keys of hyper-shell.lua's `screensaver` section (the former schema
+// org.hyperde.shell.screensaver) instead of config.ron's `screensaver` section; the idle timeout (`idle_timeout_secs`)
+// moved to the idle policy's `idle.screensaver_ac` and `idle.screensaver_battery`, which the policy gives the
+// screensaver as one value (docs/SHELL-P5.md, "Settings"). Every change applies at once.
 //
 // Complete in the contract (props, defaults, values, the effective rules); owner: p5-screensaver.
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use hypertk::{App, Prop};
+use hypertk::Prop;
+use hypertk::settings::LuaSettings;
 
 use crate::idle::keys::KeySet;
 use crate::wallpaper::video::playback::{HdrMode, HdrSettings, ToneMapping};
 
-/// The schema's id.
-pub const SCHEMA_ID: &str = "org.hyperde.shell.screensaver";
-/// The schema's dconf path.
-pub const SCHEMA_PATH: &str = "/org/hyperde/shell/screensaver/";
+/// The section of hyper-shell.lua.
+pub const SECTION: &str = "screensaver";
 
 /// The screensaver section as one value (mpvbackground's `ScreensaverSettings` without the timeout).
 #[derive(Clone, Debug, PartialEq)]
@@ -80,47 +79,39 @@ pub struct ScreensaverSettings {
     pub manual_control: Prop<bool>,
     /// `hdr-mode`: a nick of [`HdrMode`].
     pub hdr_mode: Prop<String>,
-    /// `hdr-peak-nits`: 100 to 10000.
+    /// `hdr-peak-nits`: 100 to 10000 nits, or 0 (the default) for the output's peak.
     pub hdr_peak_nits: Prop<u32>,
     /// `tone-mapping`: a nick of [`ToneMapping`].
     pub tone_mapping: Prop<String>,
     /// `peak-detection`.
     pub peak_detection: Prop<bool>,
-    /// `mpvbackground-migrated`: mpvbackground's config.ron was migrated (once).
-    #[allow(
-        dead_code,
-        reason = "the schema's key as a prop; the migration reads and writes it through the dconf client before the \
-                  props are bound (docs/SHELL-P5.md section 6)"
-    )]
-    pub mpvbackground_migrated: Prop<bool>,
     keys: KeySet,
 }
 
 impl ScreensaverSettings {
-    /// Bound to dconf on the app's client (in memory without dconf).
-    pub fn open(app: &App) -> Rc<ScreensaverSettings> {
-        Rc::new(ScreensaverSettings::build(KeySet::open(app, SCHEMA_ID)))
+    /// Bound to the shell's settings source (`Settings::source`).
+    pub fn open(source: &LuaSettings) -> Rc<ScreensaverSettings> {
+        Rc::new(ScreensaverSettings::build(KeySet::bind(source, SECTION)))
     }
 
     /// Every key at its default, in memory.
     pub fn in_memory() -> Rc<ScreensaverSettings> {
-        Rc::new(ScreensaverSettings::build(KeySet::in_memory(SCHEMA_ID)))
+        Rc::new(ScreensaverSettings::build(KeySet::in_memory(SECTION)))
     }
 
-    /// The props of `keys` (fallbacks = the schema's defaults).
+    /// The props of `keys` (fallbacks = the built-in defaults).
     pub fn build(keys: KeySet) -> ScreensaverSettings {
         ScreensaverSettings {
             enabled: keys.prop("enabled", true),
             video: keys.prop("video", String::new()),
             outputs: keys.prop("outputs", Vec::new()),
-            wait_for_fullscreen: keys.prop("wait-for-fullscreen", true),
-            gamepad_activity: keys.prop("gamepad-activity", true),
-            manual_control: keys.prop("manual-control", false),
-            hdr_mode: keys.prop("hdr-mode", "passthrough".to_owned()),
-            hdr_peak_nits: keys.prop("hdr-peak-nits", 1000),
-            tone_mapping: keys.prop("tone-mapping", "auto".to_owned()),
-            peak_detection: keys.prop("peak-detection", true),
-            mpvbackground_migrated: keys.prop("mpvbackground-migrated", false),
+            wait_for_fullscreen: keys.prop("wait_for_fullscreen", true),
+            gamepad_activity: keys.prop("gamepad_activity", true),
+            manual_control: keys.prop("manual_control", false),
+            hdr_mode: keys.prop("hdr_mode", "passthrough".to_owned()),
+            hdr_peak_nits: keys.prop("hdr_peak_nits", 0),
+            tone_mapping: keys.prop("tone_mapping", "auto".to_owned()),
+            peak_detection: keys.prop("peak_detection", true),
             keys,
         }
     }
@@ -144,7 +135,7 @@ impl ScreensaverSettings {
         }
     }
 
-    /// Whether the props are bound to dconf.
+    /// Whether the props are bound to the settings source.
     pub fn is_bound(&self) -> bool {
         self.keys.is_bound()
     }
@@ -163,22 +154,18 @@ mod tests {
             ("video", settings.video.get().to_variant()),
             ("outputs", settings.outputs.get().to_variant()),
             (
-                "wait-for-fullscreen",
+                "wait_for_fullscreen",
                 settings.wait_for_fullscreen.get().to_variant(),
             ),
             (
-                "gamepad-activity",
+                "gamepad_activity",
                 settings.gamepad_activity.get().to_variant(),
             ),
-            ("manual-control", settings.manual_control.get().to_variant()),
-            ("hdr-mode", settings.hdr_mode.get().to_variant()),
-            ("hdr-peak-nits", settings.hdr_peak_nits.get().to_variant()),
-            ("tone-mapping", settings.tone_mapping.get().to_variant()),
-            ("peak-detection", settings.peak_detection.get().to_variant()),
-            (
-                "mpvbackground-migrated",
-                settings.mpvbackground_migrated.get().to_variant(),
-            ),
+            ("manual_control", settings.manual_control.get().to_variant()),
+            ("hdr_mode", settings.hdr_mode.get().to_variant()),
+            ("hdr_peak_nits", settings.hdr_peak_nits.get().to_variant()),
+            ("tone_mapping", settings.tone_mapping.get().to_variant()),
+            ("peak_detection", settings.peak_detection.get().to_variant()),
         ]
     }
 
@@ -187,21 +174,10 @@ mod tests {
     }
 
     #[test]
-    fn every_key_has_its_schema_default() {
-        let schema = crate::idle::keys::schema(SCHEMA_ID).expect("the screensaver schema");
-        assert_eq!(schema.path.as_deref(), Some(SCHEMA_PATH));
-        // A schema that does not exist leaves every prop at its fallback.
-        let fallbacks =
-            ScreensaverSettings::build(KeySet::in_memory("org.hyperde.shell.no-such-schema"));
-        let listed = values(&fallbacks);
-        let mut keys: Vec<&str> = listed.iter().map(|(name, _)| *name).collect();
-        let mut schema_keys: Vec<&str> = schema.keys.iter().map(|key| key.name.as_str()).collect();
-        keys.sort_unstable();
-        schema_keys.sort_unstable();
-        assert_eq!(keys, schema_keys, "every key has a prop");
-        for (name, fallback) in listed {
-            assert_eq!(schema.key(name).unwrap().default, fallback, "{name}");
-        }
+    fn every_key_has_its_built_in_default() {
+        // A section that does not exist leaves every prop at its fallback.
+        let fallbacks = ScreensaverSettings::build(KeySet::in_memory("no_such_section"));
+        crate::idle::keys::assert_section_defaults(SECTION, &values(&fallbacks));
         assert_eq!(
             values(&ScreensaverSettings::in_memory()),
             values(&fallbacks)

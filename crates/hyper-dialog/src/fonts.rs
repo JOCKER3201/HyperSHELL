@@ -29,7 +29,7 @@ pub fn data_dir() -> Option<PathBuf> {
     let override_dir = std::env::var_os(DATA_DIR_VARIABLE)
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
-    // `current_exe` reads `/proc/self/exe`: the real file, so a `hyprland-dialog` link finds the installed program's
+    // `current_exe` reads `/proc/self/exe`: the real file, so a `hyperwm-dialog` link finds the installed program's
     // directory.
     let exe = std::env::current_exe().ok();
     data_dir_with(override_dir.as_deref(), exe.as_deref())

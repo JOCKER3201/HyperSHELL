@@ -57,6 +57,7 @@ use crate::core::keyboard_state::{KeyboardMode, KeyboardTarget};
 use crate::core::now_ms;
 use crate::ipc::js_json;
 use crate::keyboard::at_spi_bridge::AtSpiBridge;
+use crate::keyboard::embedded_gesture;
 use crate::keyboard::key_action::KeyAction;
 use crate::keyboard::keyboard_window::{KeyboardView, KeyboardWindow};
 use crate::keyboard::runtime_bridge::RuntimeBridge;
@@ -303,6 +304,7 @@ impl Keyboard {
             let handler = keyboard.register_ipc(server);
             *keyboard.ipc_handler.borrow_mut() = Some(handler);
         }
+        embedded_gesture::register(&keyboard);
         Ok(keyboard)
     }
 
@@ -663,7 +665,12 @@ impl Keyboard {
         let mut subscriptions = Vec::new();
         subscriptions.push(bridge.activated.connect(cloned!(weak => move |()| {
             if let Some(keyboard) = weak.upgrade() && keyboard.im.get_untracked().is_some() {
-                keyboard.im_screen.set(keyboard.shell.shell_state.focused_screen());
+                // Embedded, the compositor says which output the field is on; otherwise it is the focused one.
+                let field_screen = keyboard.im.get_untracked().map(|bridge| bridge.screen.get_untracked());
+                keyboard.im_screen.set(match field_screen {
+                    Some(screen) if !screen.is_empty() => screen,
+                    _ => keyboard.shell.shell_state.focused_screen(),
+                });
                 keyboard.im_session.set(keyboard.im_session.get_untracked() + 1);
                 keyboard.hidden_by_user.set(false);
             }

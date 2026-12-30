@@ -59,7 +59,7 @@ fn presses(client: &TextClient, count: usize, what: &str) -> Vec<(u32, u32, u32)
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_desktop_keyboard_types_text_shortcuts_and_modified_keys_into_a_client() {
     let _shell = start_shell("Keyboard");
     let client = TextClient::open("hyper-shell-test-desktop-keys", 0, PURPOSE_NORMAL, "");

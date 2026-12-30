@@ -20,9 +20,6 @@ use serde_json::Value;
 
 use crate::common;
 
-/// The rig instance of these tests.
-pub const INSTANCE: &str = "p5-screensaver";
-
 /// Polls `condition` every 50 ms until it holds or `timeout` passes.
 pub fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + timeout;
@@ -59,38 +56,43 @@ pub fn quiet_idle(screensaver_secs: u32) -> Vec<(String, Variant)> {
     keys
 }
 
-/// The shell with `modules` and an empty gamepad tree; `keys` (paths under /org/hyperde/shell/) written right after
-/// the start (every change applies at once).
+/// The shell with `modules` and an empty gamepad tree; `keys` (the former dconf paths under /org/hyperde/shell/, which
+/// name the keys of hyper-shell.lua) written into the test's settings files before the start, so that the shell
+/// starts with them (a later [`write`] applies through the shell's watcher).
 pub fn start(modules: &str, keys: &[(String, Variant)]) -> common::RunningShell {
     let dir = common::test_dir("rig-screensaver");
+    write_in(&dir, keys);
     let gamepads = dir.join("gamepads");
     std::fs::create_dir_all(gamepads.join("sys")).expect("the empty gamepad tree");
     std::fs::create_dir_all(gamepads.join("dev")).expect("the empty gamepad tree");
     let gamepads = gamepads.display().to_string();
-    let shell = common::start_shell_in(
+    common::start_shell_in(
         &dir,
         &[
             ("HYPER_SHELL_MODULES", modules),
             ("HYPER_SHELL_GAMEPAD_ROOT", &gamepads),
         ],
         Duration::from_secs(30),
-    );
-    write(&shell, keys);
-    shell
+    )
 }
 
-/// Writes keys (paths under /org/hyperde/shell/) of the shell's database.
+/// Writes keys (the former dconf paths under /org/hyperde/shell/) of the running shell's settings files.
 pub fn write(shell: &common::RunningShell, keys: &[(String, Variant)]) {
-    if keys.is_empty() {
-        return;
-    }
-    let client = common::dconf_client(&shell.dir);
-    for (key, value) in keys {
-        client
-            .write(&format!("/org/hyperde/shell/{key}"), Some(value.clone()))
-            .unwrap_or_else(|error| panic!("writing {key}: {error}"));
-    }
-    client.sync().expect("the writes reach the database");
+    write_in(&shell.dir, keys);
+}
+
+/// Writes keys (the former dconf paths under /org/hyperde/shell/) of the settings files of the test's directory.
+pub fn write_in(dir: &std::path::Path, keys: &[(String, Variant)]) {
+    let ids: Vec<String> = keys
+        .iter()
+        .map(|(key, _)| format!("/org/hyperde/shell/{key}"))
+        .collect();
+    let keys: Vec<(&str, Variant)> = ids
+        .iter()
+        .zip(keys)
+        .map(|(id, (_, value))| (id.as_str(), value.clone()))
+        .collect();
+    common::set_shell_settings(dir, &keys);
 }
 
 /// `hyper-shell ipc screensaver FUNCTION`: its answer (trimmed).
@@ -145,7 +147,7 @@ pub fn first_monitor() -> (String, f64, f64) {
 /// with it), and the seat's pointer goes away with it: it waits 400 ms first and stays `hold_ms` after the last move.
 pub fn pointer_moves(moves: usize, distance: f64, hold_ms: u32) -> Child {
     let (name, width, height) = first_monitor();
-    let mut command = Command::new(common::hypertk_program(
+    let mut command = crate::common::rig_command(common::hypertk_program(
         "hypertk-pointer",
         "HYPERTK_POINTER",
     ));

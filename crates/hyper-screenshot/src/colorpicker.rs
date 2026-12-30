@@ -3,14 +3,14 @@
 //   core/cmd/dms/commands_colorpicker.go (runColorPick, copyToClipboard)
 // See LICENSES/MIT-DankMaterialShell.txt.
 //
-// PORT: the frozen frames are hypertk-svc-wayland screenshots (no cursor); PQ outputs are recognised from
-// OutputColors; each output's overlay is a `canvas::CanvasWindow`; the cursor is a crosshair (HyperTK has no hidden
-// cursor shape); no keyboard-shortcuts-inhibit.
+// PORT: the frozen frames are hypertk-svc-wayland screenshots (no cursor), used as they are: HyperWM delivers 8-bit
+// sRGB for every output (an HDR output is tonemapped, 203 cd/m² to sRGB white), so DMS's PQ conversion of a PQ
+// output's frame (`ConvertPQ2020ToSRGB`) has no counterpart; each output's overlay is a `canvas::CanvasWindow`; the
+// cursor is a crosshair (HyperTK has no hidden cursor shape); no keyboard-shortcuts-inhibit.
 //
 // Owner: app-screenshot.
 
 pub mod color;
-pub mod pq;
 pub mod surface;
 
 use std::cell::{Cell, RefCell};
@@ -19,8 +19,9 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
+use hypertk::image::Pixmap;
 use hypertk::input::{Button, CursorShape, DeviceClass, InputEvent, KeyState, MotionAction};
-use hypertk_svc_wayland::{NamedPrimaries, NamedTransfer, SelectionData, TransferFunction};
+use hypertk_svc_wayland::SelectionData;
 
 use crate::canvas::CanvasWindow;
 use crate::cli::ColorPickArgs;
@@ -182,17 +183,11 @@ fn check_done(surfaces: &[PickerSurface], active: Option<usize>) -> Option<Optio
         .map(|index| surfaces[index].state.pick_color())
 }
 
-/// Whether a description is PQ with BT.2020 primaries (`outputPQEncoding`), and its reference white.
-fn pq_reference(session: &Session, output: &crate::session::OutputInfo) -> Option<f64> {
-    let description = session.description(output)?;
-    let pq = description.named_primaries == Some(NamedPrimaries::Bt2020)
-        && description.transfer_function == Some(TransferFunction::Named(NamedTransfer::St2084Pq));
-    pq.then(|| {
-        description
-            .luminances
-            .map(|l| l.reference)
-            .unwrap_or(pq::DEFAULT_REFERENCE_LUMINANCE)
-    })
+/// The picker state of one output's frozen frame. The frame is shown and picked from as it is: it is already sRGB
+/// on every output, an HDR one included (HyperWM tonemaps it), so no conversion applies (audit finding
+/// capture-shell-colorpicker-double-pq: a PQ-to-sRGB conversion on top turned code 128 into 181).
+fn frozen_state(frame: Pixmap, width: i32, height: i32, args: &ColorPickArgs) -> SurfaceState {
+    SurfaceState::new(frame, width, height, args.format, args.lowercase)
 }
 
 /// `Picker.Run`: the lock, the frozen frames, the windows, until a pick (`Some`) or a cancel (`None`).
@@ -205,23 +200,14 @@ pub fn pick(args: &ColorPickArgs) -> Result<Option<Color>, String> {
     let session = Session::open()?;
     let mut surfaces = Vec::new();
     for output in session.outputs() {
-        let mut frame = match session.screenshot(&output, None, false) {
+        let frame = match session.screenshot(&output, None, false) {
             Ok(frame) => frame,
             Err(error) => {
                 log::warn!("{error}");
                 continue;
             }
         };
-        if let Some(reference) = pq_reference(&session, &output) {
-            pq::pq2020_to_srgb(&mut frame, reference);
-        }
-        let state = SurfaceState::new(
-            frame,
-            output.width,
-            output.height,
-            args.format,
-            args.lowercase,
-        );
+        let state = frozen_state(frame, output.width, output.height, args);
         let window = CanvasWindow::new(&session.app, &output.screen, NAMESPACE, &state.canvas)
             .map_err(|error| format!("create surfaces: output {}: {error}", output.name))?;
         window.set_cursor(CursorShape::Crosshair);
@@ -314,8 +300,6 @@ pub fn terminal_line(color: Color, text: &str, raw: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hypertk::image::Pixmap;
-
     use super::*;
     use crate::cli::ColorFormat;
 
@@ -343,6 +327,36 @@ mod tests {
             done: RefCell::new(None),
             waker: RefCell::new(None),
         }
+    }
+
+    // An HDR output's frame is sRGB already (HyperWM tonemaps the capture), so nothing converts it: code 128 stays
+    // #808080, and codes that a PQ conversion would clip (191 and up) stay as they are.
+    #[test]
+    fn frames_are_picked_as_delivered() {
+        let args = ColorPickArgs::default();
+        for code in [32u8, 64, 128, 191, 255] {
+            let frame = Pixmap {
+                width: 4,
+                height: 4,
+                data: [code, code, code, 255].repeat(16),
+            };
+            let state = frozen_state(frame.clone(), 4, 4, &args);
+            assert_eq!(state.frame, frame);
+            let picked = state.pick_color().expect("a frame");
+            assert_eq!((picked.r, picked.g, picked.b), (code, code, code));
+        }
+        let state = frozen_state(
+            Pixmap {
+                width: 4,
+                height: 4,
+                data: [128, 128, 128, 255].repeat(16),
+            },
+            4,
+            4,
+            &args,
+        );
+        let picked = state.pick_color().expect("a frame");
+        assert_eq!(picked.to_hex(false), "#808080");
     }
 
     #[test]

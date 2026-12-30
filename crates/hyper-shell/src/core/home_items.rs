@@ -25,6 +25,7 @@ use serde_json::Value;
 use crate::core::settings::Settings;
 use crate::core::shell_state::ShellState;
 use crate::services::desktop_entries::{AppEntry, DesktopEntries};
+use crate::services::toplevels::{Toplevel, Toplevels};
 
 /// The apps and folders placed on the desktop, in the dock and in all apps (Launcher3's model): one model for every
 /// screen, kept in `Settings::home_items`. Read it through `model` and the views; change it only through the methods
@@ -41,6 +42,11 @@ pub struct HomeItems {
     pub changed: Signal<()>,
     /// `launched`: `Settings.appsLaunched` as launch times.
     pub launched: Memo<Times>,
+    /// An app's program was started (its desktop entry's id): [`LaunchFeedback`] pulses its icon until it has a
+    /// window. Not emitted for windows brought back from the background or for a start that failed.
+    ///
+    /// [`LaunchFeedback`]: crate::core::launch_feedback::LaunchFeedback
+    pub launch_started: Signal<String>,
     /// `store.model`.
     store: Prop<Rc<Model>>,
     /// `store.written`: the JSON of the model last written to or read from the settings.
@@ -52,7 +58,22 @@ pub struct HomeItems {
     settings: Rc<Settings>,
     shell_state: Rc<ShellState>,
     desktop_entries: Rc<DesktopEntries>,
+    /// The windows an app started again brings back from the background ([`HomeItems::launch`]).
+    toplevels: Rc<Toplevels>,
     _subscriptions: RefCell<Vec<Subscription>>,
+}
+
+/// The desktop-entry key with which an app asks for a new window on every start instead of its background windows
+/// coming back (HyperWM's docs/BACKGROUND.md section 3.2): `X-HyperDE-StartAgain=new`, as a terminal would set it.
+const START_AGAIN_KEY: &str = "X-HyperDE-StartAgain";
+
+/// Whether `entry` asks for a new window on every start ([`START_AGAIN_KEY`]).
+fn starts_again_new(entry: &AppEntry) -> bool {
+    entry
+        .entry()
+        .raw
+        .get(START_AGAIN_KEY)
+        .is_some_and(|value| value.trim() == "new")
 }
 
 /// The warning of a change refused before the settings are read.
@@ -82,6 +103,7 @@ impl HomeItems {
         settings: &Rc<Settings>,
         shell_state: &Rc<ShellState>,
         desktop_entries: &Rc<DesktopEntries>,
+        toplevels: &Rc<Toplevels>,
     ) -> Rc<HomeItems> {
         let store = Prop::new(Rc::new(items::empty()));
         let ready = {
@@ -107,6 +129,7 @@ impl HomeItems {
             ready,
             model,
             changed: Signal::new(),
+            launch_started: Signal::new(),
             launched,
             store,
             written: RefCell::new(String::new()),
@@ -115,6 +138,7 @@ impl HomeItems {
             settings: settings.clone(),
             shell_state: shell_state.clone(),
             desktop_entries: desktop_entries.clone(),
+            toplevels: toplevels.clone(),
             _subscriptions: RefCell::new(Vec::new()),
         });
         let mut subscriptions = Vec::new();
@@ -253,17 +277,62 @@ impl HomeItems {
         }
     }
 
-    /// `launch(entry, action)`: home ends on the focused screen, the entry (or its action) starts (a failure is
-    /// logged), the launch is recorded.
-    pub fn launch(&self, entry: &AppEntry, action: Option<&str>) {
-        // An app started from the shell comes over the desktop: home ends on the screen it was started from (the
-        // focused one), also when the app only raises a window it already has.
-        self.shell_state
-            .leave_home(&self.shell_state.focused_screen());
-        if let Err(error) = self.desktop_entries.launch(entry, action) {
-            log::warn!("{}: {error}", entry.id());
+    /// `launch(entry, action)`: the app started again (the dock, all apps, the desktop, a folder). Home ends on
+    /// `screen`, the screen it was started from ("": the focused one). When the app has windows in HyperWM's
+    /// background, they come back (an activation brings a background window back) instead of a second copy starting
+    /// (HyperWM's docs/BACKGROUND.md section 3.2); otherwise the entry (or its action) starts (a failure is logged).
+    /// An action, and an entry that asks for a new window on every start ([`START_AGAIN_KEY`]), always start. The
+    /// launch is recorded.
+    pub fn launch(&self, entry: &AppEntry, action: Option<&str>, screen: &str) {
+        if action.is_none() && !starts_again_new(entry) {
+            let background = self.background_windows(entry);
+            if !background.is_empty() {
+                self.leave_home_on(screen);
+                // In the compositor's order, so that the last one has the focus.
+                for window in &background {
+                    window.activate();
+                }
+                self.record_launch(entry.id());
+                return;
+            }
+        }
+        self.launch_new(entry, action, screen);
+    }
+
+    /// The app (or its action) started as a new copy whatever it has in the background: the dock's "New window" and
+    /// a desktop entry's actions. Home ends on `screen` ("": the focused one); the launch is recorded.
+    pub fn launch_new(&self, entry: &AppEntry, action: Option<&str>, screen: &str) {
+        self.leave_home_on(screen);
+        match self.desktop_entries.launch(entry, action) {
+            Ok(()) => self.launch_started.emit(entry.id().to_owned()),
+            Err(error) => log::warn!("{}: {error}", entry.id()),
         }
         self.record_launch(entry.id());
+    }
+
+    /// An app started from the shell comes over the desktop: home ends on the screen it was started from, also when
+    /// the app only raises a window it already has. The caller names it: the compositor's focused output may not have
+    /// followed the pointer to the dock, the drawer or the desktop that was clicked.
+    fn leave_home_on(&self, screen: &str) {
+        let screen = if screen.is_empty() {
+            self.shell_state.focused_screen()
+        } else {
+            screen.to_owned()
+        };
+        self.shell_state.leave_home(&screen);
+    }
+
+    /// The windows of `entry`'s app that are in HyperWM's background, matched by the key an app is known by
+    /// ([`HomeItems::key_of`]: the desktop entry, or the class of an Xwayland window).
+    fn background_windows(&self, entry: &AppEntry) -> Vec<Toplevel> {
+        let key = entry.id().to_lowercase();
+        hypertk::untracked(|| self.toplevels.toplevels.get())
+            .into_iter()
+            .filter(|window| {
+                window.background.get_untracked()
+                    && self.key_of(&window.app_id.get_untracked()) == key
+            })
+            .collect()
     }
 
     /// `recordLaunch(appId)`.
@@ -539,6 +608,83 @@ mod tests {
     use crate::context::{HeadlessOptions, Shell, ShellContext};
     use crate::services::desktop_entries::entry_from;
 
+    #[test]
+    fn starting_an_app_again_brings_its_background_windows_back() {
+        use crate::services::toplevels::Toplevel;
+        let shell = ShellContext::headless(HeadlessOptions {
+            settings_ready: true,
+            screen_names: vec!["A".into()],
+            ..HeadlessOptions::default()
+        });
+        shell.services.desktop_entries.set_entries(vec![
+            entry_from(
+                "org.example.Editor.desktop",
+                "[Desktop Entry]\nType=Application\nName=Editor\nExec=true\nActions=new;\n\n\
+                 [Desktop Action new]\nName=New document\nExec=true\n",
+            ),
+            entry_from(
+                "org.example.Terminal.desktop",
+                "[Desktop Entry]\nType=Application\nName=Terminal\nExec=true\nX-HyperDE-StartAgain=new\n",
+            ),
+        ]);
+        let counted = |count: &Rc<Cell<u32>>| {
+            let count = count.clone();
+            move || count.set(count.get() + 1)
+        };
+        let (editor_activated, terminal_activated) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let editor_window = Toplevel::new(
+            1,
+            "org.example.Editor",
+            "Editor",
+            false,
+            vec![],
+            counted(&editor_activated),
+        );
+        let terminal_window = Toplevel::new(
+            2,
+            "org.example.Terminal",
+            "Terminal",
+            false,
+            vec![],
+            counted(&terminal_activated),
+        );
+        editor_window.background.set(true);
+        terminal_window.background.set(true);
+        shell
+            .services
+            .toplevels
+            .toplevels
+            .set(vec![editor_window.clone(), terminal_window]);
+        let home = &shell.home_items;
+        let editor = home
+            .entry_of("org.example.Editor")
+            .expect("the editor's entry");
+        // Started again, the app's background window comes back (an activation) instead of a second copy.
+        home.launch(&editor, None, "A");
+        assert_eq!(editor_activated.get(), 1);
+        assert!(
+            shell
+                .settings
+                .apps_launched
+                .get()
+                .contains_key("org.example.Editor")
+        );
+        // Asking for a new window, and a desktop action, always start one.
+        home.launch_new(&editor, None, "A");
+        home.launch(&editor, Some("new"), "A");
+        assert_eq!(editor_activated.get(), 1);
+        // An app that asks for a new window on every start (a terminal) starts one.
+        let terminal = home
+            .entry_of("org.example.Terminal")
+            .expect("the terminal's entry");
+        home.launch(&terminal, None, "A");
+        assert_eq!(terminal_activated.get(), 0);
+        // Without windows in the background the app starts.
+        editor_window.background.set(false);
+        home.launch(&editor, None, "A");
+        assert_eq!(editor_activated.get(), 1);
+    }
+
     fn shell(ready: bool) -> Shell {
         let shell = ShellContext::headless(HeadlessOptions {
             settings_ready: ready,
@@ -739,137 +885,27 @@ mod tests {
         );
     }
 
-    /// A private bus without a dconf service: every dconf write is rejected (`ServiceUnknown`) after the client
-    /// showed it for a moment, as in a session without the dconf writer.
-    struct BusWithoutDconf {
-        address: String,
-        bus: std::process::Child,
-        _runtime: hypertk::core::testing::ShortTempDir,
-    }
-
-    impl BusWithoutDconf {
-        fn start(dir: &std::path::Path) -> Option<BusWithoutDconf> {
-            use std::io::BufRead;
-            let dbus_daemon = crate::core::settings::testing::which("dbus-daemon")?;
-            let runtime =
-                hypertk::core::testing::ShortTempDir::new("hsnodc").expect("a runtime directory");
-            let config = dir.join("session.conf");
-            std::fs::write(
-                &config,
-                format!(
-                    "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \
-                     \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n<busconfig>\n  \
-                     <type>session</type>\n  <listen>unix:path={}</listen>\n  <auth>EXTERNAL</auth>\n  \
-                     <policy context=\"default\">\n    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n    \
-                     <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n</busconfig>\n",
-                    runtime.path().join("bus").display()
-                ),
-            )
-            .expect("the bus configuration");
-            let mut bus = std::process::Command::new(dbus_daemon)
-                .arg(format!("--config-file={}", config.display()))
-                .args(["--nofork", "--print-address=1"])
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::inherit())
-                .spawn()
-                .expect("dbus-daemon starts");
-            let mut line = String::new();
-            std::io::BufReader::new(bus.stdout.take().expect("the bus's stdout"))
-                .read_line(&mut line)
-                .expect("the bus's address");
-            Some(BusWithoutDconf {
-                address: line.trim().to_owned(),
-                bus,
-                _runtime: runtime,
-            })
-        }
-    }
-
-    impl Drop for BusWithoutDconf {
-        fn drop(&mut self) {
-            let _ = self.bus.kill();
-            let _ = self.bus.wait();
-        }
-    }
-
     #[test]
     fn settings_that_cannot_be_written_take_the_pins_into_the_dock_once() {
-        use std::cell::RefCell;
         use std::time::{Duration, Instant};
 
-        use hypertk::core::{EventLoop, Interest};
-        use hypertk::dconf::{Bus, Change, Client, ClientOptions, DconfPaths, Profile};
-        use hypertk::reactive::Subscription;
+        use hypertk::core::EventLoop;
 
-        use crate::core::settings::testing::TestDir;
-        use crate::core::settings::{SCHEMA_PATH, Settings, Watcher};
+        use crate::core::settings::Settings;
+        use crate::core::settings::testing::LuaFixture;
 
-        let dir = TestDir::new("home-items-unwritable");
-        let Some(bus) = BusWithoutDconf::start(dir.path()) else {
-            println!("skipped: dbus-daemon is not installed");
-            return;
-        };
-        let client = Rc::new(
-            Client::new(ClientOptions {
-                profile: Some(Profile::default_profile()),
-                paths: Some(DconfPaths {
-                    config_home: dir.path().join("config"),
-                    runtime_dir: dir.path().join("runtime"),
-                    sysconf_dir: dir.path().join("etc"),
-                    data_dirs: vec![dir.path().join("share")],
-                }),
-                bus: Bus::Address(bus.address.clone()),
-            })
-            .expect("a dconf client"),
-        );
+        // A regular file where the state directory should be: every write of a state key fails, as in a session whose
+        // state directory cannot be written.
+        let fixture = LuaFixture::new("home-items-unwritable");
+        std::fs::write(fixture.state_dir(), "not a directory").unwrap();
         let event_loop = EventLoop::new().unwrap();
-        // The changes reach the settings as App::watch_dconf passes them: every change of the client, the failed
-        // writes' too.
-        type Handler = Rc<dyn Fn(&Change)>;
-        let handlers: Rc<RefCell<Vec<Handler>>> = Rc::default();
-        let _registration = {
-            let (dispatcher, handlers) = (client.clone(), handlers.clone());
-            event_loop
-                .add_fd(client.fd(), Interest::READABLE, move |_| {
-                    let changes = dispatcher.dispatch();
-                    let handlers = handlers.borrow().clone();
-                    hypertk::batch(|| {
-                        for change in &changes {
-                            for handler in &handlers {
-                                handler(change);
-                            }
-                        }
-                    });
-                })
-                .unwrap()
-        };
-        let watcher: Watcher = {
-            let (client, handlers) = (client.clone(), handlers.clone());
-            Rc::new(move |dir: &str, handler: Rc<dyn Fn(&Change)>| {
-                client.watch(dir);
-                handlers.borrow_mut().push(handler);
-                let client = client.clone();
-                let dir = dir.to_owned();
-                Subscription::new(move || client.unwatch(&dir))
-            })
-        };
-        let dconf = Rc::new(
-            hypertk::dconf::Settings::new(
-                client.clone(),
-                Settings::schema().unwrap(),
-                Some(SCHEMA_PATH),
-            )
-            .unwrap(),
-        );
-        let settings = Settings::bind(dconf, watcher).unwrap();
+        let settings = Settings::bind(&fixture.attached_source(&event_loop)).unwrap();
         let headless = shell(true);
         let home = crate::core::home_items::HomeItems::new(
             &settings,
             &headless.shell_state,
             &headless.services.desktop_entries,
+            &headless.services.toplevels,
         );
         let changes = Rc::new(Cell::new(0));
         let _counter = {
@@ -911,9 +947,8 @@ mod tests {
                 .unwrap();
         }
         // Settings.qml keeps what it could not write in memory: the pins went into the dock once and stay there.
-        // Were every failed write put back (as hypertk's Setting does when the client reports it), DockDefaults
-        // would decide again and HomeItems migrate again, endlessly: about 11 000 changes of the model in these 3 s,
-        // and the dock ended empty.
+        // Were every failed write put back, DockDefaults would decide again and HomeItems migrate again, endlessly
+        // (about 11 000 changes of the model in 3 s with dconf), and the dock ended empty.
         assert!(
             changes.get() <= 2,
             "the dock's model changed {} times in 3 s",
@@ -922,7 +957,6 @@ mod tests {
         assert_eq!(dock_apps_of(&home), ["org.mozilla.firefox"]);
         drop(home);
         drop(settings);
-        drop(bus);
     }
 
     fn dock_apps_of(home: &crate::core::home_items::HomeItems) -> Vec<String> {

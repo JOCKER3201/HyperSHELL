@@ -37,7 +37,7 @@ const DESK: Inputs = Inputs {
 /// The pop-ups' namespace.
 const NAMESPACE: &str = "hyper-shell:notifications";
 
-/// A monitor as `hyprctl monitors -j` reports it.
+/// A monitor as `hyperctl monitors -j` reports it.
 #[derive(Clone, Debug)]
 struct Monitor {
     name: String,
@@ -119,7 +119,7 @@ impl Card {
             height,
             &bands,
             dock_edge,
-            layout.dock_thickness,
+            profile::dock_strip_thickness(layout.dock_thickness, frame),
             Some(0.0),
         );
         let dp = |value: f64| profile::snap(value * metrics.px_per_dp, metrics.scale);
@@ -217,7 +217,8 @@ fn notify_command(args: &[&str]) -> Command {
         .args(args)
         .env_clear()
         .envs(
-            std::env::vars_os()
+            crate::common::passed_env()
+                .into_iter()
                 .filter(|(name, _)| name == "DBUS_SESSION_BUS_ADDRESS" || name == "PATH"),
         )
         .stdin(Stdio::null());
@@ -244,7 +245,7 @@ fn start(modules: &str) -> common::RunningShell {
 
 /// `NameHasOwner("org.freedesktop.Notifications")` on the rig's session bus.
 fn server_owns_its_name() -> bool {
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus");
+    let address = crate::common::rig_bus();
     let output = Command::new("dbus-send")
         .arg(format!("--bus={address}"))
         .args([
@@ -295,7 +296,7 @@ fn pointer_program() -> PathBuf {
 /// The pointer rests on a point of the monitor, then clicks it.
 fn hover_and_click(monitor: &Monitor, (x, y): (f64, f64)) {
     let (width, height) = monitor.logical();
-    let status = Command::new(pointer_program())
+    let status = crate::common::rig_command(pointer_program())
         .args(["--output", &monitor.name, "--extent"])
         .args([width.round().to_string(), height.round().to_string()])
         .args([
@@ -322,7 +323,7 @@ fn fixture(name: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_notification_pops_up_on_the_focused_output_for_five_seconds() {
     let shell = start("Notifications");
     let monitor = focused();
@@ -405,14 +406,14 @@ fn a_notification_pops_up_on_the_focused_output_for_five_seconds() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_critical_notification_stays_until_dismissed() {
     let shell = start("Notifications");
     let monitor = focused();
     // The server's signal for the sender: NotificationClosed with reason 2 (dismissed by the user).
     let mut monitor_bus = Command::new("dbus-monitor")
         .arg("--address")
-        .arg(std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus"))
+        .arg(crate::common::rig_bus())
         .arg("type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed'")
         .env_clear()
         .envs(std::env::vars_os().filter(|(name, _)| name == "PATH"))
@@ -482,7 +483,7 @@ fn a_critical_notification_stays_until_dismissed() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn an_action_of_the_pop_up_is_invoked() {
     let shell = start("Notifications");
     let monitor = focused();
@@ -550,7 +551,7 @@ fn an_action_of_the_pop_up_is_invoked() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn icons_pictures_replacement_and_urgency() {
     let shell = start("Notifications");
     let monitor = focused();
@@ -621,7 +622,7 @@ fn icons_pictures_replacement_and_urgency() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn do_not_disturb_and_the_shade_keep_the_pop_ups_away() {
     let shell = start("Notifications,Shade");
     let monitor = focused();
@@ -668,7 +669,7 @@ fn do_not_disturb_and_the_shade_keep_the_pop_ups_away() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_pop_up_waits_while_the_pointer_rests_on_it() {
     let shell = start("Notifications");
     let monitor = focused();
@@ -686,7 +687,7 @@ fn a_pop_up_waits_while_the_pointer_rests_on_it() {
     let card = Card::of(&monitor);
     let (width, height) = monitor.logical();
     let middle = (card.x + card.width / 2.0, card.y + card.dp(36.0));
-    let mut pointer = Command::new(pointer_program())
+    let mut pointer = crate::common::rig_command(pointer_program())
         .args(["--output", &monitor.name, "--extent"])
         .args([width.round().to_string(), height.round().to_string()])
         .args([
@@ -705,7 +706,7 @@ fn a_pop_up_waits_while_the_pointer_rests_on_it() {
         ])
         .args(["wait", "500"])
         .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| {
+        .envs(crate::common::passed_env().into_iter().filter(|(name, _)| {
             name == "WAYLAND_DISPLAY" || name == "XDG_RUNTIME_DIR" || name == "PATH"
         }))
         .stdin(Stdio::null())

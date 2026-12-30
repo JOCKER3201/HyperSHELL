@@ -129,7 +129,7 @@ mod tests {
     use hypertk::testing::HeadlessWindow;
 
     use super::*;
-    use crate::core::night_light::testing::{answer_hyprland, details_args, headless_with_effects};
+    use crate::core::night_light::testing::{answer_hyperwm, details_args, headless_with_effects};
     use crate::shade::tiles::color_correction_tile;
 
     #[test]
@@ -195,7 +195,7 @@ mod tests {
             details.rows[2].item.accessible().name.get(),
             "Tritanomaly, Blue-yellow"
         );
-        answer_hyprland(&shell);
+        answer_hyperwm(&shell);
         // The tile's switch turns it off: nothing checked.
         tile.activate();
         assert_eq!(details.chosen.get(), "");

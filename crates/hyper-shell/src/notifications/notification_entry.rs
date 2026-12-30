@@ -23,6 +23,7 @@ use hypertk::image::ImageSource;
 use hypertk::{Memo, Prop, Signal};
 
 use crate::context::Shell;
+use crate::core::gnome_settings::{self, AppPolicy, GnomeSettings};
 use crate::notifications::notification_store::clock;
 use crate::services::desktop_entries::AppEntry;
 use crate::services::notifications::{NotificationAction, NotificationImage, NotificationSource};
@@ -347,6 +348,19 @@ impl NotificationEntry {
                 }
             })
             .detach();
+    }
+
+    /// The id GNOME's per-application notification settings are kept under for this notification's application (the
+    /// desktop entry it resolves to, else its `desktop-entry` hint); `None` when no application is known.
+    pub fn settings_id(&self) -> Option<String> {
+        let app = self.app.get_untracked();
+        gnome_settings::settings_id(app.as_ref().map(AppEntry::id), &self.desktop_entry)
+    }
+
+    /// GNOME's settings for this notification's application, tracked: the policy the pop-ups, the lock screen and the
+    /// store follow (`core::gnome_settings`).
+    pub fn policy(&self, gnome: &GnomeSettings) -> AppPolicy {
+        gnome.app_policy(self.settings_id().as_deref())
     }
 
     /// As `notificationModel.js` takes it.

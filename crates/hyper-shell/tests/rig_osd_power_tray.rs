@@ -1,12 +1,12 @@
-// hyper-shell, no QML counterpart: rig tests of the OSD, the power menu and the panel's tray (docs/SHELL.md section 34):
-// a volume change on the test's own private PipeWire and a brightness change of a fixture backlight tree each map
+// hyper-shell, no QML counterpart: rig tests of the OSD, the power menu and the panel's tray (docs/SHELL.md section
+// 34): a volume change on the test's own private PipeWire and a brightness change of a fixture backlight tree each map
 // `hyper-shell:osd` on the focused output where `osdModel.placement` puts it, gone after 3 s; `ipc shell power` maps
 // `hyper-shell:power-menu` over the focused output with the keyboard (Escape closes it), a click on Lock with the dry
 // run closes it and logs, Power off tapped twice reaches the fake logind; a fake StatusNotifierItem on the rig's bus
 // shows its icon in the panel.
 //
 // Expected geometry comes from hyper-shell-logic (`density`, `profile`, `osd_model`, `power_menu_model`: the verified
-// port of the QML's JS) with the outputs as `hyprctl monitors -j` reports them and their reserved areas; volumes from
+// port of the QML's JS) with the outputs as `hyperctl monitors -j` reports them and their reserved areas; volumes from
 // `pw-dump` of the same daemon and hypertk-pipewire's cubic rule; never from the code under test.
 //
 // Owner: p2-osd-power-tray-dialogs.
@@ -34,7 +34,7 @@ const DESK: Inputs = Inputs {
     tablet_mode: false,
 };
 
-/// A monitor's dp and work area as ScreenProfile.qml computes them (the work area: what Hyprland reserves for the
+/// A monitor's dp and work area as ScreenProfile.qml computes them (the work area: what HyperWM reserves for the
 /// frame and the dock, ±1 px for its rounding).
 struct Place {
     px_per_dp: f64,
@@ -137,7 +137,7 @@ fn assert_osd_shows_and_goes(monitor: &Monitor) {
     );
 }
 
-/// The monitor's position in the layout (hyprctl's `x`, `y`).
+/// The monitor's position in the layout (hyperctl's `x`, `y`).
 fn monitor_origin(name: &str) -> (i32, i32) {
     common::monitors()
         .into_iter()
@@ -164,7 +164,7 @@ fn cubic_volume(daemon: &Daemon, node: &str) -> f64 {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_volume_change_shows_the_osd() {
     let dir = common::test_dir("osd-pipewire");
     let Some(daemon) = Daemon::start(&dir.join("config")) else {
@@ -221,7 +221,7 @@ fn a_volume_change_shows_the_osd() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_brightness_change_shows_the_osd() {
     let dir = common::test_dir("osd-backlight");
     let device = dir.join("backlight").join("rig_backlight");
@@ -307,7 +307,7 @@ fn menu_layers(output: &str) -> Vec<common::LayerInfo> {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_power_menu_opens_runs_and_closes() {
     let logind = fake_services::logind();
     {
@@ -423,7 +423,7 @@ fn the_power_menu_opens_runs_and_closes() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_tray_item_shows_in_the_panel() {
     let shell = common::start_shell(
         &[("HYPER_SHELL_INPUT", INPUT), ("HYPER_SHELL_MODULES", "Osd")],

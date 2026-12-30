@@ -16,8 +16,17 @@ form, keep the other owners' files compiling, and report it under
 `contract_issues`. `docs/SHELL.md` section 3 (conventions) and HyperTK's
 `docs/API.md` section 2 apply.
 
+**Fleet 5 (the shell runs only inside HyperWM).** The seams of section 4 have one backend each, the embedded one
+(docs/SHELL-P7.md sections 7.4 to 7.6): the video seam is `wallpaper/video/embedded.rs` (frames handed to the
+wallpaper window as an external image), the idle seams are the compositor's idle timeouts and output power. The client
+backends described below (`WaylandIdleSource`, `IpcDisplayPower`, `backend::client` on a subsurface) are the original
+contract and are removed. The screensaver's video plays through the same backend: a screensaver player request
+(`Role::Screensaver`) hands its frames to the screensaver's own window with `set_external_image`
+(docs/SHELL-P7.md section 7.4). Whether the frames show depends on HyperWM's `set_external_image` (a pending HyperWM fix,
+docs/SHELL-P7.md section 12.1).
+
 Contents: 1 Scope, 2 Ownership, 3 Conventions, 4 Seams, 5 Settings,
-6 Migration, 7 Video seam, 8 The video wallpaper, 9 The screensaver, 10 The
+6 No migration, 7 Video seam, 8 The video wallpaper, 9 The screensaver, 10 The
 idle policy, 11 IPC, 12 Dev hooks, 13 Requests to the shared files, 14 HyperDE,
 15 Logging, 16 Tests, 17 Done.
 
@@ -50,13 +59,13 @@ module list, `src/idle/mod.rs`'s module list, this document.
 | owner | files |
 |---|---|
 | `p5-wallpaper-video` | `src/wallpaper/video/{mod,playback,backend,notice,settings,fullscreen}.rs` (and private submodules); `tests/rig_wallpaper_video.rs`, `tests/wallpaper_video_support/` |
-| `p5-screensaver` | `src/screensaver/{mod,activity,dismissal,status,settings,window,migration}.rs`; `tests/rig_screensaver.rs`, `tests/screensaver_support/` |
+| `p5-screensaver` | `src/screensaver/{mod,activity,dismissal,status,settings,window}.rs`; `tests/rig_screensaver.rs`, `tests/screensaver_support/` |
 | `idle-policy` | `src/idle/{mod,policy,source,settings,keys,system,screensaver_service,dim,gamepads}.rs`; `tests/rig_idle.rs`, `tests/idle_support/` |
 | `shell-core` | the requests of section 13 in its files |
 
 **Complete in the stubs** (their owner keeps and tests them): `idle/keys.rs`
-(the child-schema binder), the three settings files (props, fallbacks equal
-to the schema's defaults, `values()`, the effective rules), the enums of
+(the section binder), the three settings files (props, fallbacks equal
+to the catalogue's defaults, `values()`, the effective rules), the enums of
 `playback.rs` with their nicks, `notice.rs`'s constants and `position`,
 `fullscreen::fullscreen_on`, `dismissal::{Request::from_function,
 may_be_the_toggle_keybind, key_press_dismisses}`, the pure helpers of
@@ -102,13 +111,14 @@ it lands; write them against this contract anyway.
 ## 4. Seams
 
 Everything that touches the compositor sits behind an interface without
-Wayland types, so the embedded backend (PORT-MAP P7) adds only its side:
+Wayland types; the embedded backend (PORT-MAP P7) is the only one now. The
+"client backend" column is the original contract's and is removed:
 
-| seam | file | client backend | P7 |
+| seam | file | client backend (removed) | embedded backend |
 |---|---|---|---|
 | `IdleSource` → `IdleWatch` (idle after a timeout without input; with or without inhibitors) | `idle/source.rs` | `WaylandIdleSource`: hypertk-svc-wayland `IdleNotifier::new(&app.connection(), &app.globals(), seat)`, `watch(timeout, honor_inhibitors)`, its `subscribe` into the watch's prop | the compositor's idle tracker |
-| `DisplayPower` (all outputs on/off) | `idle/source.rs` | `HyprlandDisplayPower`: `HyprlandState::dispatch(DPMS_OFF_DISPATCH / DPMS_ON_DISPATCH)` = `hl.dsp.dpms({ action = "disable" })` / `"enable"` (Hyprland 0.57.2 `hlDpms`, `parseToggleStr`); not available outside Hyprland | the compositor's output power |
-| `FullscreenOutputs` (outputs showing a real fullscreen window) | `wallpaper/video/fullscreen.rs` | the Hyprland adapter's `monitor_places` and `clients` (R3) | the compositor's windows |
+| `DisplayPower` (all outputs on/off) | `idle/source.rs` | `IpcDisplayPower`: `HyperwmState::dispatch(DPMS_OFF_DISPATCH / DPMS_ON_DISPATCH)` = HyperWM's classic `dpms off` / `dpms on`; not available outside HyperWM | the compositor's output power |
+| `FullscreenOutputs` (outputs showing a real fullscreen window) | `wallpaper/video/fullscreen.rs` | the HyperWM adapter's `monitor_places` and `clients` (R3) | the compositor's windows |
 | `VideoBackend` → `VideoPlayer` (probe, player with an item, pause) | `wallpaper/video/playback.rs` | hypertk-video (`backend.rs`, section 7) | frames into the compositor's scene |
 | `LockLink` (lock request, locked) | `idle/mod.rs` | `ShellState::lock_requested` / `ShellState::locked` (P4's Lock module answers and binds them) | unchanged |
 
@@ -118,17 +128,17 @@ wallpaper window (section 8), so it needs no surface of its own.
 
 ## 5. Settings
 
-Three child schemas of `org.hyperde.shell` in
-`data/org.hyperde.shell.gschema.xml` (R1 gives the XML), bound with
-`idle::keys::KeySet` (complete): `open(app, id)` binds on the app's dconf at
-the schema's own path, `in_memory(id)` keeps the defaults, `prop(key,
-fallback)` (the fallback is used only when the schema lacks the key; the
-settings' tests assert fallback = schema default for every key). Every change
-applies at once.
+Three sections of `hyper-shell.lua`, `screensaver`, `wallpaper_video` and `idle` (the shell's own keys, formerly the
+three child schemas of `org.hyperde.shell`; they are the tables of hyper-shell-logic's catalogue, docs/SHELL.md section
+11, and the former key names with dashes become underscores: `dim-ac` is `idle.dim_ac`), bound with `idle::keys::KeySet`
+(complete): `bind(source, section)` binds the section's keys on the shell's settings source (`Settings::source`),
+`in_memory(section)` keeps the built-in defaults, `prop(key, fallback)` (the fallback is used only when the catalogue lacks
+the key; the settings' tests assert fallback = catalogue default for every key). Every change applies at once, whoever
+writes it (the settings application, an editor).
 
-**`org.hyperde.shell.screensaver`** at `/org/hyperde/shell/screensaver/`
-(mpvbackground's `screensaver` section; `idle_timeout_secs` moved to the idle
-schema):
+**`screensaver`** (formerly `org.hyperde.shell.screensaver` at `/org/hyperde/shell/screensaver/`;
+mpvbackground's `screensaver` section; `idle_timeout_secs` moved to the idle
+section; the key names below are the former dashed ones, the Lua keys use underscores):
 
 | key | type | default | mpvbackground |
 |---|---|---|---|
@@ -139,16 +149,15 @@ schema):
 | `gamepad-activity` | `b` | `true` | `gamepad_activity` (manual control only) |
 | `manual-control` | `b` | `false` | `manual_control` |
 | `hdr-mode` | enum `HdrMode` | `'passthrough'` | `hdr.mode` |
-| `hdr-peak-nits` | `u` 100–10000 | `1000` | `hdr.peak_nits` |
+| `hdr-peak-nits` | `u` 0–10000 | `0` | `hdr.peak_nits` (0: the output's peak, below) |
 | `tone-mapping` | enum `ToneMapping` | `'auto'` | `hdr.tone_mapping` |
 | `peak-detection` | `b` | `true` | `hdr.peak_detection` |
-| `mpvbackground-migrated` | `b` | `false` | (marker, section 6) |
 
-**`org.hyperde.shell.wallpaper-video`** at `/org/hyperde/shell/wallpaper-video/`:
+**`wallpaper_video`** (formerly `org.hyperde.shell.wallpaper-video`):
 `enabled` `b` `false`; `video` `s` `''`; `outputs` `as` `[]` (all);
 `hdr-mode`, `hdr-peak-nits`, `tone-mapping`, `peak-detection` as above.
 
-**`org.hyperde.shell.idle`** at `/org/hyperde/shell/idle/` (seconds without
+**`idle`** (formerly `org.hyperde.shell.idle`; seconds without
 input, 0 = off):
 
 | key | type | AC default | battery default |
@@ -166,37 +175,31 @@ input, 0 = off):
 | `fade-seconds` (fade to black before lock and displays off; DMS's grace periods) | `u` 0–60 | `5` | |
 | `lock-before-suspend` | `b` | `true` | |
 
-Enums: `org.hyperde.shell.HdrMode` (`passthrough` 0, `tonemap` 1);
-`org.hyperde.shell.ToneMapping` (`auto` 0, `spline` 1, `bt.2390` 2,
-`bt.2446a` 3, `st2094-40` 4, `st2094-10` 5, `hable` 6, `mobius` 7,
-`reinhard` 8, `clip` 9 — mpv's names, mpvbackground's `mpv_name`);
-`org.hyperde.shell.SuspendAction` (`suspend` 0, `hibernate` 1,
-`suspend-then-hibernate` 2, `hybrid-sleep` 3 — logind's methods).
+Choices (the keys are strings of the catalogue, the nicks the values): `hdr_mode` (`passthrough`, `tonemap`);
+`tone_mapping` (`auto`, `spline`, `bt.2390`, `bt.2446a`, `st2094-40`, `st2094-10`, `hable`, `mobius`, `reinhard`,
+`clip` — mpv's names, mpvbackground's `mpv_name`); `suspend_action_*` (`suspend`, `hibernate`,
+`suspend-then-hibernate`, `hybrid-sleep` — logind's methods). Ranges: `hdr_peak_nits` 0–10000 (0: the output's peak),
+`dim_level` 0.1–0.9, `fade_seconds` 0–60.
 
 hyper-settings writes these keys (its contract reads this section); the
-shell never writes them except the migration and the marker.
+shell never writes them.
 
-## 6. Migration
+## 6. No migration
 
-`screensaver::migration::migrate(client, lookup)`, called once by
-`Screensaver::new` before binding its settings (only with dconf): unless
-`MARKER` is true, the first existing file of `locations` —
-`$MPVBACKGROUND_CONFIG_DIR/config.ron`, `<config home>/hyperde/mpvbackground/config.ron`,
-`<config home>/mpvbackground/config.ron` — is parsed as mpvbackground's
-`Config::parse` does (sections, or an old file whose top level is the
-screensaver's; `implicit_some`; unknown fields ignored, missing at defaults)
-and mapped: `screensaver.{enabled, outputs, video, wait_for_fullscreen,
-gamepad_activity, manual_control, hdr.*}` and `wallpaper.{enabled, outputs,
-video, hdr.*}` to their keys (enum variants → nicks: `Passthrough` →
-`passthrough`, `St2094_40` → `st2094-40`, ...; `None`/`""` → `''`);
-`idle_timeout_secs` to both `screensaver-ac` and `screensaver-battery`. Values
-equal to the key's default are not written; keys and marker go in one change
-set. Needs the `ron` crate (0.12, cached; R6). Log lines in section 15.
+There is no migration. The keys of section 5 live only in `hyper-shell.lua` (and the shell's state file); neither the
+former dconf keys nor the configuration file of the program the screensaver and the video wallpaper were ported from is
+read, detected or imported. A value kept there before is set again in `hyper-shell.lua`, by hand or in the settings
+application (docs/SHELL.md section 11; `../hyperwm/docs/CONFIG.md` sections 1, 2 and 12 for the files, the layers and
+their priority). The `ron` crate that the import needed (R6) is no longer used.
 
 ## 7. Video seam
 
-`playback.rs` holds the seam and mpvbackground's video rules; `backend.rs`
-the client backend.
+`playback.rs` holds the seam and mpvbackground's video rules; `backend.rs` held the client backend (removed in fleet
+5: the one backend is `wallpaper/video/embedded.rs`, docs/SHELL-P7.md section 7.4, which makes its `VideoContext` on the
+compositor's device, polls `SharedOutput::take_frame` and hands each frame to the wallpaper window with
+`set_external_image`; when the host has no device or answers `Unsupported`, it logs once and the still wallpaper shows).
+The bullets below describe the client backend as it was built and stay as the record of the video rules it applied
+(hypertk-video's probe, `Player`, HDR modes and notices), which the embedded backend uses the same way.
 
 - `VideoBackend::probe(path, done)`: container, codec, HDR, and whether
   this device decodes it in hardware, bounded by `PROBE_TIMEOUT` (5 s), one
@@ -221,10 +224,15 @@ the client backend.
   the video is HDR, `hdr.mode` is passthrough, the compositor offers
   `wp_color_manager_v1` with `set_luminances` and the screen's output reports
   PQ; then the frames are tagged PQ/BT.2020 with luminances `(min 0.005,
-  max peak_nits, reference 203)` cd/m²; else SDR (gamma 2.2, BT.709),
-  tone-mapped with `tone_mapping`, `peak_nits` and `peak_detection` for HDR
-  content. `color_management()` is `status`'s `color_management`;
-  `output_is_pq(screen)` is mpvbackground's `is_pq` of the screen's output
+  max = the frame's peak, reference 203)` cd/m² and the stream's mastering
+  display, MaxCLL and MaxFALL (limited to that peak; docs/SHELL-P7.md
+  section 7.4); else SDR (gamma 2.2, BT.709), tone-mapped with
+  `tone_mapping`, `peak_nits` and `peak_detection` for HDR content. The
+  target peak `peak_nits` is the user's when set (100 to 10000); 0, the
+  default, follows the output: the maximum luminance of its HDR colour
+  description (1000 while unknown), where mpvbackground had a fixed 1000.
+  A screen's switch between SDR and HDR remakes its wallpaper player.
+  `color_management()` is `status`'s `color_management`; `output_is_pq(screen)` is mpvbackground's `is_pq` of the screen's output
   (its colour description names ST 2084; false while unknown).
   `wants_hdr_path(hdr, video_hdr, color_management, output_is_pq)` is
   mpvbackground's, with `VideoProbe::plays_hdr()` (the probe said HDR and the
@@ -334,7 +342,8 @@ sections 7 and 8:
   serde_json has `preserve_order` (hyper-shell-logic needs it), so `json!`
   keeps the order given.
 - Without a backend an existing file's probe is `Done(Failed("no video
-  backend"))` (the content is the video; surfaces show black).
+  backend"))` (the content is the video; surfaces show black). The screensaver has no backend inside HyperWM yet
+  and shows black (docs/SHELL-P7.md section 12.2).
 - `backend::client` returns one backend per process (a thread-local weak
   handle): the wallpaper and the screensaver share one `VideoContext`, one
   `WaylandOutputs` and one probe queue, whose turns pass on at an answer or at
@@ -351,8 +360,8 @@ sections 7 and 8:
   `hold_probes` keeps probes unanswered, `player_error` fails `player`,
   `set_probe`, `made_for`, and `test_dir` (unit tests have no
   `CARGO_TARGET_TMPDIR`: their files go under `<target>/tmp/hyper-shell/`).
-- Rig tests (`tests/rig_wallpaper_video.rs`) write the wallpaper's keys once the
-  shell runs (the test's dconf writer starts with it; settings apply at once)
+- Rig tests (`tests/rig_wallpaper_video.rs`) write the wallpaper's keys into the rig's `hyper-shell.lua` once the
+  shell runs (the shell follows the file; settings apply at once)
   and use testsrc2 at 24 frames per second (30 frames loop in 1.25 s, so two
   screenshots 1 s apart differ); the picture check compares five points around
   the centre (the rig's cursor sits at the very centre, on an edge between two
@@ -586,7 +595,7 @@ policy only requests the lock and waits for `locked`; P4 handles
   follows. A key press, pointer press or button press on a fade's overlay is `input`.
 - The headless tests shorten the settings' second with a test-only `IdlePolicy::set_time_unit` (1 ms), so the
   timeouts of 50 to 200 ms are the settings' values; the wake watch is one such second.
-- `rig_idle.rs` writes its settings right after the start (the test's dconf writer runs with the shell); every change
+- `rig_idle.rs` writes its settings right after the start (into the rig's `hyper-shell.lua`, which the shell follows); every change
   applies at once and re-arms the stages, so the effect is the same as writing them before.
 - Review (review-p5) changed three rows, each with regression tests: `StageIdle(Lock)` locks at once while a fade to
   displays-off runs or its black is held with the displays off (it was ignored there, so with `fade-seconds` > 0 and a
@@ -616,7 +625,6 @@ Targets register when their modules start, after `shell` and `frame`:
 | variable | read by | effect |
 |---|---|---|
 | `HYPER_SHELL_GAMEPAD_ROOT` (new) | `idle/gamepads.rs` through `DevHooks::gamepad_root` (R2) | a directory with `sys/` and `dev/` standing in for `/sys` and `/dev` (rig tests: an empty one) |
-| `MPVBACKGROUND_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME` | `screensaver/migration.rs` | where config.ron is migrated from |
 | `XDG_SESSION_ID` (`DevHooks::session_id`, P4's) | `idle/system.rs` through `IdleSystem::connect`'s `session` | logind's session for `SetIdleHint` |
 | `DBUS_SYSTEM_BUS_ADDRESS` | `Bus::system()` | the rig's private bus stands in for the system bus (tests/common already sets it) |
 
@@ -625,47 +633,11 @@ Targets register when their modules start, after `shell` and `frame`:
 For `shell-core` (R5: next-frame-dock), to apply as written; independent of
 each other except R2 before R4 and R5, and the orders given in R4 and R5.
 
-**R1. `data/org.hyperde.shell.gschema.xml`** — before `<schema
-id="org.hyperde.shell">`:
-
-```xml
-  <!-- mpvbackground's HDR modes and mpv's tone-mapping curves (docs/SHELL-P5.md). -->
-  <enum id="org.hyperde.shell.HdrMode">
-    <value nick="passthrough" value="0"/>
-    <value nick="tonemap" value="1"/>
-  </enum>
-  <enum id="org.hyperde.shell.ToneMapping">
-    <value nick="auto" value="0"/>
-    <value nick="spline" value="1"/>
-    <value nick="bt.2390" value="2"/>
-    <value nick="bt.2446a" value="3"/>
-    <value nick="st2094-40" value="4"/>
-    <value nick="st2094-10" value="5"/>
-    <value nick="hable" value="6"/>
-    <value nick="mobius" value="7"/>
-    <value nick="reinhard" value="8"/>
-    <value nick="clip" value="9"/>
-  </enum>
-  <!-- logind's sleep methods. -->
-  <enum id="org.hyperde.shell.SuspendAction">
-    <value nick="suspend" value="0"/>
-    <value nick="hibernate" value="1"/>
-    <value nick="suspend-then-hibernate" value="2"/>
-    <value nick="hybrid-sleep" value="3"/>
-  </enum>
-```
-
-inside `org.hyperde.shell`, after its last key:
-`<child name="screensaver" schema="org.hyperde.shell.screensaver"/>`,
-`<child name="wallpaper-video" schema="org.hyperde.shell.wallpaper-video"/>`,
-`<child name="idle" schema="org.hyperde.shell.idle"/>`; after it, the three
-schemas with every key of section 5 (type, default as GVariant text — `''`,
-`[]`, `true`, `300`, `0.6`, `'passthrough'` —, a `<summary>`, a
-`<range min max>` for `hdr-peak-nits` 100–10000, `dim-level` 0.1–0.9,
-`fade-seconds` 0–60, enum keys with `enum="org.hyperde.shell.HdrMode"` etc.).
-The header comment adds: "The child schemas screensaver, wallpaper-video and
-idle are mpvbackground's settings and the idle policy's (docs/SHELL-P5.md)."
-`glib-compile-schemas --strict` must accept the file.
+**R1. The shell's catalogue** (done; it was the shell's GSettings schema file, which is removed): hyper-shell-logic's
+`catalogue/shell.rs` has the three tables of section 5 with every key (type, default, a summary, the ranges and the
+choices of section 5, `idle.*`, `screensaver.*`, `wallpaper_video.*`), the choices as strings (`hdr_mode`, `tone_mapping`,
+`suspend_action_*`). A test compares them with the settings'
+fallbacks (`context/catalogue_tests.rs`).
 
 **R2. `src/context.rs`** — three lazy singletons and a dev hook:
 
@@ -700,14 +672,14 @@ read in `from_lookup` like the other paths (empty = unset). The singletons are
 dropped with the context after the modules closed; `ShellRoot::close` runs
 the modules' `close` first.
 
-**R3. `src/services/hyprland.rs`** — what the fullscreen rule needs, as
-**props on `HyprlandState`, not new struct fields**: tests owned by other
+**R3. `src/services/hyperwm.rs`** — what the fullscreen rule needs, as
+**props on `HyperwmState`, not new struct fields**: tests owned by other
 builders (`recents/recents/tests.rs`, `recents/recents_window/tests.rs`) build
 `ClientInfo` and `MonitorPlace` without `..Default::default()`, so a new field
 would break them (the review of the contracts changed this request from fields
-to props, as NEXT-PORT.md's R2 already does). Hyprland 0.57.2 gives special
+to props, as NEXT-PORT.md's R2 already does). HyperWM's IPC gives special
 workspaces no `id` (`WorkspaceRef::id` is `None`, `address` is
-`"special:NAME"`: hypertk-svc-hyprland's `tests/fixtures/monitors.json` and
+`"special:NAME"`: hypertk-svc-hyperwm's `tests/fixtures/monitors.json` and
 `clients.json`), so workspaces are matched by their addressable names, never by
 ids. Two new types and two props, filled wherever `clients` and
 `monitor_places` are (`apply_change`), `Prop::new(BTreeMap::new())` in
@@ -720,7 +692,7 @@ ids. Two new types and two props, filled wherever `clients` and
 pub struct ClientState {
     /// `mapped`.
     pub mapped: bool,
-    /// Hyprland's internal fullscreen mode (`fullscreen`: 0 none, 1 maximized, 2 fullscreen, 3 both).
+    /// HyperWM's internal fullscreen mode (`fullscreen`: 0 none, 1 maximized, 2 fullscreen, 3 both).
     pub fullscreen_mode: u8,
     /// `workspace.address` ("" for none; `"special:NAME"` for a special workspace).
     pub workspace: String,
@@ -737,7 +709,7 @@ pub struct MonitorState {
     pub special_workspace: String,
 }
 
-// HyprlandState:
+// HyperwmState:
 /// Per window address (`ClientInfo::address`), the fields of [`ClientState`].
 pub client_states: Prop<BTreeMap<String, ClientState>>,
 /// Per monitor name, the fields of [`MonitorState`].
@@ -749,9 +721,9 @@ pub monitor_states: Prop<BTreeMap<String, MonitorState>>,
 `Monitors` and `FocusedMonitor` → `monitor_states` from `monitor.disabled`,
 `monitor.active_workspace.address`, `monitor.special_workspace.address`.)
 Existing fields and their meaning stay. A test reads both props from
-hypertk-svc-hyprland's fixtures as the existing
+hypertk-svc-hyperwm's fixtures as the existing
 `workspaces_clients_and_monitor_places_as_the_overview_reads_them` does.
-`FullscreenOutputs::from_hyprland` maps `monitor_places` + `monitor_states`
+`FullscreenOutputs::from_hyperwm` maps `monitor_places` + `monitor_states`
 and `clients` + `client_states` to `MonitorShown`/`ClientShown` (a client
 without an entry is not mapped; a monitor without one shows no workspace).
 NEXT-PORT.md's R2 (`fullscreen_modes`, `active_workspace_names`) is applied
@@ -771,7 +743,7 @@ context, only once `IdleModule::new`, `ScreensaverModule::new`,
 `IdlePolicy::new`, `Screensaver::new` and `VideoWallpaper::new` hold no
 `todo!()` (shell-core checks with `grep` and retries; the P5 owners implement
 those constructors first, headless path included). Before that, every rig test
-and `cargo xtask shell start rust` that loads all modules would panic.
+and `cargo xtask shell start` that loads all modules would panic.
 
 **R5. `src/wallpaper/wallpaper.rs`** (next-frame-dock, its owner in this
 fleet: NEXT-PORT.md section 4.2 lists this request) — applied only once R2
@@ -808,8 +780,8 @@ DankMaterialShell.txt)."
 
 **R8. `docs/SHELL.md` and `docs/PORT-MAP.md`** — SHELL.md section 7 names
 P5's modules and points here; PORT-MAP section 5's last paragraph says the
-P5 schemas are decided in SHELL-P5.md section 5 (three child schemas, the
-idle one added).
+P5 settings are decided in SHELL-P5.md section 5 (three sections, the
+idle one added; now keys of the shell's catalogue).
 
 Nothing else: `main.rs` already declares `idle` and `screensaver`; the
 modules make their own windows; the targets register themselves.
@@ -821,8 +793,8 @@ session's default services are `hyper-shell`, `mpvbackground-daemon`
 (restart delay 1 s) and the accessibility bus. mpvbackground is the only idle
 daemon: it measures idle with ext-idle-notify for its screensaver, plays the
 background wallpaper with the layer rule `mpvbackground-wallpaper-on-top`
-(order -1), and `SUPER + O` runs `mpvbackground --toggle` (Hyprland's
-`defaults.lua`). `config.example.toml` shows a commented `swayidle -w`
+(order -1), and `SUPER + O` runs `mpvbackground --toggle` (HyperDE's
+compositor defaults of the time). `config.example.toml` shows a commented `swayidle -w`
 service; nothing turns displays off, locks on idle or suspends. Locking from
 outside goes through `loginctl lock-session`, which the shell answers
 (`LogindLock`). DMS sessions use DMS's own IdleService.
@@ -835,14 +807,14 @@ maintainer; packaging, nothing in this repository):
    lists no mpvbackground, swayidle or hypridle service: a second idle daemon
    would lock or blank on its own (the shell then leaves the
    org.freedesktop.ScreenSaver name to it and logs so).
-2. In `finish.lua`'s hyper-shell block: `hl.unbind("SUPER + O")` and
-   `hl.bind("SUPER + O", hl.dsp.exec_cmd("hyper-shell ipc screensaver
-   toggle"), { description = "Toggle the screensaver" })`; layer rules
-   `^hyper-shell:screensaver$` order -2 and `^hyper-shell:idle-fade$` order
-   -3 (above the keyboard's -1: Hyprland draws a lower order on top).
-3. Settings move by themselves: the shell migrates config.ron once
-   (section 6; HyperDE's `$XDG_CONFIG_HOME/hyperde/mpvbackground/` is one of
-   the places it looks).
+2. In HyperDE's packaged defaults for HyperWM, for hyper-shell sessions (the mode overlay
+   `<datadir>/HyperDE/defaults/hyperde/hyperwm.lua`): a `binds` entry with `keys` `SUPER + O`, `dispatcher` `exec`,
+   `arg` `hyper-shell ipc screensaver toggle` and `description` `Toggle the screensaver`, in place of mpvbackground's;
+   `layer_rules` entries for `^hyper-shell:screensaver$` with `order` -2 and `^hyper-shell:idle-fade$` with `order` -3
+   (above the keyboard's -1: the compositor draws a lower order on top).
+3. Settings do not move: there is no migration (section 6). The
+   screensaver's and the video wallpaper's settings are set again in
+   `hyper-shell.lua` (section 5), by hand or in the settings application.
 4. Packages: the hyper-shell package (Rust) needs no new dependency
    (hypertk-video is linked in; Vulkan Video comes with the GPU driver);
    the mpvbackground package stays for DMS sessions.
@@ -853,9 +825,8 @@ Info unless noted, with these texts: `screensaver: shown ({reason})`,
 `screensaver: hidden ({reason})`, `screensaver: idle, but a fullscreen window
 is shown on a covered screen: waiting for it to close`, `screensaver: the
 fullscreen window is gone: counting the idle time again`, `screensaver: {n}
-request refused: the screensaver is turned off in the settings`,
-`screensaver: migrated {n} keys from {path}`, `screensaver: mpvbackground's
-settings were not migrated: {error}` (warn); `video {path}: {codec}{, HDR}`,
+request refused: the screensaver is turned off in the settings`;
+`video {path}: {codec}{, HDR}`,
 `video {path} cannot be played: {reason}; the {role} shows a notice` (warn),
 `cannot probe video {path}: {reason}; playing it anyway` (warn), `no {role}
 video is set; the {role} shows a notice`, `wallpaper video: paused on
@@ -881,8 +852,8 @@ Unit and headless tests are `#[cfg(test)]` modules in the owners' files (the
 crate is a binary); counts in the results come from the "test result:" lines.
 
 **p5-wallpaper-video**:
-- settings: `every_key_has_its_schema_default` (fallback = schema default,
-  all three schemas once R1 is in; until then the test is written and fails),
+- settings: `every_key_has_its_built_in_default` (fallback = the catalogue's built-in default,
+  all three sections),
   `values_follow_the_keys`, `empty_output_list_covers_everything`
   (mpvbackground's values: DP-3, HDMI-A-1).
 - playback: mpvbackground's `video.rs` tests ported to `content_of` and
@@ -906,8 +877,8 @@ crate is a binary); counts in the results come from the "test result:" lines.
   mode 3 counts, hidden, unmapped, other monitor, special workspace shown and
   not shown, disabled monitor, a client and a monitor both without a workspace
   (`""`) do not match; `fullscreen_on` with empty and named outputs;
-  `from_hyprland` on a headless adapter with `client_states`/`monitor_states`
-  set from hypertk-svc-hyprland's `clients.json`/`monitors.json` fixtures
+  `from_hyperwm` on a headless adapter with `client_states`/`monitor_states`
+  set from hypertk-svc-hyperwm's `clients.json`/`monitors.json` fixtures
   (expected outputs read from the fixtures' JSON in the test).
 - mod: `wallpapers_go_to_the_selected_outputs_while_on`,
   `reload_remakes_wallpapers_only_when_their_section_changed`,
@@ -928,16 +899,9 @@ crate is a binary); counts in the results come from the "test result:" lines.
   be_the_toggle_keybind`, `modifier_presses_on_the_overlay_do_not_dismiss`
   (Shift_L, Super_L, Control_R vs `a`, Escape), `requests_that_would_show_the_
   screensaver_are_refused_while_it_is_off`, `Request::from_function`.
-- settings: schema defaults, `automatic_mode_ignores_the_manual_choices`.
+- settings: catalogue defaults, `automatic_mode_ignores_the_manual_choices`.
 - status: `status_value` member names and order with mpvbackground's sample
   values.
-- migration: mpvbackground's config tests as inputs: sections, an old file
-  without sections, implicit Some, unknown fields, missing fields; `map` →
-  keys (default values left out, `idle_timeout_secs` to both screensaver
-  keys, `St2094_40` → `st2094-40`); `locations` order and empty variables;
-  `migrate` against a private dconf (hypertk-dconf's service on a private
-  bus, as `core/settings.rs`'s tests do): keys and marker written once, a
-  broken file leaves no marker.
 - headless timeline with `FakeIdleSource` (short timeouts: 50 ms for the
   screensaver), the fake video backend and in-memory settings: shown after
   the timeout, hidden by fake input and not back before a whole timeout;
@@ -951,9 +915,9 @@ crate is a binary); counts in the results come from the "test result:" lines.
   scroll, motion within and beyond the slop.
 
 **idle-policy**:
-- keys: in-memory defaults, a missing schema falls back (logged), bound props
-  follow a private dconf and keep a failed write.
-- settings: schema defaults equal the fallbacks; `timeouts(on_battery)`;
+- keys: in-memory defaults, a key the catalogue lacks falls back (logged), bound props
+  follow the files (a `LuaFixture`) and keep a failed write.
+- settings: catalogue defaults equal the fallbacks; `timeouts(on_battery)`;
   `SuspendAction` nicks and `to_logind`.
 - policy: every row of section 10's table, `armed` for each gate/lock/
   timeout combination, `state_name`.
@@ -993,7 +957,7 @@ crate is a binary); counts in the results come from the "test result:" lines.
 `--instance p5-wallpaper-video`, `p5-screensaver`, `idle-policy`; the shell
 through `tests/common::start_shell_in` with `HYPER_SHELL_MODULES` naming what
 the test needs and `HYPER_SHELL_GAMEPAD_ROOT` an empty directory; settings
-written with `tests/common::dconf_client` before the start):
+written into the rig's private `hyper-shell.lua`, `settings_support::write_config`):
 
 - `rig_screensaver.rs`: `the_idle_policy_starts_it_and_input_dismisses_it`
   (screensaver-ac 2, modules `Wallpaper,Idle,Screensaver`; no input → within

@@ -83,7 +83,7 @@ impl MoreKeysPanel {
         let background = Rectangle::new();
         effect.add_child(&background);
         background.anchors().fill(Some(&effect));
-        cloned!(profile => background.radius.bind(move || profile.dp(12.0) as f32));
+        cloned!(profile => background.radius.bind(move || profile.surface_radius(12.0) as f32));
         cloned!(theme => background.color.bind(move || theme.surface_container_highest.get()));
 
         // The Repeater's container: the keys after the background.
@@ -151,7 +151,7 @@ fn more_key(
     item.add_child(&highlight);
     highlight.anchors().fill(Some(&item));
     cloned!(profile => highlight.anchors().margins.bind(move || profile.dp(3.0) as f32));
-    cloned!(profile => highlight.radius.bind(move || profile.dp(8.0) as f32));
+    cloned!(profile => highlight.radius.bind(move || profile.surface_radius(8.0) as f32));
     cloned!(selected => highlight.visible.bind(move || selected.get()));
     cloned!(theme => highlight.color.bind(move || theme.primary.get()));
 

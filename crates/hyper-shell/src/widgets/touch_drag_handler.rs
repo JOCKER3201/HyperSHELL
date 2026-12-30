@@ -36,7 +36,7 @@ use hypertk::item::WeakItem;
 use hypertk::{DragHandler, Item, Memo, Prop, Signal, Subscription};
 
 use crate::core::now_ms;
-use crate::services::hyprland::{CANCEL_LONG_PRESS_DISPATCH, HyprlandState};
+use crate::services::hyperwm::{CANCEL_LONG_PRESS_DISPATCH, HyperwmState};
 
 /// A finger's or a pen's drag for the shell's swipes, which tells the three ways a drag ends apart and keeps the
 /// finger:
@@ -45,8 +45,8 @@ use crate::services::hyprland::{CANCEL_LONG_PRESS_DISPATCH, HyprlandState};
 ///   VelocityTracker gives;
 /// - `cancelled`: the compositor or another handler took the touch: nothing is to be decided, the swipe goes back as
 ///   Android's ACTION_CANCEL has it;
-/// - a touch press keeps HyperDE's Hyprland from turning a finger that rests half a second into a right click (which
-///   cancels the touch): a slow drag that starts with a rest still drags (`hl.dsp.cancel_long_press`).
+/// - a touch press keeps HyperWM from turning a finger that rests half a second into a right click (which cancels the
+///   touch): a slow drag that starts with a rest still drags (the `cancellongpress` dispatcher).
 pub struct TouchDragHandler {
     /// The drag (HyperTK's `DragHandler` on the item, `target` none, `accepted_devices` `DeviceSet::TOUCH`).
     pub drag: DragHandler,
@@ -73,7 +73,7 @@ pub struct TouchDragHandler {
 /// touch press.
 struct LiftWatch {
     drag: DragHandler,
-    hyprland: Weak<HyprlandState>,
+    hyperwm: Weak<HyperwmState>,
     /// The finger lifted while the drag was active.
     lifted: Cell<bool>,
 }
@@ -98,9 +98,9 @@ impl Handler for LiftWatch {
                 // onGrabChanged: GrabPassive && !active → the compositor keeps this touch.
                 if self.drag.enabled.get_untracked()
                     && !self.drag.active.get_untracked()
-                    && let Some(hyprland) = self.hyprland.upgrade()
+                    && let Some(hyperwm) = self.hyperwm.upgrade()
                 {
-                    hyprland.dispatch(CANCEL_LONG_PRESS_DISPATCH);
+                    hyperwm.dispatch(CANCEL_LONG_PRESS_DISPATCH);
                 }
                 Response::Take
             }
@@ -119,14 +119,14 @@ impl Handler for LiftWatch {
 
 impl TouchDragHandler {
     /// A drag on `item` (fingers and pens, no target); a touch press dispatches `CANCEL_LONG_PRESS_DISPATCH` to
-    /// `hyprland`.
-    pub fn new(item: &Item, hyprland: &Rc<HyprlandState>) -> Rc<TouchDragHandler> {
+    /// `hyperwm`.
+    pub fn new(item: &Item, hyperwm: &Rc<HyperwmState>) -> Rc<TouchDragHandler> {
         let drag = DragHandler::new(item);
         drag.target.set(None);
         drag.accepted_devices.set(DeviceSet::TOUCH);
         let watch = Rc::new(LiftWatch {
             drag: drag.clone(),
-            hyprland: Rc::downgrade(hyprland),
+            hyperwm: Rc::downgrade(hyperwm),
             lifted: Cell::new(false),
         });
         item.handlers().add(watch.clone());
@@ -252,7 +252,7 @@ mod tests {
     use hyper_shell_logic::core::drawer::{self, Axis};
 
     use super::TouchDragHandler;
-    use crate::services::hyprland::{CANCEL_LONG_PRESS_DISPATCH, HyprlandState};
+    use crate::services::hyperwm::{CANCEL_LONG_PRESS_DISPATCH, HyperwmState};
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
@@ -281,8 +281,8 @@ mod tests {
         window.content_item().add_child(&item);
         item.width.set(400.0);
         item.height.set(400.0);
-        let hyprland = HyprlandState::headless();
-        let handler = TouchDragHandler::new(&item, &hyprland);
+        let hyperwm = HyperwmState::headless();
+        let handler = TouchDragHandler::new(&item, &hyperwm);
         let ends = Rc::new(RefCell::new(Vec::<&str>::new()));
         {
             let ends = ends.clone();
@@ -301,7 +301,7 @@ mod tests {
         window.frame(ms(16));
 
         drag(&window, DeviceClass::TouchScreen, 100, 5);
-        assert_eq!(hyprland.dispatched(), [CANCEL_LONG_PRESS_DISPATCH]);
+        assert_eq!(hyperwm.dispatched(), [CANCEL_LONG_PRESS_DISPATCH]);
         assert!(handler.drag.active.get());
         window.motion(
             MotionAction::Up,
@@ -337,7 +337,7 @@ mod tests {
             "a mouse does not swipe"
         );
         assert_eq!(
-            hyprland.dispatched().len(),
+            hyperwm.dispatched().len(),
             2,
             "one dispatch per touch press"
         );
@@ -347,7 +347,7 @@ mod tests {
     struct Fixture {
         window: HeadlessWindow,
         item: Item,
-        hyprland: Rc<HyprlandState>,
+        hyperwm: Rc<HyperwmState>,
         handler: Rc<TouchDragHandler>,
         ends: Rc<RefCell<Vec<String>>>,
         velocities: Rc<RefCell<Vec<(f64, f64)>>>,
@@ -360,8 +360,8 @@ mod tests {
         window.content_item().add_child(&item);
         item.width.set(400.0);
         item.height.set(400.0);
-        let hyprland = HyprlandState::headless();
-        let handler = TouchDragHandler::new(&item, &hyprland);
+        let hyperwm = HyperwmState::headless();
+        let handler = TouchDragHandler::new(&item, &hyperwm);
         let clock = Rc::new(std::cell::Cell::new(0.0));
         {
             let clock = clock.clone();
@@ -390,7 +390,7 @@ mod tests {
         Fixture {
             window,
             item,
-            hyprland,
+            hyperwm,
             handler,
             ends,
             velocities,
@@ -417,7 +417,7 @@ mod tests {
         // Down at (100, 100), then up by 20 px every 16 ms: the first move passes the touch slop (8 dp at 1 px/dp) and
         // activates the drag there; the finger lifts where it last moved, 16 ms later.
         f.touch(MotionAction::Down, (100.0, 100.0), 1000);
-        assert_eq!(f.hyprland.dispatched(), [CANCEL_LONG_PRESS_DISPATCH]);
+        assert_eq!(f.hyperwm.dispatched(), [CANCEL_LONG_PRESS_DISPATCH]);
         for step in 1..=5u64 {
             f.touch(
                 MotionAction::Move,
@@ -484,8 +484,8 @@ mod tests {
         parent.add_child(&item);
         item.width.set(400.0);
         item.height.set(400.0);
-        let hyprland = HyprlandState::headless();
-        let handler = TouchDragHandler::new(&item, &hyprland);
+        let hyperwm = HyperwmState::headless();
+        let handler = TouchDragHandler::new(&item, &hyperwm);
         handler.drag.drag_threshold.set(Some(40.0));
         let ends = Rc::new(RefCell::new(Vec::<&str>::new()));
         {
@@ -557,7 +557,7 @@ mod tests {
         assert!(f.ends.borrow().is_empty(), "{:?}", f.ends.borrow());
         assert!(!f.handler.drag.active.get());
         // Each touch press kept the finger.
-        assert_eq!(f.hyprland.dispatched().len(), 2);
+        assert_eq!(f.hyperwm.dispatched().len(), 2);
     }
 
     #[test]
@@ -573,14 +573,14 @@ mod tests {
             );
         }
         f.touch(MotionAction::Up, (100.0, 200.0), 1100);
-        assert!(f.hyprland.dispatched().is_empty(), "no dispatch");
+        assert!(f.hyperwm.dispatched().is_empty(), "no dispatch");
         assert!(f.ends.borrow().is_empty());
         // Enabled while it drags already: the press of a drag under way keeps nothing more.
         f.handler.drag.enabled.set(true);
         f.touch(MotionAction::Down, (100.0, 100.0), 2000);
         f.touch(MotionAction::Move, (100.0, 140.0), 2016);
         assert!(f.handler.drag.active.get());
-        assert_eq!(f.hyprland.dispatched(), [CANCEL_LONG_PRESS_DISPATCH]);
+        assert_eq!(f.hyperwm.dispatched(), [CANCEL_LONG_PRESS_DISPATCH]);
         f.touch(MotionAction::Up, (100.0, 140.0), 2032);
         assert_eq!(*f.ends.borrow(), ["lifted"]);
     }
@@ -606,8 +606,8 @@ mod tests {
         item.y.set(60.0);
         item.width.set(200.0);
         item.height.set(200.0);
-        let hyprland = HyprlandState::headless();
-        let handler = TouchDragHandler::new(&item, &hyprland);
+        let hyperwm = HyperwmState::headless();
+        let handler = TouchDragHandler::new(&item, &hyperwm);
         window.frame(ms(16));
         let touch = |action, at: Point, t: u64| {
             window.motion(action, DeviceClass::TouchScreen, at, ms(t));

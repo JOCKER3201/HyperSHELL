@@ -376,8 +376,10 @@ impl NotificationList {
                 .bind(move || dp(if touch_first.get() { 48.0 } else { 40.0 }) as f32);
         }
         {
-            let height = clear.height.clone();
-            clear.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (clear.height.clone(), profile.clone());
+            clear
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         let clear_hover = HoverHandler::new(&clear);
         clear_hover.accepted_devices.set(DeviceSet::POINTER);
@@ -549,12 +551,12 @@ impl NotificationList {
             })
         };
         let outer = {
-            let dp = dp.clone();
-            Memo::new(move || dp(28.0))
+            let profile = profile.clone();
+            Memo::new(move || profile.surface_radius(28.0))
         };
         let inner = {
-            let dp = dp.clone();
-            Memo::new(move || dp(4.0))
+            let (profile, outer) = (profile.clone(), outer.clone());
+            Memo::new(move || outer.get().min(profile.dp(4.0)))
         };
 
         // The silent section's header: its name, and a button that clears it.

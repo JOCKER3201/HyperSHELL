@@ -1,4 +1,4 @@
-// hyper-shell, no QML counterpart: HyperWM's gradient (`(axd)`): colour swatches with add and remove, and the angle (docs/SETTINGS.md section 9.4).
+// hyper-shell, no QML counterpart: HyperWM's gradient (`(axd)`): colour swatches with add and remove, and the angle (docs/SETTINGS.md section 6.4; kept from the build of 26 December).
 //
 // Owner: settings-core.
 
@@ -11,11 +11,11 @@ use hypertk::dconf::{Variant, VariantType};
 use hypertk::{Item, Memo, VAlign};
 
 use super::color::{open_color_dialog, swatch};
-use super::kit::clickable;
+use super::parts::clickable;
 use super::spin_box::{NumberBox, number_box};
 use super::{Control, ControlContext, NumberParams, Placement, Unit, format_number};
-use crate::schema::{ColorEncoding, integer_of};
-use crate::store::KeyValue;
+use crate::data::BoundValue;
+use crate::data::schema::{ColorEncoding, integer_of};
 use crate::style;
 use crate::theme::{argb_of_color, color_of_argb_alpha, roles};
 
@@ -74,7 +74,7 @@ pub struct GradientControl {
 impl GradientControl {
     /// Builds the control on the context's key.
     pub fn new(context: &ControlContext) -> Rc<GradientControl> {
-        let kit = context.kit();
+        let kit = context.parts();
         let root = Item::new();
         {
             let enabled = context.enabled.clone();
@@ -85,7 +85,7 @@ impl GradientControl {
             Memo::new(move || gradient_of(&value.get()))
         };
         let write = {
-            let key: KeyValue = context.value.clone();
+            let key: BoundValue = context.value.clone();
             Rc::new(move |colors: Vec<u32>, angle: f64| {
                 if let Err(error) = key.set(gradient_value(&colors, angle)) {
                     log::debug!("settings: {}: {error}", key.info().key.path());

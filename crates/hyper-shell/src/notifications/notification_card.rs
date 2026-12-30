@@ -478,8 +478,9 @@ impl NotificationCard {
             pill.height.bind(move || dp(18.0) as f32);
         }
         {
-            let height = pill.height.clone();
-            pill.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (pill.height.clone(), profile.clone());
+            pill.radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let theme = theme.clone();
@@ -673,8 +674,8 @@ impl NotificationCard {
             thumb.item.height.bind(move || width.get());
         }
         {
-            let dp = dp.clone();
-            thumb.radius.bind(move || dp(12.0));
+            let profile = profile.clone();
+            thumb.radius.bind(move || profile.surface_radius(12.0));
         }
         {
             let image_source = image_source.clone();
@@ -745,8 +746,8 @@ impl NotificationCard {
             picture.item.height.bind(move || dp(160.0) as f32);
         }
         {
-            let dp = dp.clone();
-            picture.radius.bind(move || dp(16.0));
+            let profile = profile.clone();
+            picture.radius.bind(move || profile.surface_radius(16.0));
         }
         picture.decode_width.set(1024);
         {
@@ -1032,8 +1033,10 @@ impl NotificationCard {
                     .bind(move || dp(if touch_first.get() { 44.0 } else { 36.0 }) as f32);
             }
             {
-                let height = rectangle.height.clone();
-                rectangle.radius.bind(move || height.get() / 2.0);
+                let (height, profile) = (rectangle.height.clone(), self.profile.clone());
+                rectangle
+                    .radius
+                    .bind(move || profile.pill(f64::from(height.get())) as f32);
             }
             let hover = HoverHandler::new(&rectangle);
             hover.accepted_devices.set(DeviceSet::POINTER);

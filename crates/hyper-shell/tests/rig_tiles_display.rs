@@ -2,42 +2,44 @@
 // Extra dim, Dark theme, Auto-rotate, Flashlight, Keep awake, Battery Saver, Do Not Disturb) and their details
 // (docs/SHELL.md, "P2: tests").
 //
-// The shell runs in the rig with a fixture LED tree (HYPER_SHELL_LEDS_DIR, laid out as /sys/class/leds), HyperDE's
-// rotation file and a stand-in `hyperde` (HYPER_SHELL_ROTATION_FILE, HYPER_SHELL_HYPERDE; written by the test into its
-// directory). Each tile's state is read from `ipc shade qsTiles`; quick settings show one tile at a time (the
-// `quick-settings` layout written through dconf), found with the edit mode's `editTap` (which answers the tile a point
-// hits) and clicked with `hypertk-pointer`: on its body, or on its icon target where the tile has details (a two-part
-// tile, QsTile.qml). What a click did is read back from dconf, the LED's file, the stand-in's log, Hyprland's layers
-// and options (`hyprctl`) and the shell's log. Night Light and the screen effects go to the nested Hyprland: which path
-// Night Light takes there (gamma, or `night light: {output}: gamma control failed, using the CTM`) and whether the
-// screen shader is accepted are observed, not assumed. The details are opened with `ipc shade details <tile>` and
-// checked by their chosen rows (the details rows' `primaryContainer` with the default theme, baseline.js dark).
+// The shell runs as the compositor of a rig of its own with a fixture LED tree (HYPER_SHELL_LEDS_DIR, laid out as
+// /sys/class/leds; written by the test into its directory). Each tile's state is read from `ipc shade qsTiles`; quick
+// settings show one tile at a time (the `quick_settings` layout written into the state file), found with the edit
+// mode's `editTap` (which answers the tile a point hits) and clicked with `hypertk-pointer`: on its body, or on its
+// icon target where the tile has details (a two-part tile, QsTile.qml). What a click did is read back from the
+// settings files, the LED's file, HyperWM's options (`hyperctl`) and the shell's log. Night Light goes to HyperWM's
+// gamma tables through the embed contract (`Host::set_gamma`): an output without a gamma table is logged and left
+// untinted, which the test observes instead of assuming. The screen effects go to HyperWM's colour matrix
+// (`Host::set_ctm`): Extra dim is drawn; Color inversion (and a correction whose matrix has a negative component)
+// cannot be, which the shell logs and the tile says; no screen shader is set. Auto-rotate follows HyperWM's tablet-mode
+// state, which reports no accelerometer in the rig: the tile is hidden. Keep awake holds an idle inhibitor of the
+// compositor (`Host::inhibit_idle`), no surface. The details are opened with `ipc shade details <tile>` and checked by
+// their chosen rows (the details rows' `primaryContainer` with the default theme, baseline.js dark).
 //
-// Expected values come from the QML files (labels, icons, texts), the fixtures, screenShader.js (P0) and Hyprland's
+// Expected values come from the QML files (labels, icons, texts), the fixtures, screenShader.js (P0) and HyperWM's
 // answers, never from the code under test.
 //
-// Run: HYPERTK_RIG_HYPRLAND=<the Hyprland binary> cargo xtask rig run --instance p2-tiles-display -- cargo test \
-//   --offline -p hyper-shell --test rig_tiles_display -- --ignored --test-threads=1
+// Run: cargo test --offline -p hyper-shell --test rig_tiles_display -- --ignored --test-threads=1, with
+// HYPERTK_RIG_HYPERCTL set (every shell start is a rig of its own, tests/common).
 //
 // Owner: p2-tiles-display.
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use hyper_shell_logic::core::baseline;
 use hyper_shell_logic::core::screen_shader::{self, SrgbOutputs};
 use hypertk::gvariant::ToVariant;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// The input devices the shell is told it has.
 const INPUT: &str = r#"{"touch": false, "pointer": true, "keyboard": true, "tabletMode": false}"#;
-/// The modules the tiles need: the shade (with quick settings) over the wallpaper.
-const MODULES: &str = "Wallpaper,Shade";
+/// The modules the tiles need: the shade (with quick settings) over the wallpaper, and the idle policy, whose
+/// `idle status` shows the inhibitor Keep awake holds.
+const MODULES: &str = "Wallpaper,Shade,Idle";
 
 /// The shade's namespace.
 const SHADE: &str = "hyper-shell:shade";
@@ -57,6 +59,14 @@ fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
 }
 
 /// `hyper-shell ipc shade ARGS...`, its answer without the line end.
+/// `idle status` as JSON.
+fn idle_status() -> Value {
+    let (code, text) = common::ipc(&["idle", "status"]);
+    assert_eq!(code, 0, "idle status: {text}");
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("idle status {text:?}: {error}"))
+}
+
 fn shade(args: &[&str]) -> String {
     let mut full = vec!["shade"];
     full.extend_from_slice(args);
@@ -77,28 +87,17 @@ fn tile(key: &str) -> Option<Vec<String>> {
     tiles().into_iter().find(|tile| tile[0] == key)
 }
 
-/// A program of the rig: `$<variable>`, else in `PATH`.
-fn rig_program(name: &str, variable: &str) -> PathBuf {
-    if let Some(path) = std::env::var_os(variable).filter(|path| !path.is_empty()) {
-        return PathBuf::from(path);
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from(name))
+/// `hyperctl ARGS` in the running shell's rig, what it printed.
+fn hyperctl(args: &[&str]) -> String {
+    common::hyperctl(args)
 }
 
-/// `hyprctl ARGS` in the rig (its environment is the test's), what it printed.
-fn hyprctl(args: &[&str]) -> String {
-    let output = Command::new(rig_program("hyprctl", "HYPERTK_RIG_HYPRCTL"))
-        .args(args)
-        .output()
-        .expect("hyprctl runs");
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
+/// Why an effect is not drawn: HyperWM's colour matrix takes no negative component (core/screen_effects.rs NO_MATRIX).
+const NOT_DRAWN: &str = "is not drawn: the embed contract's colour matrix";
+/// The shell's line when HyperWM refuses Keep awake's idle inhibitor (core/keep_awake.rs).
+const KEEP_AWAKE_REFUSED: &str = "keep awake: the compositor takes no inhibitor";
 
-/// The screen shader `getoption` names (its `str:` line); Hyprland's "[[EMPTY]]" is none, as the QML's apply script
+/// The screen shader `getoption` names (its `str:` line); HyperWM's "[[EMPTY]]" is none, as the QML's apply script
 /// reads it.
 fn shader_option(reply: &str) -> String {
     let value = reply
@@ -150,29 +149,7 @@ impl Rig {
         std::fs::create_dir_all(&led).expect("the LED's directory");
         std::fs::write(led.join("max_brightness"), "255\n").expect("max_brightness");
         std::fs::write(led.join("brightness"), "0\n").expect("brightness");
-        // HyperDE's rotation state and a stand-in `hyperde rotation on|off` that writes it as HyperDE would.
-        std::fs::write(
-            dir.join("rotation.json"),
-            r#"{"available": true, "on": true, "active": true}"#,
-        )
-        .expect("the rotation file");
-        let hyperde = dir.join("hyperde");
-        std::fs::write(
-            &hyperde,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{dir}/hyperde.log'\n\
-                 if [ \"$2\" = on ]; then on=true; else on=false; fi\n\
-                 printf '{{\"available\": true, \"on\": %s, \"active\": true}}' \"$on\" > '{dir}/next.json'\n\
-                 mv '{dir}/next.json' '{dir}/rotation.json'\n",
-                dir = dir.display()
-            ),
-        )
-        .expect("the stand-in hyperde");
-        std::fs::set_permissions(&hyperde, std::fs::Permissions::from_mode(0o755))
-            .expect("its mode");
         let leds = dir.join("sys/class/leds").display().to_string();
-        let rotation = dir.join("rotation.json").display().to_string();
-        let hyperde = hyperde.display().to_string();
         let shell = common::start_shell_in(
             &dir,
             &[
@@ -180,8 +157,6 @@ impl Rig {
                 ("HYPER_SHELL_DEV", "1"),
                 ("HYPER_SHELL_MODULES", MODULES),
                 ("HYPER_SHELL_LEDS_DIR", &leds),
-                ("HYPER_SHELL_ROTATION_FILE", &rotation),
-                ("HYPER_SHELL_HYPERDE", &hyperde),
             ],
             Duration::from_secs(30),
         );
@@ -234,17 +209,10 @@ impl Rig {
             .find(|layer| layer.output == self.screen && layer.namespace == SHADE)
     }
 
-    /// Quick settings with only `key`, as a large tile (the `quick-settings` key: tile_catalog's layout).
+    /// Quick settings with only `key`, as a large tile (the state key `quick_settings`: tile_catalog's layout).
     fn show_only(&self, key: &str) {
-        let client = common::dconf_client(&self.dir);
         let layout = format!(r#"{{"version": 1, "tiles": [{{"key": "{key}", "size": "large"}}]}}"#);
-        client
-            .write(
-                "/org/hyperde/shell/quick-settings",
-                Some(layout.to_variant()),
-            )
-            .expect("the layout written");
-        let _ = client.sync();
+        common::set_shell_setting(&self.dir, "quick_settings", layout.to_variant());
         assert!(
             wait_for(Duration::from_secs(10), || {
                 tiles()
@@ -307,7 +275,7 @@ impl Rig {
 
     /// A left click at a point of the output (logical px) with `hypertk-pointer`.
     fn click(&self, (x, y): (f64, f64)) {
-        let status = Command::new(common::hypertk_program(
+        let status = crate::common::rig_command(common::hypertk_program(
             "hypertk-pointer",
             "HYPERTK_POINTER",
         ))
@@ -372,12 +340,12 @@ impl Rig {
         row
     }
 
-    /// A dconf key of the shell's settings.
+    /// A key of the shell's settings or state, by its former dconf name under /org/hyperde/shell/.
     fn setting(&self, key: &str) -> Option<hypertk::gvariant::Variant> {
-        common::dconf_client(&self.dir).read(&format!("/org/hyperde/shell/{key}"))
+        common::shell_setting(&self.dir, &format!("/org/hyperde/shell/{key}"))
     }
 
-    /// The shade's layer on its output (logical px; hyprctl gives global coordinates for a monitor not at the origin).
+    /// The shade's layer on its output (logical px; hyperctl gives global coordinates for a monitor not at the origin).
     fn shade_box(&self) -> Box2 {
         let layer = self.shade_layer().expect("the shade's layer");
         let monitor = common::monitors()
@@ -451,7 +419,7 @@ fn row(
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn each_tile_shows_its_backend_and_a_tap_reaches_it() {
     let rig = Rig::start("tiles-display");
     // The fixtures' states (Dark theme on and Do Not Disturb off are the schema's defaults).
@@ -464,10 +432,9 @@ fn each_tile_shows_its_backend_and_a_tap_reaches_it() {
         "flashlight",
         row("flashlight", "flashlight_off", "Flashlight", "", false),
     );
-    rig.expect_tile(
-        "rotation",
-        row("rotation", "screen_rotation", "Auto-rotate", "On", true),
-    );
+    // Auto-rotate: HyperWM reports no accelerometer in the rig (its tablet-mode state has no orientation), so the
+    // tile is not offered.
+    assert!(tile("rotation").is_none(), "{:?}", tiles());
     let keep = rig.expect_tile(
         "keep_awake",
         row("keep_awake", "local_cafe", "Keep awake", "Off", false),
@@ -525,45 +492,25 @@ fn each_tile_shows_its_backend_and_a_tap_reaches_it() {
         row("flashlight", "flashlight_on", "Flashlight", "", true),
     );
 
-    // Auto-rotate: `hyperde rotation off` through the stand-in, the file followed.
-    rig.show_only("rotation");
-    rig.tap("rotation");
-    rig.expect_tile(
-        "rotation",
-        row(
-            "rotation",
-            "screen_lock_rotation",
-            "Auto-rotate",
-            "Off",
-            false,
-        ),
-    );
-    assert_eq!(
-        std::fs::read_to_string(rig.dir.join("hyperde.log")).unwrap_or_default(),
-        "rotation off\n"
-    );
-
-    // Keep awake: a tap on its icon turns it on until turned off; the 1x1 surface on the bottom layer exists while on.
+    // Keep awake: a tap on its icon turns it on until turned off; while on the shell holds an idle inhibitor of the
+    // compositor, which HyperWM takes (a refusal is logged).
     rig.show_only("keep_awake");
     rig.tap("keep_awake");
     rig.expect_tile(
         "keep_awake",
         row("keep_awake", "local_cafe", "Keeping awake", "On", true),
     );
-    assert!(
-        wait_for(Duration::from_secs(10), || common::layers().iter().any(
-            |layer| layer.namespace == "hyper-shell:keep-awake"
-                && layer.level == 1
-                && layer.w == 1
-                && layer.h == 1
-        )),
-        "no keep-awake surface: {:?}",
-        common::layers()
-    );
     assert!(wait_for(Duration::from_secs(10), || rig
         .setting("keep-awake")
         .and_then(|value| value.as_bool())
         == Some(true)));
+    assert!(
+        wait_for(Duration::from_secs(5), || idle_status()["inhibited"]
+            == true),
+        "Keep awake holds an inhibitor: {}",
+        idle_status()
+    );
+    assert_eq!(idle_status()["inhibitors"][0]["source"], "keep-awake");
     // Its details: "Until I turn it off" chosen (a row in the primary container).
     assert_eq!(shade(&["details", "keep_awake"]), "");
     assert!(wait_for(Duration::from_secs(5), || shade(&["status"])
@@ -576,16 +523,60 @@ fn each_tile_shows_its_backend_and_a_tap_reaches_it() {
         "keep_awake",
         row("keep_awake", "local_cafe", "Keep awake", "Off", false),
     );
-    assert!(wait_for(Duration::from_secs(10), || !common::layers()
-        .iter()
-        .any(|layer| layer.namespace == "hyper-shell:keep-awake")));
+    assert!(
+        wait_for(Duration::from_secs(5), || idle_status()["inhibited"]
+            == false),
+        "Keep awake let its inhibitor go: {}",
+        idle_status()
+    );
+    assert!(
+        !rig.log().contains(KEEP_AWAKE_REFUSED),
+        "HyperWM took the shell's idle inhibitor:\n{}",
+        rig.log()
+    );
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
-fn night_light_in_the_nested_hyprland() {
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
+fn night_light_in_the_nested_hyperwm() {
     let rig = Rig::start("tiles-display-night");
-    // Hyprland offers gamma control (wlr-gamma-control) and CTM control: Night Light is offered.
+    // Night Light is offered only while an enabled output has a gamma table (OutputInfo::gamma_size above 0). The
+    // rig's outputs are headless outputs nested in labwc: when HyperWM reports no gamma table on any of them, the
+    // shell's log says so with each output's gamma_size, and the test fails with that environment reason instead of
+    // passing on the missing tile.
+    if !wait_for(Duration::from_secs(15), || tile("night").is_some()) {
+        let log = rig.log();
+        let evidence = log
+            .lines()
+            .rev()
+            .find_map(|line| {
+                line.split_once("night light: unavailable: no enabled output has a gamma table (")
+                    .map(|(_, rest)| rest.trim_end_matches(')').to_owned())
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "night: {:?} with no gamma evidence in the log:\n{log}",
+                    tile("night")
+                )
+            });
+        let monitors: Vec<String> = common::monitors()
+            .iter()
+            .map(|monitor| {
+                format!(
+                    "{} {}x{}@{}",
+                    monitor["name"].as_str().unwrap_or("?"),
+                    monitor["width"],
+                    monitor["height"],
+                    monitor["scale"]
+                )
+            })
+            .collect();
+        panic!(
+            "no gamma ramps on the nested headless outputs (environment): {evidence}; monitors: {}",
+            monitors.join(", ")
+        );
+    }
+    // HyperWM offers gamma control (wlr-gamma-control) and CTM control: Night Light is offered.
     let night = rig.expect_tile(
         "night",
         row("night", "nightlight", "Night Light", "", false),
@@ -605,13 +596,19 @@ fn night_light_in_the_nested_hyprland() {
         .iter()
         .filter_map(|monitor| monitor["name"].as_str().map(str::to_owned))
         .collect();
+    let untinted: Vec<&String> = outputs
+        .iter()
+        .filter(|output| log.contains(&format!("night light: {output} has no gamma table")))
+        .collect();
+    println!("night light: outputs without a gamma table (left untinted): {untinted:?}");
+    assert!(
+        untinted.len() < outputs.len(),
+        "no output of the rig has a gamma table, so nothing was tinted:\n{log}"
+    );
     for output in &outputs {
-        let ctm = log.contains(&format!(
-            "night light: {output}: gamma control failed, using the CTM"
-        ));
-        println!(
-            "night light on {output}: {}",
-            if ctm { "CTM (gamma refused)" } else { "gamma" }
+        assert!(
+            !log.contains(&format!("night light: {output}: ")),
+            "HyperWM refused {output}'s gamma table:\n{log}"
         );
     }
     assert!(
@@ -640,8 +637,8 @@ fn night_light_in_the_nested_hyprland() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
-fn the_screen_effects_reach_hyprland() {
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
+fn the_screen_effects_go_to_the_compositors_colour_matrix() {
     let rig = Rig::start("tiles-display-effects");
     let monitors = Value::Array(common::monitors());
     let outputs: SrgbOutputs = screen_shader::srgb_outputs(&monitors);
@@ -678,55 +675,77 @@ fn the_screen_effects_reach_hyprland() {
             false,
         ),
     );
-    let before = hyprctl(&["getoption", "decoration:screen_shader"]);
+    let before = hyperctl(&["getoption", "decoration:screen_shader"]);
 
-    // Color inversion: the shader file of screenShader.source, set as Hyprland's screen shader (or Hyprland's refusal
-    // logged).
+    // Extra dim: a scaling matrix, drawn by HyperWM's colour matrix (`Host::set_ctm`): no refusal, nothing logged as
+    // not drawn.
+    rig.show_only("reduce_brightness");
+    rig.tap("reduce_brightness");
+    rig.expect_tile("reduce_brightness", |row: &[String]| {
+        row[0] == "reduce_brightness" && row[4].split_whitespace().next() == Some("on")
+    });
+    sleep(Duration::from_millis(1000));
+    let log = rig.log();
+    assert!(
+        !log.contains("screen effects: HTK-"),
+        "HyperWM refused a colour matrix:\n{log}"
+    );
+    assert!(!log.contains(NOT_DRAWN), "Extra dim is drawn:\n{log}");
+    rig.tap("reduce_brightness");
+    rig.expect_tile("reduce_brightness", |row: &[String]| {
+        row[0] == "reduce_brightness" && row[4].split_whitespace().next() == Some("off")
+    });
+
+    // Color inversion: the tile follows the setting, but an inversion needs an offset and negative components, which
+    // HyperWM's colour matrix does not take (and the embed contract has no other call to draw it): the shell says so
+    // in its log, the compositor's screen shader stays as it was, and the tile, on, says it is not drawn
+    // (shade/tiles/color_inversion_tile.rs NOT_DRAWN).
     rig.show_only("inversion");
     rig.tap("inversion");
     rig.expect_tile(
         "inversion",
-        row("inversion", "invert_colors", "Color inversion", "", true),
-    );
-    let only = (!outputs.all).then_some(outputs.ids.as_slice());
-    let inverted = screen_shader::source(Some(&json!({"invert": true})), only);
-    let runtime =
-        PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("the rig's runtime directory"));
-    let file = runtime
-        .join("hyper-shell")
-        .join(format!("screen-{}.frag", screen_shader::hash(&inverted)));
-    let mut option = String::new();
-    let accepted = wait_for(Duration::from_secs(10), || {
-        option = hyprctl(&["getoption", "decoration:screen_shader"]);
-        option.contains(&file.display().to_string())
-    });
-    if accepted {
-        assert_eq!(
-            std::fs::read_to_string(&file).expect("the shader file"),
-            inverted
-        );
-        println!("Hyprland took the screen shader: {}", option.trim());
-    } else {
-        let log = rig.log();
-        assert!(
-            log.contains("screen effects: setting the screen shader failed"),
-            "the shader was neither set nor refused: {option}\n{log}"
-        );
-        println!("Hyprland refused the screen shader:\n{log}");
-    }
-
-    // Color correction: deuteranomaly (the default mode), named on the tile.
-    rig.show_only("color_correction");
-    rig.tap("color_correction");
-    rig.expect_tile(
-        "color_correction",
         row(
-            "color_correction",
-            "palette",
-            "Color correction",
-            "Deuteranomaly",
+            "inversion",
+            "invert_colors",
+            "Color inversion",
+            "Not available here",
             true,
         ),
+    );
+    assert!(
+        wait_for(Duration::from_secs(10), || rig
+            .log()
+            .contains(&format!("screen effects: invert {NOT_DRAWN}"))),
+        "the shell names why the effects are not drawn:\n{}",
+        rig.log()
+    );
+    sleep(Duration::from_millis(1000));
+    assert_eq!(
+        shader_option(&hyperctl(&["getoption", "decoration:screen_shader"])),
+        shader_option(&before),
+        "the shell set no screen shader"
+    );
+
+    // Color correction: on. Its matrix goes to HyperWM's colour matrix unless it has a negative component; which of
+    // the two happened is read from the shell's log, and the tile says "Not available here" exactly when it is not
+    // drawn (it names the mode otherwise).
+    rig.show_only("color_correction");
+    rig.tap("color_correction");
+    rig.expect_tile("color_correction", |row: &[String]| {
+        row[0] == "color_correction" && row[4].split_whitespace().next() == Some("on")
+    });
+    sleep(Duration::from_millis(1000));
+    let correction_drawn = !rig
+        .log()
+        .contains(&format!("screen effects: correction {NOT_DRAWN}"));
+    let correction = rig.expect_tile("color_correction", |row: &[String]| {
+        row[0] == "color_correction" && row[4].split_whitespace().next() == Some("on")
+    });
+    assert_eq!(
+        correction[3] == "Not available here",
+        !correction_drawn,
+        "the tile says whether the correction is drawn: {correction:?}\n{}",
+        rig.log()
     );
     // Its details: the chosen mode in the primary container.
     assert_eq!(shade(&["details", "color_correction"]), "");
@@ -754,13 +773,9 @@ fn the_screen_effects_reach_hyprland() {
             false,
         ),
     );
-    if accepted {
-        let shader = || shader_option(&hyprctl(&["getoption", "decoration:screen_shader"]));
-        assert!(
-            wait_for(Duration::from_secs(10), || shader()
-                == shader_option(&before)),
-            "the screen shader was not set back: {:?}, before {before:?}",
-            shader()
-        );
-    }
+    assert_eq!(
+        shader_option(&hyperctl(&["getoption", "decoration:screen_shader"])),
+        shader_option(&before),
+        "the screen shader is as it was before the first effect"
+    );
 }

@@ -6,6 +6,10 @@ Licensed under the Apache License, Version 2.0 (LICENSE, LICENSES/Apache-2.0.txt
 This is a port of hyper-shell (QML and JS on dux-qt-runtime, Apache License, Version 2.0) to Rust. Every ported file
 names the file it comes from at its top.
 
+The hyper-shell binary is HyperWM with the shell inside: it links HyperWM's compositor and the crates it uses (the
+hyperwm workspace, BSD-3-Clause), so every copy of the binary also carries HyperWM. HyperWM's LICENSE, NOTICE and
+LICENSES/ name its authors and the code it ports, and they are shipped with the binary.
+
 hyper-shell follows and ports parts of the Android Open Source Project (AOSP): its system interface's layout rules,
 sizes, thresholds and behaviour (frameworks/base SystemUI and WMShell, packages/apps/Launcher3). Copyright The Android
 Open Source Project, Apache License, Version 2.0.
@@ -51,6 +55,18 @@ Fonts in data/fonts, each with its licence, unchanged from the QML shell's asset
 The theme's colour roles are made with HyperTK's hypertk-color, a port of Material Color Utilities (copyright Google
 LLC, Apache License, Version 2.0); HyperTK's NOTICE covers it.
 
+The settings files (hyper-shell.lua with its modules and packaged defaults, and the shell's state file) are evaluated
+by HyperTK's hypertk-luaconf, which embeds the Lua interpreter through mlua; HyperTK's NOTICE names them too:
+- Lua 5.5.1, Copyright (C) 1994-2026 Lua.org, PUC-Rio, MIT license (LICENSES/MIT-lua.txt), built from the sources
+  that lua-src vendors and linked statically (no run-time dependency);
+- mlua 0.12.3 with mlua-sys 0.14.0, Copyright (c) 2019-2021 A. Orlenko, Copyright (c) 2017 rlua, MIT license
+  (LICENSES/MIT-mlua.txt), the bindings to the interpreter;
+- lua-src 551.1.1, Copyright (c) 2020 Aleksandr Orlenko, MIT license (LICENSES/MIT-lua-src.txt), the build helper
+  that vendors and compiles the Lua sources.
+hyper-shell, hyper-settings, hyper-dialog and hyper-screenshot link them; hyper-shell-logic uses hypertk-luaconf
+without the interpreter (only its tests evaluate files). The hyper-shell binary also carries HyperWM's own Lua
+engine for hyperwm.lua (hyperwm-lua, on the same Lua and mlua), which HyperWM's NOTICE covers.
+
 hyper-screenshot (crates/hyper-screenshot) is a port of DankMaterialShell's screenshot tool and colour picker (`dms
 screenshot`, `dms color pick`: core/cmd/dms/commands_screenshot.go, commands_colorpicker.go, the parts of
 commands_clipboard.go and commands_notify.go they call, core/internal/screenshot, core/internal/colorpicker, and the
@@ -60,10 +76,10 @@ as HyperDE's tree of DankMaterialShell has them: copyright (c) 2025 Avenge Media
 DankMaterialShell's stitch.go, written from that MIT file alone; the Go file
 says it follows the column-sampling design of the mark-shot project
 (https://github.com/jswysnemc/mark-shot, src/scroll/stitcher_algorithm.cpp)
-and takes its tuning constants from it. No source of mark-shot is included or
-was read for this port, and its licence has not been checked (the source is
-not available offline), so nothing of it is claimed here beyond that
-attribution. Every ported file names its Go files at its top.
+and takes its tuning constants from it. mark-shot is licensed under the MIT
+license or the Apache License, Version 2.0, at your option, and has no
+NOTICE file; no source of it is included or was read for this port. Every
+ported file names its Go files at its top.
 
 The video wallpaper and the screensaver (src/wallpaper/video, src/screensaver) port mpvbackground (MIT license,
 LICENSES/MIT-mpvbackground.txt): its activity state machine, idle and dismissal rules, fullscreen hold-back, notices,
@@ -74,8 +90,19 @@ hyper-dialog (crates/hyper-dialog) is hyper-shell's own: the command line and th
 hyprland-dialog are written from Hyprland's callers (Hyprland, BSD-3-Clause, read for the interface only); its look is
 the QML shell's dialogs.
 
-hyper-settings (crates/hyper-settings) is hyper-shell's own: no upstream code is ported. It reads the compiled GSettings
-schemas of hyper-shell and of HyperWM (BSD-3-Clause) at run time and shows their summaries and descriptions (HyperWM's
-come from Hyprland 0.57.2's option descriptions, BSD-3-Clause) without copying them into its sources; its pages follow
-Material 3's published specifications and the list-detail layout of Android's and GNOME's settings (observed
-behaviour); its look and theme are the QML shell's, as hyper-dialog draws them.
+hyper-settings (crates/hyper-settings), HyperDE's settings application, ports the look and the behaviour of
+DankMaterialShell's settings (quickshell/Modals/Settings, quickshell/Modules/Settings, quickshell/Common/SettingsTabs.qml
+and the DCommon widgets they use): copyright (c) 2025 Avenge Media LLC, MIT license (LICENSES/MIT-DankMaterialShell.txt);
+every ported file names its QML files at its top. The settings it shows are described by catalogues built into the
+programs, not read from installed GSettings schemas: the shell's own (hyper-shell-logic's catalogue, converted once
+from the shell's former schema, written by its authors), HyperWM's option table (hyperwm-config, BSD-3-Clause) and
+HyperDE's (hyperde-config, BSD-3-Clause). The desktop settings of GNOME origin in hyper-shell-logic's catalogue use
+the key names, types and default values of GNOME's gsettings-desktop-schemas (GNU LGPL 2.1 data, not included) as an
+interface for GTK applications; none of its summaries or descriptions is copied, the catalogue's texts are its own.
+GNOME's schemas are no longer read at run time to build or migrate the settings: the catalogue is the only source of
+those names, types and defaults, there is no migration out of dconf, and GNOME's keys are used at run time by the
+shell's bridge, which writes the dconf keys of those names, with the types the catalogue gives them, for GTK
+applications. The one GNOME schema still read at run time is the installed compiled org.gnome.desktop.interface, from
+which the application takes the session's icon theme when it starts.
+HyperWM's option names, named after Hyprland 0.57.2's options (BSD-3-Clause), are used as an interface only, no code
+of Hyprland is included. Its colours, fonts and density are the shell's.

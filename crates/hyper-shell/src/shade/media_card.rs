@@ -128,7 +128,7 @@ impl MediaCard {
                     .and_then(|name| entries.heuristic_lookup(&name))
             })
         };
-        cloned!(profile => card.radius.bind(move || profile.dp(24.0) as f32));
+        cloned!(profile => card.radius.bind(move || profile.surface_radius(24.0) as f32));
         cloned!(theme => card.color.bind(move || theme.surface_container_high.get()));
 
         let art = Image::new();
@@ -509,8 +509,10 @@ impl MediaCard {
         }
         cloned!(profile => track.height.bind(move || profile.dp(4.0) as f32));
         {
-            let height = track.height.clone();
-            track.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (track.height.clone(), profile.clone());
+            track
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         cloned!(content_color => track.color.bind(move || Theme::with_alpha(content_color.get(), 0.3)));
         let track_fill = Rectangle::new();

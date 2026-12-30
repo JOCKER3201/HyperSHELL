@@ -10,6 +10,7 @@ mod nfd_table;
 mod test_util;
 
 pub mod app_drawer;
+pub mod catalogue;
 pub mod core;
 pub mod dock;
 pub mod home;
@@ -19,6 +20,5 @@ pub mod navigation;
 pub mod notifications;
 pub mod osd;
 pub mod power_menu;
-pub mod recents;
 pub mod shade;
 pub mod wallpaper;

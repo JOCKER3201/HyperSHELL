@@ -1,4 +1,8 @@
-// hyper-shell, no QML counterpart: a colour swatch; its dialog edits hue, saturation, value, alpha and the hex text (docs/SETTINGS.md section 9.4).
+// Ported from DankMaterialShell (MIT):
+//   quickshell/Modules/Settings/Widgets/SettingsColorPicker.qml (and DCommon/Widgets/DColorSwatch.qml, DSaturationValuePicker.qml)
+// See LICENSES/MIT-DankMaterialShell.txt.
+//
+// PORT: a colour swatch whose dialog edits hue, saturation, value, alpha and the hex text. Kept from the build of 26 December (its color.rs).
 //
 // Owner: settings-core.
 
@@ -13,11 +17,11 @@ use hypertk::{
     ClippingRectangle, HAlign, HoverHandler, Item, Memo, PointHandler, Prop, Rectangle, VAlign,
 };
 
-use super::kit::{Kit, clickable};
+use super::parts::{Parts, clickable};
 use super::{Control, ControlContext, Placement, number_of_type};
-use crate::overlay::{DialogButton, DialogSpec, Overlay};
-use crate::schema::{ColorEncoding, integer_of};
-use crate::store::KeyValue;
+use crate::data::BoundValue;
+use crate::data::schema::{ColorEncoding, integer_of};
+use crate::frame::overlay::{DialogButton, DialogSpec, Overlay};
 use crate::style;
 use crate::theme::{Theme, argb_of_color, color_of_argb_alpha, roles};
 
@@ -121,13 +125,13 @@ pub(crate) fn value_of_color(color: Color, encoding: ColorEncoding, value_type: 
 }
 
 /// A round swatch of `color` with a checkerboard under transparent colours; "unset" shows the checkerboard alone.
-pub(crate) fn swatch(kit: &Kit, color: Memo<Option<Color>>, size: f32) -> Item {
+pub(crate) fn swatch(kit: &Parts, color: Memo<Option<Color>>, size: f32) -> Item {
     let clip = ClippingRectangle::new();
     kit.bind_px(&clip.implicit_width, size);
     kit.bind_px(&clip.implicit_height, size);
     {
         let height = clip.height.clone();
-        clip.radius.bind(move || height.get() / 2.0);
+        kit.shape().bind_pill(&clip.radius, move || height.get());
     }
     clip.color.set(Color::new(0.8, 0.8, 0.8, 1.0));
     for (column, row) in [(0, 0), (1, 1)] {
@@ -166,7 +170,7 @@ pub(crate) struct ColorEditor {
 
 /// A slider of the editor: `label`, a track for `0..=max` of one channel.
 fn channel_slider(
-    kit: &Kit,
+    kit: &Parts,
     label: &str,
     hsva: &Prop<Hsva>,
     max: f32,
@@ -186,7 +190,7 @@ fn channel_slider(
     let track = Rectangle::new();
     row.add_child(&track);
     kit.bind_px(&track.height, 8.0);
-    kit.bind_px(&track.radius, 4.0);
+    kit.bind_pill(&track);
     kit.bind_color(&track.color, roles::SURFACE_CONTAINER_HIGHEST, None);
     track.anchors().vertical_center(Some(row.vertical_center()));
     {
@@ -207,7 +211,7 @@ fn channel_slider(
     track.add_child(&handle);
     kit.bind_px(&handle.width, 20.0);
     kit.bind_px(&handle.height, 20.0);
-    kit.bind_px(&handle.radius, 10.0);
+    kit.bind_pill(&handle);
     kit.bind_color(&handle.color, roles::PRIMARY, None);
     handle
         .anchors()
@@ -290,7 +294,7 @@ fn channel_slider(
 }
 
 /// The editor for `initial`.
-pub(crate) fn color_editor(kit: &Kit, initial: Color, encoding: ColorEncoding) -> ColorEditor {
+pub(crate) fn color_editor(kit: &Parts, initial: Color, encoding: ColorEncoding) -> ColorEditor {
     let item = Item::new();
     let hsva = Prop::new(Hsva::of(initial));
     let preview = {
@@ -452,7 +456,7 @@ pub(crate) fn color_editor(kit: &Kit, initial: Color, encoding: ColorEncoding) -
 /// Opens the colour dialog: Cancel, "Unset" (when allowed) and OK; OK calls `done(Some(colour))`, Unset
 /// `done(None)`.
 pub(crate) fn open_color_dialog(
-    kit: &Kit,
+    kit: &Parts,
     overlay: &Overlay,
     title: &str,
     initial: Color,
@@ -463,20 +467,23 @@ pub(crate) fn open_color_dialog(
     let editor = color_editor(kit, initial, encoding);
     let mut buttons = vec![DialogButton {
         label: "Cancel".to_owned(),
-        action: Rc::new(|| {}),
+        style: crate::controls::ButtonStyle::Text,
+        on_click: Rc::new(|| {}),
     }];
     if allow_unset {
         let done = done.clone();
         buttons.push(DialogButton {
             label: "Unset".to_owned(),
-            action: Rc::new(move || done(None)),
+            style: crate::controls::ButtonStyle::Text,
+            on_click: Rc::new(move || done(None)),
         });
     }
     {
         let (hsva, hex, done) = (editor.hsva.clone(), editor.hex.text.clone(), done.clone());
         buttons.push(DialogButton {
             label: "OK".to_owned(),
-            action: Rc::new(move || {
+            style: crate::controls::ButtonStyle::Text,
+            on_click: Rc::new(move || {
                 // A hex text typed but not yet confirmed counts.
                 if let Some(color) = parse_hex(&hex.get_untracked(), encoding)
                     && hex_text(hsva.get_untracked().color(), encoding) != hex_text(color, encoding)
@@ -487,7 +494,7 @@ pub(crate) fn open_color_dialog(
             }),
         });
     }
-    overlay.dialog(DialogSpec {
+    overlay.show_dialog(DialogSpec {
         title: title.to_owned(),
         text: String::new(),
         content: Some(editor.item.clone()),
@@ -499,12 +506,12 @@ pub(crate) fn open_color_dialog(
 /// A colour swatch; its dialog edits hue, saturation, value, alpha and the hex text.
 pub struct ColorControl {
     root: Item,
-    value: KeyValue,
+    value: BoundValue,
     label: String,
     encoding: ColorEncoding,
     allow_unset: bool,
     enabled: Memo<bool>,
-    kit: Kit,
+    kit: Parts,
     overlay: Rc<Overlay>,
     text: Memo<String>,
     /// The editor of the open dialog.
@@ -518,7 +525,7 @@ impl ColorControl {
         encoding: ColorEncoding,
         allow_unset: bool,
     ) -> Rc<ColorControl> {
-        let kit = context.kit();
+        let kit = context.parts();
         let color = {
             let value = context.value.value();
             Memo::new(move || color_of_value(&value.get(), encoding))

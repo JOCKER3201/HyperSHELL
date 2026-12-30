@@ -21,8 +21,8 @@
 // With HYPER_SHELL_DEV=1, for trying all apps without a finger or a keyboard (positions in the output's logical
 // pixels, velocities in dp per ms towards opening):
 //   drag OUTPUT X Y DX DY MS   a finger pressed at (X, Y), moved by (DX, DY) over MS ms and lifted, given to what is
-//                              there: the frame's pull to the navigation along the bottom edge (its bottom band and
-//                              a dock's part there, Modules/Navigation/NavigationPull.qml), the dock, all apps where
+//                              there (the QML's navigation pull along the bottom edge is not ported; the bottom
+//                              gesture is HyperWM's): the dock, all apps where
 //                              it shows, the desktop as if no window were there, or the band beyond a dock on a side
 //                              edge (the dock's pull). One that does not move is a tap.
 //   hold OUTPUT PROGRESS       all apps held still at PROGRESS (0 closed to 1 open), as by a finger
@@ -131,7 +131,11 @@ struct WindowView {
     progress: f64,
     open: bool,
     content: Option<Rc<DrawerContent>>,
+    /// The window's `wl_surface` (none inside the compositor).
     surface: Option<Proxy>,
+    /// The surface played keys name when there is no `wl_surface`: the window's last keyboard enter
+    /// (`DrawerWindow::key_surface`).
+    key_surface: Option<Proxy>,
 }
 
 /// A content given without a window (the tests): its profile, and the surface its played keys name.
@@ -258,6 +262,7 @@ impl AppDrawer {
                     open: drawer_open(drawer_state),
                     content: window.content.borrow().clone(),
                     surface: window.window.surface().and_then(|surface| surface.proxy()),
+                    key_surface: window.key_surface(),
                 }
             })
             .collect();
@@ -276,6 +281,7 @@ impl AppDrawer {
                 profile: extra.profile.clone(),
                 content: extra.content.clone(),
                 surface: extra.surface.clone(),
+                key_surface: extra.surface.clone(),
             });
         }
         views
@@ -432,17 +438,32 @@ impl AppDrawer {
         self.query_requested.emit(());
     }
 
-    /// `state()`: `JSON.stringify({open, screens: {NAME: {state, progress}}})`, progress rounded to 1/1000.
+    /// `state()`: `JSON.stringify({open, screens: {NAME: {state, progress}}})`, progress rounded to 1/1000; a screen
+    /// whose content exists (all apps was asked for there) also has `grid`: the grid's x, width and columns, its box
+    /// (`areaX`, `areaWidth`), the available width it stands in (`availableX`, `availableWidth`), the slot's width and
+    /// the screen's height, in logical pixels of the content (not in the QML).
     pub fn state_json(&self) -> String {
         let mut screens = Map::new();
         for view in self.views() {
-            screens.insert(
-                view.screen_name.clone(),
-                json!({
-                    "state": view.drawer_state.name(),
-                    "progress": js::round(view.progress * 1000.0) / 1000.0,
-                }),
-            );
+            let mut entry = json!({
+                "state": view.drawer_state.name(),
+                "progress": js::round(view.progress * 1000.0) / 1000.0,
+            });
+            if let Some(content) = &view.content {
+                let m = content.metrics.get_untracked();
+                entry["grid"] = json!({
+                    "x": m.grid_x,
+                    "width": m.grid_width,
+                    "columns": m.columns,
+                    "areaX": m.grid_area_x,
+                    "areaWidth": m.grid_area_width,
+                    "availableX": m.content.x,
+                    "availableWidth": m.content.width,
+                    "slotWidth": m.slot_width,
+                    "screenHeight": view.profile.screen.height.get_untracked(),
+                });
+            }
+            screens.insert(view.screen_name.clone(), entry);
         }
         js_json(&json!({
             "open": self.shell.shell_state.app_drawer_screen.get_untracked(),
@@ -598,16 +619,20 @@ impl AppDrawer {
         state.drawer_state(output).name().to_owned()
     }
 
-    /// `key(name)` (dev): "ok", or the QML's refusals; the key goes to the open window's `DrawerContent::handle_key`.
+    /// `key(name)` (dev): "ok", or the QML's refusals; the key goes to the open window's `DrawerContent::handle_key`, or
+    /// on a window without a `wl_surface` (the embedded shell) to `DrawerContent::handle_played_keysym`, and while a
+    /// folder or a menu is open to `handle_key` with the surface of the window's last keyboard enter.
     pub fn key(&self, name: &str) -> String {
         if !self.dev {
             return NOT_DEV.to_owned();
         }
         let screen = self.shell.shell_state.app_drawer_screen.get_untracked();
         let view = self.view_for(&screen);
-        let Some((content, surface)) = view
-            .filter(|view| view.open)
-            .and_then(|view| view.content.map(|content| (content, view.surface)))
+        let Some((content, surface, key_surface)) =
+            view.filter(|view| view.open).and_then(|view| {
+                view.content
+                    .map(|content| (content, view.surface, view.key_surface))
+            })
         else {
             return "all apps is not open".to_owned();
         };
@@ -620,6 +645,26 @@ impl AppDrawer {
             hypertk::batch(|| {
                 content.handle_key(&event);
             });
+        } else {
+            // The embedded shell's windows have no `wl_surface` (they are HyperWM's elements), so no `KeyEvent` can
+            // name one: the key goes to the content's own handling, as the QML's hook gave it to the content whatever
+            // had the focus. An open folder or menu takes the event itself, which this path cannot give.
+            log::info!(
+                "app drawer: the played key {name} goes to all apps without a window surface"
+            );
+            if hypertk::batch(|| content.handle_played_keysym(keysym)).is_none() {
+                // An open folder or menu takes the key event itself: it names the surface of the window's last
+                // keyboard enter, as the home overlay's played keys do.
+                let Some(surface) = key_surface else {
+                    return format!(
+                        "{name} needs the window's surface or its keyboard focus while a folder or a menu is open"
+                    );
+                };
+                let event = played_key(surface, keysym, Duration::from_millis(now_ms() as u64));
+                hypertk::batch(|| {
+                    content.handle_key(&event);
+                });
+            }
         }
         "ok".to_owned()
     }

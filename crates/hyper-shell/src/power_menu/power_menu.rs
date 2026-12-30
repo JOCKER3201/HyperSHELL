@@ -3,7 +3,7 @@
 // See LICENSES/Apache-2.0.txt.
 //
 // PORT: `loginctl poweroff|reboot|suspend` is the `Power` adapter's `run` (logind over D-Bus); the dispatch is
-// `HyprlandState::dispatch`; the log texts stay (`power menu: dry run, would run loginctl poweroff`). The module
+// `HyperwmState::dispatch`; the log texts stay (`power menu: dry run, would run loginctl poweroff`). The module
 // (`load_module("PowerMenu")`) makes a `PowerMenuScreen` per screen. `pendingSuspend` (the argv waiting for the lock)
 // is a flag: the suspend it holds is always logind's `Suspend`. A headless context (no `App`) makes no screens.
 //
@@ -155,7 +155,7 @@ impl PowerMenu {
                     self.shell.services.power.run(action);
                 }
             }
-            Command::Dispatch { expression } => self.shell.services.hyprland.dispatch(&expression),
+            Command::Dispatch { expression } => self.shell.services.hyperwm.dispatch(&expression),
             Command::Lock => self.shell.shell_state.lock_requested.emit(()),
         }
     }
@@ -245,7 +245,7 @@ mod tests {
         menu.run("reboot");
         assert_eq!(shell.services.power.recorded(), ["reboot"]);
         menu.run("logout");
-        assert_eq!(shell.services.hyprland.dispatched(), ["hl.dsp.exit()"]);
+        assert_eq!(shell.services.hyperwm.dispatched(), ["exit"]);
         menu.run("lock");
         assert_eq!(locks.get(), 1);
         // An unknown action only closes the menu.
@@ -299,7 +299,7 @@ mod tests {
             menu.run(id);
         }
         assert!(shell.services.power.recorded().is_empty());
-        assert!(shell.services.hyprland.dispatched().is_empty());
+        assert!(shell.services.hyperwm.dispatched().is_empty());
         assert_eq!(locks.get(), 0);
         assert!(!menu.pending_suspend.get());
         // The log line's text.

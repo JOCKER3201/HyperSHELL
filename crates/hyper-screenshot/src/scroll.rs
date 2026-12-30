@@ -4,11 +4,14 @@
 //
 // PORT: each frame is a hypertk-svc-wayland screenshot of the hole (output-local logical rectangle, cursor off) taken
 // on a timer of the App's loop; the overlay is the selector's canvas (hole transparent); input passthrough is the
-// window's input region; Hyprland's keyboard handover and the global Return/Escape binds go through
-// hypertk-svc-hyprland, SIGUSR1/SIGUSR2 through `EventLoop::add_signal`. This file holds the phase's geometry and the
+// window's input region; on HyperWM the keyboard goes on demand, the window under the hole is focused through
+// hypertk-svc-hyperwm and DMS's global Return/Escape binds are HyperWM `keyword` binds (binds.rs), SIGUSR1/SIGUSR2
+// through `EventLoop::add_signal`. This file holds the phase's geometry and the
 // frame bookkeeping of `handleScrollFrame`; the selector (selector.rs) drives the captures.
 //
 // Owner: app-screenshot.
+
+pub mod binds;
 
 use std::sync::OnceLock;
 
@@ -44,6 +47,9 @@ fn debug_line(
         "scroll frame dup={duplicate} unmatched={unmatched} placed={placed} added={added} canvas={canvas_rows} kept={kept}"
     )
 }
+
+/// The line logged (info) when the scroll phase starts.
+pub const PHASE_STARTED_LOG: &str = "scroll phase started";
 
 /// `scrollMaxFailures`.
 pub const MAX_FAILURES: u32 = 5;
@@ -95,7 +101,7 @@ pub fn layout(
     )
 }
 
-/// [`layout`] with the width of the captured frames (`frameW`; Hyprland delivers the hole at the output's scale, so
+/// [`layout`] with the width of the captured frames (`frameW`; HyperWM delivers the hole at the output's scale, so
 /// it is the hole's width up to rounding).
 pub fn layout_with_frame(
     hole: DirtyRect,
@@ -267,8 +273,8 @@ pub fn bar_hit(layout: &ScrollLayout, x: i32, y: i32) -> Option<&'static str> {
     }
 }
 
-/// `scrollCaptureRect` for Hyprland: the logical rectangle to capture for a device-pixel hole (Hyprland scales the
-/// box itself).
+/// `scrollCaptureRect`'s Hyprland branch, which fits HyperWM: the logical rectangle to capture for a device-pixel hole
+/// (HyperWM scales the box itself, managers/screenshare/screenshare_session.rs).
 pub fn capture_rect(scale: f64, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
     if scale <= 1.0 {
         return (x, y, w, h);

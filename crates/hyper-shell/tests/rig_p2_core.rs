@@ -1,7 +1,7 @@
-// hyper-shell, no QML counterpart: p2-core's rig tests (docs/SHELL.md section 34): the shell with every module of
-// this build (P1 to P5) starts in the rig, logs that none of its three agents could register (the rig's buses have no polkit,
-// NetworkManager or BlueZ: section 30's texts) and keeps running; `hyper-shell ipc show` lists the targets in module
-// order with section 28's signatures; the Audio adapter of the running shell follows a private PipeWire
+// hyper-shell, no QML counterpart: p2-core's rig tests (docs/SHELL.md section 34): the shell with every module of this
+// build (P1 to P5) starts in the rig, logs that none of its three agents could register (the rig's buses have no
+// polkit, NetworkManager or BlueZ: section 30's texts) and keeps running; `hyper-shell ipc show` lists the targets in
+// module order with section 28's signatures; the Audio adapter of the running shell follows a private PipeWire
 // (tests/p2_core_support/pipewire.rs) when the shell is given its `PIPEWIRE_REMOTE`.
 //
 // Owner: p2-core.
@@ -47,7 +47,7 @@ fn targets() -> Vec<(String, Vec<String>)> {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_shell_starts_with_every_module_and_goes_on_without_its_agents() {
     let mut shell = common::start_shell(&[("HYPER_SHELL_INPUT", INPUT)], Duration::from_secs(60));
     // docs/SHELL.md section 30: one warning per agent, the shell goes on.
@@ -67,7 +67,7 @@ fn the_shell_starts_with_every_module_and_goes_on_without_its_agents() {
     );
     sleep(Duration::from_secs(2));
     assert!(
-        shell.child.try_wait().unwrap().is_none(),
+        shell.rig.wait_compositor(Duration::ZERO).unwrap().is_none(),
         "the shell keeps running:\n{}",
         shell.log_text()
     );
@@ -78,8 +78,9 @@ fn the_shell_starts_with_every_module_and_goes_on_without_its_agents() {
     let log = shell.log_text();
     assert!(!log.contains("panicked"), "{log}");
     // Every module of the default list is loaded: the QML's (P1 to P4, Lock and Keyboard included since P4) and the
-    // Rust shell's own (Idle, Screensaver; docs/SHELL-P5.md section 13, R4). Regression (integration-shell): this
-    // test still expected Lock and Keyboard to be missing after P4 had made them modules.
+    // Rust shell's own (Idle, Screensaver; docs/SHELL-P5.md section 13, R4; Settings, docs/SETTINGS.md section 3.3).
+    // Regression (integration-shell): this test still expected Lock and Keyboard to be missing after P4 had made them
+    // modules.
     for module in [
         "Wallpaper",
         "Notifications",
@@ -88,12 +89,11 @@ fn the_shell_starts_with_every_module_and_goes_on_without_its_agents() {
         "PowerMenu",
         "AppDrawer",
         "Home",
-        "Recents",
-        "Navigation",
         "Lock",
         "Keyboard",
         "Idle",
         "Screensaver",
+        "Settings",
     ] {
         assert!(
             !log.contains(&format!("no module {module}")),
@@ -103,15 +103,17 @@ fn the_shell_starts_with_every_module_and_goes_on_without_its_agents() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn ipc_show_lists_every_target_in_module_order() {
     let _shell = common::start_shell(&[("HYPER_SHELL_INPUT", INPUT)], Duration::from_secs(60));
     let targets = targets();
     let names: Vec<&str> = targets.iter().map(|(name, _)| name.as_str()).collect();
     // `shell` and `frame` (P1), then the modules' targets in the default module order (docs/SHELL.md section 28;
     // docs/SHELL-P3.md section 5: P3's targets where their modules stand; docs/SHELL-P4.md section 5 and
-    // docs/SHELL-P5.md section 11: `lock`, `keyboard`, `idle`, `screensaver`); PowerMenu has none; `dialogs` only with
-    // HYPER_SHELL_DEV=1.
+    // docs/SHELL-P5.md section 11: `lock`, `keyboard`, `idle`, `screensaver`; docs/SETTINGS.md section 12.1:
+    // `settings`); PowerMenu has none; `dialogs` only with HYPER_SHELL_DEV=1; last the embedded shell's `debug` target,
+    // always registered after the modules (embedded/start.rs; only its `panic` needs HYPER_SHELL_TEST_PANIC=1). The
+    // overview and the navigation are HyperWM's: no `recents` or `navigation` target.
     assert_eq!(
         names,
         [
@@ -121,13 +123,13 @@ fn ipc_show_lists_every_target_in_module_order() {
             "shade",
             "appdrawer",
             "home",
-            "recents",
-            "navigation",
             "osd",
             "lock",
             "keyboard",
             "idle",
-            "screensaver"
+            "screensaver",
+            "settings",
+            "debug"
         ]
     );
     let functions = |target: &str| -> Vec<String> {
@@ -137,6 +139,14 @@ fn ipc_show_lists_every_target_in_module_order() {
             .map(|(_, functions)| functions.clone())
             .unwrap_or_default()
     };
+    // The settings target opens, raises, toggles and closes HyperDE's settings application (docs/SETTINGS.md section
+    // 12.1); the pages, the search and the layout report are the application's own IPC.
+    let mut settings: Vec<String> = functions("settings")
+        .iter()
+        .map(|line| line.split('(').next().unwrap_or_default().to_owned())
+        .collect();
+    settings.sort();
+    assert_eq!(settings, ["close", "open", "openWithToken", "toggle"]);
     for (target, expected) in [
         (
             "notifications",
@@ -190,7 +200,7 @@ fn ipc_show_lists_every_target_in_module_order() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_dialogs_target_is_there_in_dev_mode() {
     let _shell = common::start_shell(
         &[("HYPER_SHELL_INPUT", INPUT), ("HYPER_SHELL_DEV", "1")],
@@ -198,7 +208,12 @@ fn the_dialogs_target_is_there_in_dev_mode() {
     );
     let targets = targets();
     let names: Vec<&str> = targets.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names.last(), Some(&"dialogs"), "{names:?}");
+    // The dev target after the modules', then the always-registered `debug` target.
+    assert_eq!(
+        names[names.len().saturating_sub(2)..],
+        ["dialogs", "debug"],
+        "{names:?}"
+    );
     // Nothing asked: every kind is null (docs/SHELL.md section 30).
     assert_eq!(
         common::ipc(&["dialogs", "state"]),
@@ -210,7 +225,7 @@ fn the_dialogs_target_is_there_in_dev_mode() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_shells_audio_follows_a_private_pipewire() {
     let dir = common::test_dir("p2-core-pipewire");
     let Some(daemon) = p2_core_support::pipewire::Daemon::start(&dir.join("pw")) else {

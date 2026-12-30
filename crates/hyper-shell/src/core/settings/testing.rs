@@ -1,6 +1,8 @@
 // hyper-shell, no QML counterpart: what the unit tests of the settings (and of the files that build on them) share: a
-// private D-Bus with hypertk-dconf's service on a thread, dconf clients on it, and a directory of the test under the
-// target directory (cargo gives unit tests no CARGO_TARGET_TMPDIR; docs/SHELL.md, "Tests").
+// directory of the test under the target directory (cargo gives unit tests no CARGO_TARGET_TMPDIR; docs/SHELL.md,
+// "Tests"), the shell's settings files in such a directory with explicit `Locations` (`LuaFixture`; no test sets an
+// environment variable), and a private D-Bus with hypertk-dconf's service on a thread with dconf clients on it (only
+// for the tests of the GTK bridge, which writes GNOME's dconf keys; every other test runs on Lua files alone).
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -11,9 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use hypertk::core::EventLoop;
 use hypertk::core::testing::ShortTempDir;
 use hypertk::dconf::{Bus, Client, ClientOptions, DconfPaths, Profile};
 use hypertk::gvariant::ToVariant;
+use hypertk::settings::LuaSettings;
+use hypertk_luaconf::paths::Locations;
+use hypertk_luaconf::watch::Debounce;
 
 /// A directory of a test: `<target>/tmp/hyper-shell/<name>`, made empty at the start and removed on drop.
 pub(crate) struct TestDir(PathBuf);
@@ -41,6 +47,134 @@ impl TestDir {
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The shell's settings files in a test's directory: `config/` is `$CFG` (`HYPERDE_CONFIG_DIR`), `state/` is `$STATE`
+/// and `defaults/` the packaged defaults (empty unless a test writes there). Nothing outside the directory is read or
+/// written; the settings lock is `config/.settings.lock` (no `XDG_RUNTIME_DIR`).
+pub(crate) struct LuaFixture {
+    dir: TestDir,
+}
+
+impl LuaFixture {
+    pub(crate) fn new(name: &str) -> LuaFixture {
+        let dir = TestDir::new(name);
+        std::fs::create_dir_all(dir.path().join("defaults")).expect("the defaults directory");
+        LuaFixture { dir }
+    }
+
+    /// The test's directory.
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// `$CFG`.
+    pub(crate) fn config_dir(&self) -> PathBuf {
+        self.dir.path().join("config")
+    }
+
+    /// `$STATE`.
+    pub(crate) fn state_dir(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    /// `$CFG/hyper-shell.lua`.
+    pub(crate) fn main_file(&self) -> PathBuf {
+        self.config_dir().join("hyper-shell.lua")
+    }
+
+    /// `$STATE/hyper-shell-state.lua`.
+    pub(crate) fn state_file(&self) -> PathBuf {
+        self.state_dir().join("hyper-shell-state.lua")
+    }
+
+    /// Writes `text` as `$CFG/<relative>` (directories made as needed).
+    pub(crate) fn write(&self, relative: &str, text: &str) {
+        let path = self.config_dir().join(relative);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+        std::fs::write(&path, text).expect("the file");
+    }
+
+    /// The text of `$CFG/<relative>` ('' when missing).
+    pub(crate) fn read(&self, relative: &str) -> String {
+        std::fs::read_to_string(self.config_dir().join(relative)).unwrap_or_default()
+    }
+
+    /// The text of the state file ('' when missing).
+    pub(crate) fn read_state(&self) -> String {
+        std::fs::read_to_string(self.state_file()).unwrap_or_default()
+    }
+
+    /// The locations of the fixture, plus the variables `extra` sets (`HYPERDE_SAFE_MODE`, ...).
+    pub(crate) fn locations_with(&self, extra: &[(&str, &str)]) -> Locations {
+        let vars: Vec<(String, std::ffi::OsString)> = [
+            ("HYPERDE_CONFIG_DIR", self.config_dir()),
+            ("HYPERDE_STATE_DIR", self.state_dir()),
+            ("HYPERDE_DEFAULTS_DIR", self.dir.path().join("defaults")),
+        ]
+        .into_iter()
+        .map(|(name, path)| (name.to_owned(), path.into_os_string()))
+        .chain(
+            extra
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).into())),
+        )
+        .collect();
+        Locations::from_vars(&|name| {
+            vars.iter()
+                .find(|(var, _)| var == name)
+                .map(|(_, value)| value.clone())
+        })
+        .expect("the fixture's locations")
+    }
+
+    /// The locations of the fixture.
+    pub(crate) fn locations(&self) -> Locations {
+        self.locations_with(&[])
+    }
+
+    /// The shell's settings source on the fixture's files (not attached to a loop).
+    pub(crate) fn source(&self) -> LuaSettings {
+        source_at(self.locations(), None)
+    }
+
+    /// The shell's settings source attached to `event_loop`, following changes on disk with a short debounce.
+    pub(crate) fn attached_source(&self, event_loop: &EventLoop) -> LuaSettings {
+        let source = self.source();
+        source.attach(event_loop).expect("the watcher");
+        source
+    }
+}
+
+/// The shell's settings source at `locations` with `main_override`, with a short debounce (not attached).
+pub(crate) fn source_at(locations: Locations, main_override: Option<PathBuf>) -> LuaSettings {
+    let mut options = super::source_options(locations, main_override);
+    options.debounce = Debounce {
+        quiet: Duration::from_millis(20),
+        max: Duration::from_millis(200),
+    };
+    LuaSettings::new(options)
+}
+
+/// Dispatches `event_loop` until `done()` holds; panics after 10 s naming `what`.
+pub(crate) fn run_until(event_loop: &EventLoop, what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)))
+            .expect("the loop dispatches");
+    }
+}
+
+/// Dispatches `event_loop` for `duration` (to see that nothing happens).
+pub(crate) fn settle(event_loop: &EventLoop, duration: Duration) {
+    let end = Instant::now() + duration;
+    while Instant::now() < end {
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)))
+            .expect("the loop dispatches");
     }
 }
 

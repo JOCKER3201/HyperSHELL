@@ -36,7 +36,7 @@ use crate::core::folder_state::FolderHost;
 use crate::core::keyboard_state::ShellFieldCallbacks;
 use crate::core::screen_profile::ScreenProfile;
 use crate::services::desktop_entries::AppEntry;
-use crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH;
+use crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH;
 use crate::widgets::app_icon::AppIcon;
 use crate::widgets::icon::{self, CallLater};
 use crate::widgets::press_tracker::PressTracker;
@@ -469,7 +469,9 @@ impl FolderPanel {
         }
         {
             let profile = profile.clone();
-            panel.radius.bind(move || profile.dp(26.0) as f32);
+            panel
+                .radius
+                .bind(move || profile.surface_radius(26.0) as f32);
         }
         {
             let theme = theme.clone();
@@ -1185,7 +1187,7 @@ impl FolderPanel {
         }
         self.shell
             .services
-            .hyprland
+            .hyperwm
             .dispatch(CANCEL_LONG_PRESS_DISPATCH);
         state.pressed_item.set(self.cell_at(x, y));
         state.scroll_start.set(self.scroll.get_untracked());

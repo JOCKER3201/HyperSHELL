@@ -117,8 +117,9 @@ impl DialogButton {
             rect.implicit_height.bind(move || profile.dp(40.0) as f32);
         }
         {
-            let height = rect.height.clone();
-            rect.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (rect.height.clone(), profile.clone());
+            rect.radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         let hover = HoverHandler::new(&rect);
         hover.accepted_devices.set(DeviceSet::POINTER);
@@ -253,7 +254,8 @@ impl UninstallDialog {
         }
         {
             let profile = profile.clone();
-            card.radius.bind(move || profile.dp(28.0) as f32);
+            card.radius
+                .bind(move || profile.surface_radius(28.0) as f32);
         }
         {
             let theme = theme.clone();

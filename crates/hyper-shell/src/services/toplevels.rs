@@ -1,25 +1,23 @@
 // hyper-shell, no QML counterpart: what the shell reads from Quickshell.Wayland's `ToplevelManager` (`toplevels`,
-// `activeToplevel`, and each toplevel's `appId`, `title`, `activated`, `screens`, `activate()`), bound to
-// hypertk-svc-wayland's foreign toplevels (docs/SHELL.md, "Services").
+// `activeToplevel`, and each toplevel's `appId`, `title`, `activated`, `screens`, `activate()`), bound to HyperWM's
+// in-process compositor service (docs/SHELL.md, "Services").
 //
-// PORT: `Toplevels::connect` binds hypertk-svc-wayland's foreign toplevels (zwlr_foreign_toplevel_manager_v1): the list
-// in the compositor's order, each toplevel's app id, title, `activated` state and outputs (named through
-// `Screen::wl_output`), `activate()` with the app's seat. Where the compositor has no foreign toplevel manager, the
-// interim backend of docs/SHELL.md reads Hyprland's clients instead: a toplevel per mapped client in `j/clients`' order,
-// its app id the client's `class`, `activated` the active window, `screens` the name of the client's monitor, and
-// `activate()` the dispatch `hl.dsp.focus({ window = "address:0x..." })` (Hyprland 0.57.2's Lua dispatcher, `hlFocus`
-// in src/config/lua/bindings/LuaBindingsDispatchers.cpp).
+// PORT: the shell runs inside HyperWM (docs/SHELL-P7.md section 7.2): the toplevels are the in-process service's
+// windows (`hypertk::embedded::services::Compositor::windows`): app id, title, focus, output, and the `minimized`,
+// `urgent` and `background` flags the dock and the settings read; `activate()` and `close()` are the classic
+// dispatchers `focuswindow` and `closewindow` by address. `background` is `WindowInfo::background` (false until
+// HyperWM fills it). Headless (unit tests) the list is empty until a test sets it.
 //
-// Owner: p2-core (shell-core in P1).
+// Owner: p2-core (shell-core in P1); the flags and the embedded backend: shell-state (P7).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use hyper_shell_logic::dock::dock_model::AppWindow;
-use hypertk::{App, Prop};
-use hypertk_svc_hyprland::{Address, Change, Hyprland};
-use hypertk_svc_wayland::ToplevelsChange;
+use hypertk::Prop;
+use hypertk::embedded::contract::WindowId;
+use hypertk::embedded::services::{Change as EmbedChange, Compositor};
 
 /// The state of a toplevel, as tracked props (written by the backend).
 pub struct ToplevelData {
@@ -33,6 +31,12 @@ pub struct ToplevelData {
     pub activated: Prop<bool>,
     /// `screens`: the names of the outputs it is on.
     pub screens: Prop<Vec<String>>,
+    /// The window was minimized (`WindowInfo::minimized`).
+    pub minimized: Prop<bool>,
+    /// The window asks for attention (`WindowInfo::urgent`).
+    pub urgent: Prop<bool>,
+    /// The window left the overview and keeps running (`WindowInfo::background`; false until HyperWM fills it).
+    pub background: Prop<bool>,
     activate: Rc<dyn Fn()>,
     close: Rc<dyn Fn()>,
 }
@@ -72,12 +76,24 @@ impl Toplevel {
             title: Prop::new(title.to_owned()),
             activated: Prop::new(activated),
             screens: Prop::new(screens),
+            minimized: Prop::new(false),
+            urgent: Prop::new(false),
+            background: Prop::new(false),
             activate: Rc::new(activate),
             close: Rc::new(close),
         }))
     }
 
-    /// `activate()`: asks the compositor to activate it.
+    /// The flags of the window's state as the backend read them first (later ones come through [`apply_updates`]).
+    fn with_flags(self, flags: Flags) -> Toplevel {
+        self.0.minimized.set(flags.minimized);
+        self.0.urgent.set(flags.urgent);
+        self.0.background.set(flags.background);
+        self
+    }
+
+    /// `activate()`: asks the compositor to activate it (a window hidden by HyperWM's home comes back with it, as
+    /// HyperWM's home decides).
     pub fn activate(&self) {
         (self.0.activate)();
     }
@@ -136,102 +152,88 @@ pub struct Toplevels {
 
 /// What the toplevels come from.
 enum Backend {
-    /// The foreign toplevels: the service, its subscription, the app (screens and seat) and the toplevels by the
-    /// service's id.
-    Wayland {
-        service: hypertk_svc_wayland::Toplevels,
-        _subscription: hypertk_svc_wayland::Subscription,
-        app: App,
-        by_id: HashMap<u64, Toplevel>,
-    },
-    /// The interim backend on Hyprland's clients: the service, its subscription and the toplevels by client address.
-    Hyprland {
-        service: Hyprland,
-        _subscription: hypertk_svc_hyprland::Subscription,
-        by_address: HashMap<Address, Toplevel>,
+    /// The compositor's service, its subscription and the toplevels by window id.
+    Embedded {
+        compositor: Compositor,
+        _subscription: hypertk::core::Subscription,
+        by_id: HashMap<WindowId, Toplevel>,
     },
 }
 
-/// The values one sync sets on an existing toplevel: app id, title, activated, screens.
-type Update = (Toplevel, String, String, bool, Vec<String>);
+/// The flags of a window's state besides its app id, title and focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Flags {
+    minimized: bool,
+    urgent: bool,
+    background: bool,
+}
+
+/// The values one sync sets on an existing toplevel.
+struct Update {
+    toplevel: Toplevel,
+    app_id: String,
+    title: String,
+    activated: bool,
+    screens: Vec<String>,
+    flags: Flags,
+}
 
 /// Sets the values of a sync on the toplevels (after every borrow ended: their handlers may read the toplevels).
 fn apply_updates(updates: Vec<Update>) {
-    for (toplevel, app_id, title, activated, screens) in updates {
-        toplevel.app_id.set(app_id);
-        toplevel.title.set(title);
-        toplevel.activated.set(activated);
-        toplevel.screens.set(screens);
+    for update in updates {
+        let toplevel = update.toplevel;
+        toplevel.app_id.set(update.app_id);
+        toplevel.title.set(update.title);
+        toplevel.activated.set(update.activated);
+        toplevel.screens.set(update.screens);
+        toplevel.minimized.set(update.flags.minimized);
+        toplevel.urgent.set(update.flags.urgent);
+        toplevel.background.set(update.flags.background);
     }
 }
 
-/// The dispatch that activates a Hyprland client.
-pub fn focus_window_dispatch(address: Address) -> String {
-    format!("hl.dsp.focus({{ window = \"address:{address}\" }})")
+/// The classic dispatcher that activates a window of the compositor: `focuswindow address:0x...`.
+pub fn focus_window_call(window: WindowId) -> (&'static str, String) {
+    ("focuswindow", format!("address:{:#x}", window.0))
 }
 
-/// The dispatch that closes a Hyprland client (Hyprland 0.57.2's Lua dispatcher `hl.dsp.window.close`).
-pub fn close_window_dispatch(address: Address) -> String {
-    format!("hl.dsp.window.close({{ window = \"address:{address}\" }})")
+/// The classic dispatcher that closes a window of the compositor: `closewindow address:0x...`.
+pub fn close_window_call(window: WindowId) -> (&'static str, String) {
+    ("closewindow", format!("address:{:#x}", window.0))
 }
 
 impl Toplevels {
-    /// Bound to the session's foreign toplevels (hypertk-svc-wayland; until that service exists in HyperTK, the
-    /// interim backend of docs/SHELL.md on Hyprland's clients).
-    pub fn connect(app: &hypertk::App) -> Rc<Toplevels> {
-        let toplevels = Toplevels::headless();
-        match hypertk_svc_wayland::Toplevels::new(&app.connection(), &app.globals()) {
-            Ok(service) => Toplevels::bind_wayland(&toplevels, service, app.clone()),
-            Err(error) => {
-                log::warn!("toplevels: {error}; reading Hyprland's clients instead");
-                if std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-                    .is_ok_and(|signature| !signature.is_empty())
-                {
-                    match Hyprland::connect(&app.event_loop()) {
-                        Ok(service) => Toplevels::bind_hyprland(&toplevels, service),
-                        Err(error) => log::warn!("toplevels: Hyprland: {error}"),
-                    }
-                }
+    /// The windows of the compositor of the embedded app running on this thread (docs/SHELL-P7.md section 3); without
+    /// one (never in the `hyper-shell` binary, which is HyperWM) an empty list, logged.
+    pub fn connect() -> Rc<Toplevels> {
+        match hypertk::embedded::current() {
+            Some(context) => Toplevels::embedded(context.compositor().clone()),
+            None => {
+                log::warn!("toplevels: the shell does not run inside HyperWM: no windows");
+                Toplevels::headless()
             }
         }
-        toplevels
     }
 
-    /// The foreign toplevels: every change of the service syncs the props.
-    fn bind_wayland(this: &Rc<Toplevels>, service: hypertk_svc_wayland::Toplevels, app: App) {
-        let weak: Weak<Toplevels> = Rc::downgrade(this);
-        let subscription = service.subscribe(move |_change: &ToplevelsChange| {
-            if let Some(toplevels) = weak.upgrade() {
-                toplevels.sync();
-            }
-        });
-        *this.backend.borrow_mut() = Some(Backend::Wayland {
-            service,
-            _subscription: subscription,
-            app,
-            by_id: HashMap::new(),
-        });
-        this.sync();
-    }
-
-    /// The interim backend: follows `service`'s clients, active window and monitors.
-    fn bind_hyprland(this: &Rc<Toplevels>, service: Hyprland) {
-        let weak: Weak<Toplevels> = Rc::downgrade(this);
-        let subscription = service.subscribe(move |change| {
-            if matches!(
-                change,
-                Change::Clients | Change::ActiveWindow | Change::Monitors | Change::Connection(_)
-            ) && let Some(toplevels) = weak.upgrade()
+    /// The windows of HyperWM's in-process service (docs/SHELL-P7.md section 7.2): every change of its windows, focus
+    /// or outputs syncs the props.
+    pub fn embedded(compositor: Compositor) -> Rc<Toplevels> {
+        let toplevels = Toplevels::headless();
+        let weak: Weak<Toplevels> = Rc::downgrade(&toplevels);
+        let subscription = compositor.subscribe(move |change| {
+            if embedded_change_matters(change)
+                && let Some(toplevels) = weak.upgrade()
             {
                 toplevels.sync();
             }
         });
-        *this.backend.borrow_mut() = Some(Backend::Hyprland {
-            service,
+        *toplevels.backend.borrow_mut() = Some(Backend::Embedded {
+            compositor,
             _subscription: subscription,
-            by_address: HashMap::new(),
+            by_id: HashMap::new(),
         });
-        this.sync();
+        toplevels.sync();
+        toplevels
     }
 
     /// The backend's toplevels into the props: existing ones keep their identity and get their props updated.
@@ -240,17 +242,9 @@ impl Toplevels {
             let mut backend = self.backend.borrow_mut();
             match backend.as_mut() {
                 None => return,
-                Some(Backend::Wayland {
-                    service,
-                    app,
-                    by_id,
-                    ..
-                }) => sync_wayland(service, app, by_id),
-                Some(Backend::Hyprland {
-                    service,
-                    by_address,
-                    ..
-                }) => sync_hyprland(service, by_address),
+                Some(Backend::Embedded {
+                    compositor, by_id, ..
+                }) => sync_embedded(compositor, by_id),
             }
         };
         apply_updates(updates);
@@ -269,11 +263,14 @@ impl Toplevels {
         })
     }
 
-    /// Every toplevel with its app id and activated state, read tracked (the dock's and RunningApps' input).
+    /// Every toplevel that is not in HyperWM's background, with its app id and activated state, read tracked (the
+    /// dock's input): a window in the background shows no running indicator anywhere, and starting its app again
+    /// brings it back (`HomeItems::launch`, HyperWM's docs/BACKGROUND.md section 3.2).
     pub fn snapshot(&self) -> Vec<WindowSnapshot> {
         self.toplevels
             .get()
             .into_iter()
+            .filter(|toplevel| !toplevel.background.get())
             .map(|toplevel| WindowSnapshot {
                 app_id: toplevel.app_id.get(),
                 activated: toplevel.activated.get(),
@@ -283,118 +280,93 @@ impl Toplevels {
     }
 }
 
-/// The names of the screens a foreign toplevel is on (its outputs matched to `Screen::wl_output`).
-fn screen_names(app: &App, outputs: &[hypertk::wayland_client::Proxy]) -> Vec<String> {
-    let screens = app.screens().list();
-    outputs
-        .iter()
-        .filter_map(|output| {
-            screens
-                .iter()
-                .find(|screen| {
-                    screen
-                        .wl_output()
-                        .and_then(|bound| bound.proxy())
-                        .is_some_and(|bound| bound == *output)
-                })
-                .map(hypertk::Screen::name)
-        })
-        .collect()
+/// Whether a change of the compositor's service can change a toplevel: its windows, the focus, the outputs (their names
+/// are the windows' screens).
+fn embedded_change_matters(change: &EmbedChange) -> bool {
+    use hypertk::embedded::contract::Event as E;
+    match change {
+        EmbedChange::Reset => true,
+        EmbedChange::Event(event) => matches!(
+            event,
+            E::WindowOpened(_)
+                | E::WindowChanged(_)
+                | E::WindowClosed(_)
+                | E::WindowFocused(_)
+                | E::OutputAdded(_)
+                | E::OutputChanged(_)
+                | E::OutputRemoved(_)
+        ),
+        // A change of a newer service: sync to be safe.
+        _ => true,
+    }
 }
 
-/// One sync from the foreign toplevels: the list, the active one, the updates of existing toplevels.
-fn sync_wayland(
-    service: &hypertk_svc_wayland::Toplevels,
-    app: &App,
-    by_id: &mut HashMap<u64, Toplevel>,
+/// One sync from the compositor's windows: the list in the service's (stacking) order, the focused one, the updates of
+/// existing toplevels. The service trusts the host's list: a window is a toplevel from its `WindowOpened` until its
+/// `WindowClosed`.
+fn sync_embedded(
+    compositor: &Compositor,
+    by_id: &mut HashMap<WindowId, Toplevel>,
 ) -> (Vec<Toplevel>, Option<Toplevel>, Vec<Update>) {
+    let outputs: HashMap<_, _> = compositor
+        .outputs()
+        .into_iter()
+        .map(|output| (output.id, output.name))
+        .collect();
+    let focused = compositor.focused_window();
     let mut seen = HashMap::new();
     let mut list = Vec::new();
     let mut updates = Vec::new();
-    for window in service.list() {
+    for window in compositor.windows() {
         let id = window.id();
-        let (app_id, title, activated) =
-            (window.app_id(), window.title(), window.state().activated);
-        let screens = screen_names(app, &window.outputs());
+        let screens: Vec<String> = window
+            .output()
+            .and_then(|output| outputs.get(&output).cloned())
+            .into_iter()
+            .collect();
+        let activated = focused == Some(id);
+        let flags = Flags {
+            minimized: window.minimized(),
+            urgent: window.urgent(),
+            background: window.background(),
+        };
         let toplevel = match by_id.get(&id) {
             Some(existing) => {
-                updates.push((existing.clone(), app_id, title, activated, screens));
+                updates.push(Update {
+                    toplevel: existing.clone(),
+                    app_id: window.app_id().to_owned(),
+                    title: window.title().to_owned(),
+                    activated,
+                    screens,
+                    flags,
+                });
                 existing.clone()
             }
             None => {
-                let seat = app.seat();
-                let closing = window.clone();
+                let (focusing, closing) = (compositor.clone(), compositor.clone());
                 Toplevel::new_with_close(
-                    id,
-                    &app_id,
-                    &title,
+                    id.0,
+                    window.app_id(),
+                    window.title(),
                     activated,
                     screens,
-                    move || match seat.wl_seat() {
-                        Some(wl_seat) => window.activate(&wl_seat),
-                        None => log::warn!("toplevels: no seat to activate a window with"),
+                    move || {
+                        let (name, argument) = focus_window_call(id);
+                        let _ = focusing.dispatch(name, &argument);
                     },
-                    move || closing.close(),
+                    move || {
+                        let (name, argument) = close_window_call(id);
+                        let _ = closing.dispatch(name, &argument);
+                    },
                 )
+                .with_flags(flags)
             }
         };
         seen.insert(id, toplevel.clone());
         list.push(toplevel);
     }
     *by_id = seen;
-    let active = service
-        .active()
-        .and_then(|window| by_id.get(&window.id()).cloned());
-    (list, active, updates)
-}
-
-/// One sync from Hyprland's clients: the list, the active one, the updates of existing toplevels.
-fn sync_hyprland(
-    service: &Hyprland,
-    by_address: &mut HashMap<Address, Toplevel>,
-) -> (Vec<Toplevel>, Option<Toplevel>, Vec<Update>) {
-    let monitors: HashMap<i64, String> = service
-        .monitors()
-        .into_iter()
-        .map(|monitor| (monitor.id, monitor.name))
-        .collect();
-    let active_address = service.active_window();
-    let mut seen = HashMap::new();
-    let mut list = Vec::new();
-    let mut updates = Vec::new();
-    for client in service.clients().into_iter().filter(|client| client.mapped) {
-        let screens: Vec<String> = monitors.get(&client.monitor).cloned().into_iter().collect();
-        let activated = active_address == Some(client.address);
-        let toplevel = match by_address.get(&client.address) {
-            Some(existing) => {
-                updates.push((
-                    existing.clone(),
-                    client.class.clone(),
-                    client.title.clone(),
-                    activated,
-                    screens,
-                ));
-                existing.clone()
-            }
-            None => {
-                let (focusing, closing) = (service.clone(), service.clone());
-                let address = client.address;
-                Toplevel::new_with_close(
-                    address.0,
-                    &client.class,
-                    &client.title,
-                    activated,
-                    screens,
-                    move || focusing.dispatch_detached(&focus_window_dispatch(address)),
-                    move || closing.dispatch_detached(&close_window_dispatch(address)),
-                )
-            }
-        };
-        seen.insert(client.address, toplevel.clone());
-        list.push(toplevel);
-    }
-    *by_address = seen;
-    let active = active_address.and_then(|address| by_address.get(&address).cloned());
+    let active = focused.and_then(|id| by_id.get(&id).cloned());
     (list, active, updates)
 }
 
@@ -402,8 +374,6 @@ fn sync_hyprland(
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
-
-    use hypertk_svc_hyprland::Address;
 
     use super::*;
 
@@ -442,19 +412,11 @@ mod tests {
             ("kitty", false)
         );
         assert_eq!(snapshot[0].toplevel, window);
-    }
-
-    #[test]
-    fn the_interim_backend_activates_by_address() {
-        // Hyprland 0.57.2's hl.dsp.focus({ window = "address:0x..." }).
-        assert_eq!(
-            focus_window_dispatch(Address(0x55d0_c0ff_ee00)),
-            r#"hl.dsp.focus({ window = "address:0x55d0c0ffee00" })"#
-        );
-        assert_eq!(
-            close_window_dispatch(Address(0x55d0_c0ff_ee00)),
-            r#"hl.dsp.window.close({ window = "address:0x55d0c0ffee00" })"#
-        );
+        // A window in HyperWM's background is left out: the dock shows no indicator for it.
+        other.background.set(true);
+        let snapshot = toplevels.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].toplevel, window);
     }
 
     #[test]
@@ -474,5 +436,124 @@ mod tests {
         assert_eq!(closed.get(), 1);
         // `new` keeps its signature; its close does nothing.
         Toplevel::new(2, "foot", "foot", false, Vec::new(), || {}).close();
+    }
+
+    // ---- The embedded backend (docs/SHELL-P7.md section 7.2) ----
+
+    use hypertk::embedded::contract::{Event as Emitted, WindowId};
+
+    use crate::services::hyperwm::testing::{self, dispatched, window};
+
+    fn flags(toplevel: &Toplevel) -> (bool, bool, bool) {
+        (
+            toplevel.minimized.get(),
+            toplevel.urgent.get(),
+            toplevel.background.get(),
+        )
+    }
+
+    #[test]
+    fn toplevels_start_without_flags_and_a_sync_sets_all_three() {
+        let toplevel = Toplevel::new(1, "foot", "foot", false, Vec::new(), || {});
+        assert_eq!(flags(&toplevel), (false, false, false));
+        apply_updates(vec![Update {
+            toplevel: toplevel.clone(),
+            app_id: "kitty".into(),
+            title: "~".into(),
+            activated: true,
+            screens: vec!["DP-1".into()],
+            flags: Flags {
+                minimized: true,
+                urgent: true,
+                background: true,
+            },
+        }]);
+        assert_eq!(flags(&toplevel), (true, true, true));
+        assert_eq!(
+            (
+                toplevel.app_id.get(),
+                toplevel.title.get(),
+                toplevel.activated.get()
+            ),
+            ("kitty".to_owned(), "~".to_owned(), true)
+        );
+        assert_eq!(toplevel.screens.get(), ["DP-1"]);
+    }
+
+    #[test]
+    fn embedded_toplevels_are_the_compositors_windows() {
+        let (host, compositor) = testing::compositor(testing::desk());
+        let toplevels = Toplevels::embedded(compositor.clone());
+        // The service's (stacking) order, the focused window active, the output's name its screen.
+        let list = toplevels.toplevels.get();
+        assert_eq!(list.iter().map(|t| t.id).collect::<Vec<_>>(), [0xb2, 0xa1]);
+        assert_eq!(
+            (
+                list[1].app_id.get(),
+                list[1].title.get(),
+                list[1].activated.get()
+            ),
+            ("foot".to_owned(), "shell".to_owned(), true)
+        );
+        assert_eq!(list[1].screens.get(), ["DP-1"]);
+        assert_eq!(list[0].screens.get(), ["HDMI-A-1"]);
+        assert!(!list[0].activated.get());
+        assert_eq!(toplevels.active.get(), Some(list[1].clone()));
+        assert_eq!(flags(&list[0]), (false, false, false));
+        // Activation and closing are the classic dispatchers by address.
+        list[0].activate();
+        list[0].close();
+        assert_eq!(
+            dispatched(&host),
+            ["focuswindow address:0xb2", "closewindow address:0xb2"]
+        );
+        // A window changes: the same toplevel, with its flags and title.
+        let mut changed = window(0xb2, "firefox", "Docs (2)", 11, 2);
+        changed.minimized = true;
+        changed.urgent = true;
+        changed.background = true;
+        compositor.handle_event(&Emitted::WindowChanged(changed));
+        let list_again = toplevels.toplevels.get();
+        assert_eq!(list_again[0], list[0], "an identity that lives on");
+        assert_eq!(list[0].title.get(), "Docs (2)");
+        assert_eq!(flags(&list[0]), (true, true, true));
+        // Focus moves; a window opens (even one whose `mapped` is false: the host's list is trusted); another closes.
+        compositor.handle_event(&Emitted::WindowFocused(Some(WindowId(0xb2))));
+        assert_eq!(toplevels.active.get(), Some(list[0].clone()));
+        assert!(list[0].activated.get() && !list[1].activated.get());
+        let mut hidden = window(0xc3, "kitty", "~", 1, 1);
+        hidden.mapped = false;
+        compositor.handle_event(&Emitted::WindowOpened(hidden));
+        assert_eq!(toplevels.toplevels.get().len(), 3);
+        compositor.handle_event(&Emitted::WindowClosed(WindowId(0xa1)));
+        assert_eq!(
+            toplevels
+                .toplevels
+                .get()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            [0xb2, 0xc3]
+        );
+        // The flags fall back when the window's state does.
+        compositor.handle_event(&Emitted::WindowChanged(window(
+            0xb2, "firefox", "Docs (2)", 11, 2,
+        )));
+        assert_eq!(flags(&list[0]), (false, false, false));
+        // Frames and the like do not sync.
+        compositor.handle_event(&Emitted::LockChanged(Default::default()));
+        assert_eq!(toplevels.toplevels.get().len(), 2);
+    }
+
+    #[test]
+    fn the_classic_calls_name_a_window_by_its_address() {
+        assert_eq!(
+            focus_window_call(WindowId(0x55d0_c0ff_ee00)),
+            ("focuswindow", "address:0x55d0c0ffee00".to_owned())
+        );
+        assert_eq!(
+            close_window_call(WindowId(0xa1)),
+            ("closewindow", "address:0xa1".to_owned())
+        );
     }
 }

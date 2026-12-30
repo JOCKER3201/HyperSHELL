@@ -180,14 +180,14 @@ pub fn tap(state: Option<&TapState>, id: &str, now: f64, window_ms: Option<f64>)
 pub enum Command {
     /// A command through loginctl.
     Exec { argv: Vec<String> },
-    /// A dispatcher of the compositor (Hyprland's Lua one, which ends its session).
+    /// A classic dispatch of the compositor (`exit`, which ends HyperWM's session).
     Dispatch { expression: String },
     /// A request to the lock screen.
     Lock,
 }
 
-// What to run for an action: a command through loginctl, a dispatcher of the compositor (Hyprland's Lua one, which
-// ends its session) or a request to the lock screen.
+// What to run for an action: a command through loginctl, a dispatch of the compositor (`exit`, which
+// ends HyperWM's session) or a request to the lock screen.
 pub fn command(id: &str) -> Option<Command> {
     let exec = |verb: &str| {
         Some(Command::Exec {
@@ -199,7 +199,7 @@ pub fn command(id: &str) -> Option<Command> {
         "reboot" => exec("reboot"),
         "suspend" => exec("suspend"),
         "logout" => Some(Command::Dispatch {
-            expression: "hl.dsp.exit()".to_string(),
+            expression: "exit".to_string(),
         }),
         "lock" => Some(Command::Lock),
         _ => None,
@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(
             power::command("logout"),
             Some(power::Command::Dispatch {
-                expression: "hl.dsp.exit()".to_string()
+                expression: "exit".to_string()
             })
         );
         assert_eq!(power::command("lock"), Some(power::Command::Lock));
@@ -477,7 +477,7 @@ mod tests {
         );
         assert_eq!(
             power::describe(power::command("logout").as_ref()),
-            "dispatch hl.dsp.exit()"
+            "dispatch exit"
         );
         assert_eq!(
             power::describe(power::command("lock").as_ref()),

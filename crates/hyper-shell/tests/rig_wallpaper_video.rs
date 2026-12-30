@@ -1,31 +1,32 @@
 // hyper-shell, no QML counterpart: the video wallpaper in the rig (docs/SHELL-P5.md, "Tests", p5-wallpaper-video): the
-// shell with `HYPER_SHELL_MODULES=Wallpaper,Screensaver`, the wallpaper's settings written through the test's dconf
-// writer, test videos made by the system's ffmpeg (testsrc2, 320 × 180, 30 frames; H.264, H.265, AV1, and HDR10 H.265)
+// shell with `HYPER_SHELL_MODULES=Wallpaper,Screensaver`, the wallpaper's settings written into the test's
+// hyper-shell.lua, test videos made by the system's ffmpeg (testsrc2, 320 × 180, 30 frames; H.264, H.265, AV1, and HDR10 H.265)
 // played on the real GPU (`HYPERTK_TEST_REAL_GPU=1`), the notice for a missing file and an unplayable one (any GPU),
-// and the pause under a fullscreen window (`hypertk-toplevel`); an HDR10 video on an output the rig's Hyprland runs
-// in its HDR preset (`cm = "hdr"`, its support forced on, the rig having no HDR display) takes the HDR path. Expected pictures are ffmpeg's own software decoding of
-// the same files; expected texts and colours are mpvbackground's (crates/daemon/src/notice.rs); `status` is
-// mpvbackground's `wallpaper` object. Nothing here comes from running the code under test.
+// and the pause under a fullscreen window (`hypertk-toplevel`); an HDR10 video on an output the rig's HyperWM runs in
+// its HDR preset (`cm = "hdr"`, its support forced on, the rig having no HDR display) takes the HDR path. Expected
+// pictures are ffmpeg's own software decoding of the same files; expected texts and colours are mpvbackground's
+// (crates/daemon/src/notice.rs); `status` is mpvbackground's `wallpaper` object. Nothing here comes from running the
+// code under test.
 //
-// Run: HYPERTK_RIG_HYPRLAND=<Hyprland> cargo xtask rig run --instance p5-wallpaper-video -- cargo test --offline -p
-// hyper-shell --test rig_wallpaper_video -- --ignored --test-threads=1 (`HYPERTK_TOPLEVEL` for the fullscreen window,
-// `HYPERTK_TEST_REAL_GPU=1` for the videos).
+// Run: cargo test --offline -p hyper-shell --test rig_wallpaper_video -- --ignored --test-threads=1, with
+// HYPERTK_RIG_HYPERCTL set (every shell start is a rig of its own, tests/common)
+// (`HYPERTK_TOPLEVEL` for the fullscreen window, `HYPERTK_TEST_REAL_GPU=1` for the videos).
 //
 // Owner: p5-wallpaper-video.
 
 mod common;
 mod wallpaper_video_support;
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
 use hypertk::gvariant::ToVariant;
 use wallpaper_video_support::{
-    Codec, Window, colours_near, count_near, decode_rgb, decode_tone_mapped, distance_to, encode,
-    encode_hdr, first_output, mean_luma, pixel, real_gpu, start, start_in, wait_for,
-    wallpaper_status, write_settings,
+    Codec, NOT_SHOWN, STALLED, Window, colours_near, count_near, decode_rgb, decode_tone_mapped,
+    device_failure, distance_to, encode, encode_hdr, external_image_handed_over, first_output,
+    mean_luma, pixel, real_gpu, start, start_in, start_without_video, steady_frames_handed_over,
+    wait_for, wallpaper_status, write_settings, write_video_settings,
 };
 
 /// The notice's title and detail colours (mpvbackground's `B0B0B0` and `787878`).
@@ -84,9 +85,41 @@ fn centre_matches(shot: &(u32, u32, Vec<u8>), frames: &[Vec<u8>]) -> (usize, Vec
     )
 }
 
+/// The embedded video path's failure lines (wallpaper/video/embedded.rs, wallpaper/video/mod.rs): a host that takes no
+/// external image, or a player that could not be made, leaves the still wallpaper or black. A device that comes after
+/// the shell's start is no failure while it comes ([`device_failure`]).
+const NOT_PLAYED: [&str; 2] = ["; the still wallpaper shows", "; the screen shows black"];
+
+/// The video went to the compositor as an external image on every output: the device was there for the video
+/// backend, and no failure line of the embedded path.
+fn assert_external_image(shell: &common::RunningShell) {
+    let log = shell.log_text();
+    if let Some(reason) = device_failure(&log) {
+        panic!("{reason}:\n{log}");
+    }
+    for line in NOT_PLAYED {
+        assert!(!log.contains(line), "{line:?}:\n{log}");
+    }
+}
+
+/// The picture on `output` is not the video (`what` says what was seen): the failure says from the shell's log whether
+/// the player kept handing frames to HyperWM (HyperWM does not show them), stalled after its first frame (shell side)
+/// or handed none.
+fn not_shown(output: &str, what: &str, shell: &common::RunningShell) -> ! {
+    let log = shell.log_text();
+    if steady_frames_handed_over(&log, output, "wallpaper") {
+        panic!("{output}: {NOT_SHOWN}: {what}\n{log}");
+    }
+    if external_image_handed_over(&log, output, "wallpaper") {
+        panic!("{output}: {STALLED}: {what}\n{log}");
+    }
+    panic!("{output}: {what}; the shell handed no external image to HyperWM\n{log}");
+}
+
 /// The video plays on `output`: two screenshots 1 s apart differ, and the centre shows colours of ffmpeg's decoding of
 /// the file (most of the centre points: an edge of a moving object, scaled up, blends two colours).
 fn assert_plays(output: &str, video: &Path, shell: &common::RunningShell) {
+    assert_external_image(shell);
     let frames = decode_rgb(video);
     assert_eq!(
         frames.len(),
@@ -100,11 +133,13 @@ fn assert_plays(output: &str, video: &Path, shell: &common::RunningShell) {
         last = seen;
         matching >= 3
     });
-    assert!(
-        shown,
-        "{output}: the centre {last:?} does not show the video\n{}",
-        shell.log_text()
-    );
+    if !shown {
+        not_shown(
+            output,
+            &format!("the centre {last:?} does not show the video"),
+            shell,
+        );
+    }
     let first = screenshot(output);
     sleep(Duration::from_secs(1));
     let second = screenshot(output);
@@ -126,8 +161,8 @@ fn plays(codec: Codec) {
     let Some(video) = encode(&dir, codec) else {
         return;
     };
-    let (output, _, _) = first_output();
     let shell = start_in(&dir, &video);
+    let (output, _, _) = first_output();
     wait_until_shown(&output, &shell);
     assert!(
         wait_for(Duration::from_secs(15), || shell.log_text().contains(
@@ -138,6 +173,14 @@ fn plays(codec: Codec) {
         shell.log_text()
     );
     assert_plays(&output, &video, &shell);
+    // The device and external-image lines of the start, for the reader of a passing run (`--nocapture`).
+    for line in shell.log_text().lines().filter(|line| {
+        line.contains("compositor's device")
+            || line.contains("cannot take images")
+            || line.contains("video: external image ")
+    }) {
+        println!("{line}");
+    }
     let status = wallpaper_status();
     assert_eq!(status["enabled"], true);
     assert_eq!(status["notice"], serde_json::Value::Null);
@@ -147,30 +190,30 @@ fn plays(codec: Codec) {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_video_wallpaper_plays_on_the_real_gpu_h264() {
     plays(Codec::H264);
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_video_wallpaper_plays_on_the_real_gpu_h265() {
     plays(Codec::H265);
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_video_wallpaper_plays_on_the_real_gpu_av1() {
     plays(Codec::Av1);
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_missing_file_shows_the_notice() {
     let dir = common::test_dir("wallpaper-video-missing");
     let missing = dir.join("no-such-video.mp4");
-    let (output, _, _) = first_output();
     let shell = start_in(&dir, &missing);
+    let (output, _, _) = first_output();
     wait_until_shown(&output, &shell);
     let status = wallpaper_status();
     assert_eq!(
@@ -231,14 +274,14 @@ fn a_missing_file_shows_the_notice() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn an_unsupported_format_shows_the_notice() {
     let dir = common::test_dir("wallpaper-video-unsupported");
     // A file that is no video: the probe finds no container.
     let file = dir.join("not-a-video.mp4");
     std::fs::write(&file, b"this is plain text, not a video file\n").expect("the file");
-    let (output, _, _) = first_output();
     let shell = start_in(&dir, &file);
+    let (output, _, _) = first_output();
     wait_until_shown(&output, &shell);
     assert!(
         wait_for(Duration::from_secs(15), || wallpaper_status()["notice"]
@@ -270,7 +313,7 @@ fn an_unsupported_format_shows_the_notice() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn it_pauses_under_a_fullscreen_window() {
     let dir = common::test_dir("wallpaper-video-fullscreen");
     // A video when the GPU may decode it; else a missing file, which covers the screen all the same.
@@ -279,7 +322,6 @@ fn it_pauses_under_a_fullscreen_window() {
     } else {
         dir.join("missing.mp4")
     };
-    let (_, _, _) = first_output();
     let shell = start_in(&dir, &video);
     let window = Window::open("org.example.RigWallpaperFullscreen");
     let output = window.monitor().expect("the window's monitor");
@@ -311,7 +353,7 @@ fn it_pauses_under_a_fullscreen_window() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn an_hdr_video_on_an_sdr_output_is_tone_mapped() {
     if !real_gpu("an_hdr_video_on_an_sdr_output_is_tone_mapped") {
         return;
@@ -320,8 +362,8 @@ fn an_hdr_video_on_an_sdr_output_is_tone_mapped() {
     let Some(video) = encode_hdr(&dir) else {
         return;
     };
-    let (output, _, _) = first_output();
     let shell = start_in(&dir, &video);
+    let (output, _, _) = first_output();
     wait_until_shown(&output, &shell);
     assert!(
         wait_for(Duration::from_secs(15), || wallpaper_status()["video_hdr"]
@@ -369,7 +411,7 @@ fn an_hdr_video_on_an_sdr_output_is_tone_mapped() {
 
 /// Turning the wallpaper off in the settings while the shell runs takes the views away.
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn turning_it_off_removes_it() {
     let (shell, dir) = start("wallpaper-video-off", Path::new("/nonexistent/clip.mp4"));
     let (output, _, _) = first_output();
@@ -386,35 +428,11 @@ fn turning_it_off_removes_it() {
     assert_eq!(status["notice"], serde_json::Value::Null);
 }
 
-/// `hyprctl ARGS` in the rig (its program from `HYPERTK_RIG_HYPRCTL`, else `PATH`), with only the rig's variables.
-fn hyprctl(args: &[&str]) -> String {
-    let program = std::env::var_os("HYPERTK_RIG_HYPRCTL")
-        .filter(|program| !program.is_empty())
-        .map_or_else(|| PathBuf::from("hyprctl"), PathBuf::from);
-    let output = Command::new(program)
-        .args(args)
-        .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| {
-            matches!(
-                name.to_str(),
-                Some(
-                    "PATH" | "XDG_RUNTIME_DIR" | "HYPRLAND_INSTANCE_SIGNATURE" | "WAYLAND_DISPLAY"
-                )
-            )
-        }))
-        .stdin(Stdio::null())
-        .output()
-        .expect("hyprctl runs");
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// An output of the rig's Hyprland in its HDR preset for the length of a test (Hyprland 0.57.2's `hl.monitor` with
-/// `cm = "hdr"`, 10 bits and `supports_wide_color`/`supports_hdr` forced on: the rig's headless outputs have no EDID);
-/// its own rule again when dropped.
+/// An output of the rig's HyperWM in its HDR preset for the length of a test (a monitor rule with `cm` "hdr", 10 bits
+/// and `supports_wide_color`/`supports_hdr` forced on: the rig's headless outputs have no EDID); the monitor rules as
+/// they were when dropped.
 struct HdrOutput {
-    name: String,
-    /// `mode`, `position` and `scale` of its rule now.
-    place: String,
+    _rule: common::MonitorRule,
 }
 
 impl HdrOutput {
@@ -423,20 +441,13 @@ impl HdrOutput {
             .into_iter()
             .find(|monitor| monitor["name"].as_str() == Some(name))
             .unwrap_or_else(|| panic!("no monitor {name}"));
-        let number = |key: &str| monitor[key].as_f64().unwrap_or(0.0);
-        let place = format!(
-            "mode = \"{}x{}@60\", position = \"{}x{}\", scale = {}",
-            number("width"),
-            number("height"),
-            number("x"),
-            number("y"),
-            number("scale")
+        let rule = common::MonitorRule::set(
+            name,
+            &format!(
+                "{}, cm = \"hdr\", bitdepth = 10, supports_wide_color = 1, supports_hdr = 1",
+                common::monitor_place(&monitor)
+            ),
         );
-        let output = HdrOutput {
-            name: name.to_owned(),
-            place,
-        };
-        output.rule("cm = \"hdr\", bitdepth = 10, supports_wide_color = 1, supports_hdr = 1");
         assert!(
             wait_for(Duration::from_secs(5), || common::monitors().iter().any(
                 |monitor| {
@@ -447,35 +458,16 @@ impl HdrOutput {
             "{name} is not in the HDR preset: {:?}",
             common::monitors()
         );
-        output
-    }
-
-    fn rule(&self, colour: &str) {
-        let rule = format!(
-            "hl.monitor({{ output = \"{}\", {}, {colour} }})",
-            self.name, self.place
-        );
-        let answer = hyprctl(&["eval", &rule]);
-        assert_eq!(answer.trim(), "ok", "hyprctl eval {rule}");
-    }
-}
-
-impl Drop for HdrOutput {
-    fn drop(&mut self) {
-        let rule = format!(
-            "hl.monitor({{ output = \"{}\", {}, cm = \"srgb\", bitdepth = 8, supports_wide_color = 0, \
-             supports_hdr = 0 }})",
-            self.name, self.place
-        );
-        hyprctl(&["eval", &rule]);
+        HdrOutput { _rule: rule }
     }
 }
 
 /// docs/SHELL-P5.md section 7 (mpvbackground's "mpv options per screen" and `new_screen` line): an HDR video in
 /// passthrough mode on an output whose colour description says PQ, with a compositor that describes PQ surfaces with
-/// luminances, takes the HDR path (the frames on a subsurface tagged PQ/BT.2020); the SDR output beside it the SDR path.
+/// luminances, takes the HDR path (the frames handed to HyperWM as an external image tagged PQ/BT.2020); the SDR
+/// output beside it the SDR path.
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn an_hdr_video_on_an_hdr_output_takes_the_hdr_path() {
     if !real_gpu("an_hdr_video_on_an_hdr_output_takes_the_hdr_path") {
         return;
@@ -484,6 +476,10 @@ fn an_hdr_video_on_an_hdr_output_takes_the_hdr_path() {
     let Some(video) = encode_hdr(&dir) else {
         return;
     };
+    // The first output goes into HyperWM's HDR preset once the shell (HyperWM with the shell inside) runs, and only
+    // then is the video turned on, so that its player is made for the output's PQ description (nothing here relies on
+    // the wallpaper re-making a player when an output's description changes).
+    let shell = start_without_video(&dir);
     let names: Vec<String> = common::monitors()
         .iter()
         .filter_map(|monitor| monitor["name"].as_str().map(str::to_owned))
@@ -491,7 +487,7 @@ fn an_hdr_video_on_an_hdr_output_takes_the_hdr_path() {
     assert!(names.len() >= 2, "the rig has two outputs: {names:?}");
     let (hdr_name, sdr_name) = (names[0].clone(), names[1].clone());
     let hdr_output = HdrOutput::new(&hdr_name);
-    let shell = start_in(&dir, &video);
+    write_video_settings(&dir, &video);
     wait_until_shown(&hdr_name, &shell);
     wait_until_shown(&sdr_name, &shell);
     let hdr_line = format!(
@@ -518,28 +514,22 @@ fn an_hdr_video_on_an_hdr_output_takes_the_hdr_path() {
         status["color_management"], true,
         "the compositor describes PQ surfaces with luminances"
     );
-    // The player's subsurface passes the frames through on the HDR output.
-    let passthrough = format!("video: {hdr_name}: the HDR path is in use (passthrough)");
-    assert!(
-        wait_for(Duration::from_secs(15), || shell
-            .log_text()
-            .contains(&passthrough)),
-        "{passthrough:?}: {}",
-        shell.log_text()
-    );
-    assert!(
-        !shell
-            .log_text()
-            .contains(&format!("video: {sdr_name}: the HDR path is in use")),
-        "the SDR output stays tone mapped: {}",
-        shell.log_text()
-    );
-    // The picture is there: the subsurface shows the video (not black) in the output's centre.
+    // Inside HyperWM the frames go to the compositor as the wallpaper window's external image
+    // (`Host::set_external_image`, HyperTK's embedded video output): neither output fell back to the still wallpaper or
+    // to black.
+    assert_external_image(&shell);
+    // The picture is there: the external image shows the video (not black) in the output's centre.
     sleep(Duration::from_secs(1));
     let shot = screenshot(&hdr_name);
     let luma = mean_luma(&shot.2, 4);
     println!("the HDR output's mean luma: {luma:.1}");
-    assert!(luma > 10.0, "the HDR output is black (mean luma {luma:.1})");
+    if luma <= 10.0 {
+        not_shown(
+            &hdr_name,
+            &format!("the HDR output is black (mean luma {luma:.1})"),
+            &shell,
+        );
+    }
     drop(shell);
     drop(hdr_output);
 }

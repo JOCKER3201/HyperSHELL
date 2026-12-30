@@ -3,10 +3,11 @@
 // See LICENSES/Apache-2.0.txt.
 //
 // SystemUI's RotationLockTile (qs/tiles/RotationLockTile.java): on while the panel turns with the device; offered only
-// where HyperDE follows an accelerometer (Core/AutoRotate; `hyperde rotation on|off`, HYPER_SHELL_HYPERDE names a
-// stand-in, which the dry run lets run).
+// where the compositor follows an accelerometer (Core/AutoRotate: HyperWM's tablet mode and rotation lock).
 //
-// PORT: `standIn` is `HYPER_SHELL_HYPERDE` set.
+// PORT: the QML's `standIn` (HYPER_SHELL_HYPERDE naming a stand-in for `hyperde rotation`) is gone with HyperDE's
+// rotation command. The switch sets the rotation lock of the compositor the shell runs in, so it is a local effect
+// that the dry run does not hold back (as Night Light's gamma).
 //
 // Owner: p2-tiles-display.
 
@@ -44,45 +45,48 @@ pub fn new(shell: &Shell, key: &str) -> Rc<QsTileDef> {
         let rotate = rotate.clone();
         def.shown.bind(move || rotate.available.get());
     }
-    def.stand_in.set(shell.hooks.hyperde.is_some());
+    // The rotation lock acts only on the compositor the shell runs in.
+    def.local_effect.set(true);
     def.set_toggle(move || rotate.toggle());
     def
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use hypertk::embedded::contract::Event;
+    use hypertk::embedded::contract::Snapshot;
+    use hypertk::embedded::contract::tablet::{Orientation, TabletModeState};
 
     use super::*;
-    use crate::core::night_light::testing::{
-        event_loop, fixture_program, headless_in, program_log, run_for, run_until, tile_state,
-    };
+    use crate::core::auto_rotate::AutoRotate;
+    use crate::core::night_light::testing::{headless_in, tile_state};
+    use crate::services::input_method::testing::{RecordingHost, compositor};
+    use hypertk::embedded::services::Compositor;
 
-    fn setup(name: &str, stand_in: bool) -> (Shell, std::path::PathBuf) {
-        headless_in(name, |hooks, dir| {
-            std::fs::write(
-                dir.join("rotation.json"),
-                r#"{"available": true, "on": true, "active": true}"#,
-            )
-            .unwrap();
-            hooks.rotation_file = Some(dir.join("rotation.json"));
-            hooks.dev_dryrun = true;
-            if stand_in {
-                let program = fixture_program(
-                    dir,
-                    "hyperde",
-                    r#"if [ "$2" = on ]; then on=true; else on=false; fi
-printf '{"available": true, "on": %s}' "$on" > "$DIR/next.json" && mv "$DIR/next.json" "$DIR/rotation.json""#,
-                );
-                hooks.hyperde = Some(program.display().to_string());
-            }
-        })
+    /// The compositor's tablet mode: in tablet mode, an accelerometer, unlocked unless `locked`.
+    fn state(accelerometer: bool, locked: bool) -> TabletModeState {
+        let mut state = TabletModeState::default();
+        state.tablet_mode = true;
+        state.tablet_mode_switch = true;
+        state.orientation = Orientation::Normal;
+        state.orientation_available = accelerometer;
+        state.rotation_lock = locked;
+        state
+    }
+
+    /// A headless context (in the dry run) whose AutoRotate follows a recording host's tablet mode.
+    fn setup(name: &str) -> (Shell, std::rc::Rc<RecordingHost>, Compositor) {
+        let (shell, _dir) = headless_in(name, |hooks, _| hooks.dev_dryrun = true);
+        let mut snapshot = Snapshot::default();
+        snapshot.tablet = state(true, false);
+        let (host, compositor) = compositor(snapshot);
+        shell.install_auto_rotate(AutoRotate::embedded(&compositor));
+        (shell, host, compositor)
     }
 
     #[test]
-    fn states_and_the_toggle_through_the_stand_in() {
-        let event_loop = event_loop();
-        let (shell, dir) = setup("tile-rotation", true);
+    fn states_and_the_toggle_through_the_compositors_rotation_lock() {
+        let (shell, host, compositor) = setup("tile-rotation");
         let tile = new(&shell, "rotation");
         assert_eq!(
             tile_state(&tile),
@@ -94,11 +98,12 @@ printf '{"available": true, "on": %s}' "$on" > "$DIR/next.json" && mv "$DIR/next
                 true
             )
         );
-        // HYPER_SHELL_HYPERDE names a stand-in: the dry run lets it run.
-        assert!(tile.stand_in.get());
+        // The lock acts on the compositor the shell runs in: the dry run lets it act.
+        assert!(tile.local_effect.get());
         assert!(!tile.dry_run.get());
         tile.activate();
-        run_until(&event_loop, "off", || !tile.active.get());
+        assert_eq!(host.calls(), ["set_rotation_lock true"]);
+        compositor.handle_event(&Event::TabletModeChanged(state(true, true)));
         assert_eq!(
             tile_state(&tile),
             (
@@ -109,22 +114,19 @@ printf '{"available": true, "on": %s}' "$on" > "$DIR/next.json" && mv "$DIR/next
                 true
             )
         );
-        assert_eq!(program_log(&dir, "hyperde"), ["rotation off"]);
     }
 
     #[test]
-    fn hyperde_itself_is_held_back_in_a_dry_run_and_hidden_without_an_accelerometer() {
-        let event_loop = event_loop();
-        let (shell, dir) = setup("tile-rotation-dry", false);
+    fn hidden_without_an_accelerometer_or_a_compositor() {
+        let (shell, _host, compositor) = setup("tile-rotation-hidden");
         let tile = new(&shell, "rotation");
-        assert!(!tile.stand_in.get());
-        assert!(tile.dry_run.get());
-        tile.activate();
-        run_for(&event_loop, Duration::from_millis(200));
-        assert!(tile.active.get());
-        // Not available: hidden.
-        std::fs::write(dir.join("next.json"), r#"{"available": false}"#).unwrap();
-        std::fs::rename(dir.join("next.json"), dir.join("rotation.json")).unwrap();
-        run_until(&event_loop, "hidden", || !tile.shown.get());
+        assert!(tile.shown.get());
+        compositor.handle_event(&Event::TabletModeChanged(state(false, false)));
+        assert!(!tile.shown.get());
+
+        // Headless: nothing to follow, not offered.
+        let (shell, _dir) = headless_in("tile-rotation-headless", |_, _| {});
+        let tile = new(&shell, "rotation");
+        assert!(!tile.shown.get());
     }
 }

@@ -8,45 +8,40 @@
 // times, with `night-light-start` and `night-light-end`). Gamma acts only on the compositor the shell runs in, so the
 // dry run does not hold it back.
 //
-// PORT: native (docs/SHELL.md, "Native replacements"): in place of wlsunset, the shell sets the outputs' gamma ramps
-// itself (hypertk-svc-wayland's `GammaManager`, `GammaRamp::from_temperature`, gamma 1.0) on every screen while the low
-// temperature applies (the schedule's night, or always without one), identity ramps (6500 K, wlsunset's day)
-// otherwise; where an output refuses gamma control (`GammaState::Failed`) it uses the CTM (`Ctm::from_temperature`,
-// committed per output) instead; `available` is true when the compositor offers either protocol. A change of the
-// temperature, the schedule or the time of day's side of the schedule reaches the compositor 300 ms after the changes
-// stop (`restartTimer`). `enabled` is "the tint is being applied" (wlsunset running in the QML). Turned off, the gamma
-// controls are dropped (the compositor restores the ramps) and the CTMs set back to identity. When no output takes the
-// tint at all, the light is turned off and saved so, as the QML does when wlsunset quits by itself. The CTM manager is
-// bound only once an output needs it (Hyprland lets only the first client that binds it set CTMs). The PidFile named
-// "wlsunset" stays: it ends a wlsunset an earlier QML shell left running, which would hold the outputs' gamma
-// (Hyprland gives gamma control to one client per output), and is `ready` before the shell takes the gamma. With
-// `HYPER_SHELL_SUNSET` set, the QML's path: that program is run with `nightLight.sunsetCommand` (restarted on changes,
-// its pid in the PidFile, its exit handled as the QML does); `sunsetFound` is `command -v` of it, answered at once.
-// A headless context (no compositor, no stand-in) makes no PidFile: there is no gamma an earlier wlsunset could hold.
+// PORT: the shell runs inside HyperWM (docs/SHELL-P7.md section 7.6). In place of wlsunset the tint is
+// `Compositor::set_gamma` per output with a gamma table (`OutputInfo::gamma_size`, the ramp of
+// `GammaRamp::from_temperature`, gamma 1.0, converted to the contract's) while the low temperature applies (the
+// schedule's night, or always without one), 6500 K (wlsunset's day) otherwise, restored with `set_gamma(output, None)`
+// when the light goes off. A change of the temperature or of the time of day's side of the schedule reaches the
+// compositor 300 ms after the changes stop (`restartTimer`). `enabled` is "the tint is being applied" (wlsunset running
+// in the QML). There is no CTM fallback: the embed contract (1.6) has `set_ctm` only, and the output's one CTM belongs
+// to the screen effects. The light is unavailable while no output has a gamma table (the log names each enabled
+// output's `gamma_size` then: a headless or nested output has none), and after the host answered
+// `NotSupported` (docs/EMBEDDED.md section 6.4); an output the host refuses by another error counts as failed, and the
+// light goes off and is saved so when every output fails, as the QML does when wlsunset quits by itself. No program
+// holds the gamma inside the compositor, so the QML's PidFile for a leftover wlsunset has no counterpart. Headless (no
+// compositor) there is nothing to tint.
 //
-// Owner: p2-tiles-display.
+// Owner: p2-tiles-display; the embedded backend: shell-lock.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use hyper_shell_logic::core::night_light::{self as night, Schedule, Settings as NightSettings};
 use hypertk::core::EventLoop;
-use hypertk::protocols::GlobalList;
-use hypertk::wayland_client::{Connection, Proxy};
+use hypertk::embedded::contract::color::GammaRamp as EmbeddedRamp;
+use hypertk::embedded::contract::output::OutputInfo;
+use hypertk::embedded::contract::{Event, HostError, OutputId};
+use hypertk::embedded::services::{Change, Compositor};
 use hypertk::{Memo, Prop, Subscription, Timer, batch};
-use hypertk_svc_desktop::{Process, ProcessBuilder, StdioMode};
-use hypertk_svc_wayland::{Ctm, CtmControl, GammaControl, GammaManager, GammaRamp, GammaState};
+use hypertk_svc_wayland::GammaRamp;
 use serde_json::json;
 
 use crate::context::Shell;
-use crate::core::pid_file::PidFile;
 use crate::core::settings::Settings;
 use crate::services::clock::SystemClock;
-
-/// The program the QML runs and whose leftover the PidFile ends.
-const WLSUNSET: &str = "wlsunset";
 
 /// `restartTimer.interval`.
 const RESTART_DELAY: Duration = Duration::from_millis(300);
@@ -54,23 +49,9 @@ const RESTART_DELAY: Duration = Duration::from_millis(300);
 /// The custom schedule's clock tick.
 const MINUTE_TICK: Duration = Duration::from_secs(30);
 
-/// The protocols' interface names (`available` without binding them).
-const GAMMA_INTERFACE: &str = "zwlr_gamma_control_manager_v1";
-const CTM_INTERFACE: &str = "hyprland_ctm_control_manager_v1";
-
-/// An output the tint goes to: its name and its `wl_output` proxy.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct OutputRef {
-    pub name: String,
-    pub proxy: Proxy,
-}
-
 /// Night Light (SystemUI's NightDisplayTile): the screen tinted amber.
 pub struct NightLight {
-    /// `sunsetProgram`: `HYPER_SHELL_SUNSET` (the stand-in path), else `None` (native gamma).
-    #[allow(dead_code, reason = "the stub's public member; read by the unit tests")]
-    pub sunset_program: Option<String>,
-    /// `available`: the compositor offers gamma or CTM control (or the stand-in program exists).
+    /// `available`: an output has a gamma table and the host did not refuse gamma as unsupported.
     pub available: Memo<bool>,
     /// `settings`: `nightLight.normalizeSettings` of the five keys.
     pub settings: Memo<NightSettings>,
@@ -87,10 +68,6 @@ pub struct NightLight {
     /// `minuteOfDay`: the time of day for a custom schedule, every 30 s while it is custom.
     pub minute_of_day: Prop<u32>,
     keys: Rc<Settings>,
-    /// `pidFile`; none without a compositor (a headless context has no gamma an earlier wlsunset could hold).
-    pid_file: Option<Rc<PidFile>>,
-    /// `commandText`: wlsunset's command line as text (a change of what it says restarts the tint).
-    command_text: Memo<String>,
     backend: Backend,
     restart_timer: Timer,
     minute_timer: Timer,
@@ -100,107 +77,161 @@ pub struct NightLight {
 
 /// Where the tint comes from.
 enum Backend {
-    /// The compositor's gamma and CTM protocols.
-    Native(Native),
-    /// `HYPER_SHELL_SUNSET`: the QML's program path.
-    StandIn(StandIn),
+    /// Inside HyperWM: the compositor's gamma tables through the host.
+    Embedded(Embedded),
     /// No compositor (a headless context): nothing to tint.
     None,
 }
 
-/// The QML's `Process` running the stand-in.
-struct StandIn {
-    program: String,
-    /// `sunsetFound`.
-    found: Prop<bool>,
-    /// `sunset.running`.
-    running: Prop<bool>,
-    /// `sunset.restarting`.
-    restarting: Cell<bool>,
-    process: RefCell<Option<Process>>,
+/// An output of the embedded compositor that has a gamma table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GammaOutput {
+    id: OutputId,
+    name: String,
+    size: u32,
 }
 
-/// The native tint: gamma ramps per output, the CTM where gamma fails.
-struct Native {
-    conn: Connection,
-    globals: Rc<GlobalList>,
-    gamma: Option<GammaManager>,
-    /// Bound on first need.
-    ctm: RefCell<Option<CtmControl>>,
-    outputs: Memo<Vec<OutputRef>>,
-    /// The outputs being tinted, by name.
-    tinted: RefCell<BTreeMap<String, Tinted>>,
+/// The embedded tint: gamma ramps through the host.
+struct Embedded {
+    compositor: Compositor,
+    /// The enabled outputs with a gamma table, kept current from the compositor's output events.
+    outputs: Prop<Vec<GammaOutput>>,
+    /// The host answered `NotSupported`: the light is unavailable.
+    unsupported: Prop<bool>,
+    /// The outputs being tinted: the temperature each was given (`None`: the host refused it).
+    tinted: RefCell<BTreeMap<OutputId, Option<u32>>>,
     /// Tinting (the QML's `running`).
     active: Cell<bool>,
+    /// The outputs without a gamma table the log said so about (one line each).
+    told: RefCell<BTreeSet<OutputId>>,
+    reader: Rc<RefCell<Option<Compositor>>>,
+    _subscription: hypertk::core::Subscription,
 }
 
-/// What one output is given.
-struct Tinted {
-    proxy: Proxy,
-    control: Option<GammaControl>,
-    _state: Option<hypertk_svc_wayland::Subscription>,
-    mode: Mode,
-    /// The temperature last sent, with the mode it went by.
-    sent: Option<(Mode, u32)>,
+impl Embedded {
+    fn new(compositor: Compositor) -> Embedded {
+        let outputs = Prop::new(gamma_outputs(&compositor));
+        // The last "no output has a gamma table" summary the log gave (said again only when it changes).
+        let unavailable_told = Rc::new(RefCell::new(None));
+        tell_unavailable(&compositor, &unavailable_told);
+        // The subscription reads the outputs again from the service, which owns the subscription: the handle it holds
+        // is let go of when this is dropped, which breaks the cycle.
+        let reader = Rc::new(RefCell::new(Some(compositor.clone())));
+        let subscription = {
+            let (outputs, reader, told) =
+                (outputs.clone(), reader.clone(), unavailable_told.clone());
+            compositor.subscribe(move |change| {
+                let refresh = matches!(
+                    change,
+                    Change::Reset
+                        | Change::Event(
+                            Event::OutputAdded(_)
+                                | Event::OutputRemoved(_)
+                                | Event::OutputChanged(_)
+                        )
+                );
+                if refresh && let Some(service) = reader.borrow().as_ref() {
+                    outputs.set(gamma_outputs(service));
+                    tell_unavailable(service, &told);
+                }
+            })
+        };
+        Embedded {
+            compositor,
+            outputs,
+            unsupported: Prop::new(false),
+            tinted: RefCell::new(BTreeMap::new()),
+            active: Cell::new(false),
+            told: RefCell::new(BTreeSet::new()),
+            reader,
+            _subscription: subscription,
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    /// Waiting for the gamma size.
-    Pending,
-    Gamma,
-    Ctm,
-    /// Neither protocol takes it.
-    Failed,
+impl Embedded {
+    /// Off: the ramps given back (the host restores the default ones).
+    fn release(&self) {
+        self.active.set(false);
+        let tinted = std::mem::take(&mut *self.tinted.borrow_mut());
+        for (id, sent) in tinted {
+            if sent.is_some()
+                && let Err(error) = self.compositor.set_gamma(id, None)
+            {
+                log::debug!("night light: restoring the ramp: {error}");
+            }
+        }
+    }
+}
+
+impl Drop for Embedded {
+    fn drop(&mut self) {
+        self.reader.borrow_mut().take();
+    }
+}
+
+/// The enabled outputs that have a gamma table, whatever their colour description.
+///
+/// Deliberately no transfer-function filter: PQ and HLG outputs get the same plain SDR ramp as sRGB ones, because the
+/// compositor turns a ramp on such an output into a transfer-aware LUT (the ramp's per-channel white-point gains
+/// applied in linear light; HyperWM's `docs/PICTURE.md`). Skipping or pre-distorting HDR outputs here would
+/// double-correct them.
+fn gamma_outputs(compositor: &Compositor) -> Vec<GammaOutput> {
+    compositor
+        .outputs()
+        .into_iter()
+        .filter(|output| output.enabled && output.gamma_size > 0)
+        .map(|output| GammaOutput {
+            id: output.id,
+            name: output.name,
+            size: output.gamma_size,
+        })
+        .collect()
+}
+
+/// Why the light is unavailable when no enabled output has a gamma table: every enabled output with its
+/// `gamma_size` (`HTK-1 gamma_size 0, HTK-2 gamma_size 0`); `None` while an output has one or no output is enabled.
+fn no_gamma_table_summary(outputs: &[OutputInfo]) -> Option<String> {
+    let enabled: Vec<&OutputInfo> = outputs.iter().filter(|output| output.enabled).collect();
+    if enabled.is_empty() || enabled.iter().any(|output| output.gamma_size > 0) {
+        return None;
+    }
+    Some(
+        enabled
+            .iter()
+            .map(|output| format!("{} gamma_size {}", output.name, output.gamma_size))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// Logs once per change that the light is unavailable because the compositor reports no gamma table on any enabled
+/// output (a nested or headless output has none), with each output's `gamma_size` as the evidence.
+fn tell_unavailable(compositor: &Compositor, told: &RefCell<Option<String>>) {
+    let summary = no_gamma_table_summary(&compositor.outputs());
+    if *told.borrow() == summary {
+        return;
+    }
+    if let Some(summary) = &summary {
+        log::info!("night light: unavailable: no enabled output has a gamma table ({summary})");
+    }
+    *told.borrow_mut() = summary;
 }
 
 impl NightLight {
     /// The singleton (`ShellContext::night_light`).
     pub fn new(shell: &Shell) -> Rc<NightLight> {
-        let backend = match (&shell.hooks.sunset, &shell.app) {
-            (Some(program), _) => Backend::StandIn(StandIn {
-                program: program.clone(),
-                found: Prop::new(hypertk_svc_desktop::files::find_program(program).is_some()),
-                running: Prop::new(false),
-                restarting: Cell::new(false),
-                process: RefCell::new(None),
-            }),
-            (None, Some(app)) => {
-                let outputs = match &shell.screens {
-                    Some(screens) => {
-                        let model = screens.model();
-                        Memo::new(move || {
-                            model
-                                .rows()
-                                .iter()
-                                .filter_map(|screen| {
-                                    let proxy = screen.wl_output()?.proxy()?;
-                                    Some(OutputRef {
-                                        name: screen.name(),
-                                        proxy,
-                                    })
-                                })
-                                .collect()
-                        })
-                    }
-                    None => Prop::new(Vec::new()).read_only(),
-                };
-                Backend::Native(Native::new(app.connection(), app.globals(), outputs))
-            }
-            (None, None) => Backend::None,
-        };
-        NightLight::with_backend(shell, backend)
+        let embedded = hypertk::embedded::current().map(|context| context.compositor().clone());
+        NightLight::with_compositor(shell, embedded)
     }
 
-    /// The native path on a given connection and outputs (tests: a fake compositor).
-    #[cfg(test)]
-    pub(crate) fn with_outputs(
-        shell: &Shell,
-        conn: Connection,
-        globals: Rc<GlobalList>,
-        outputs: Memo<Vec<OutputRef>>,
-    ) -> Rc<NightLight> {
-        NightLight::with_backend(shell, Backend::Native(Native::new(conn, globals, outputs)))
+    /// The tint on a compositor given (`None`: headless, nothing to tint); tests pass one over a recording host.
+    pub(crate) fn with_compositor(shell: &Shell, compositor: Option<Compositor>) -> Rc<NightLight> {
+        let backend = match compositor {
+            Some(compositor) => Backend::Embedded(Embedded::new(compositor)),
+            None => Backend::None,
+        };
+        NightLight::with_backend(shell, backend)
     }
 
     fn with_backend(shell: &Shell, backend: Backend) -> Rc<NightLight> {
@@ -241,46 +272,20 @@ impl NightLight {
                 })
             })
         };
-        let sunset_program = match &backend {
-            Backend::StandIn(stand_in) => Some(stand_in.program.clone()),
-            _ => None,
-        };
-        let program = sunset_program
-            .clone()
-            .unwrap_or_else(|| WLSUNSET.to_owned());
-        let command_text = {
-            let (settings, program) = (settings.clone(), program.clone());
-            Memo::new(move || {
-                let value = settings.get();
-                let saved = json!({
-                    "on": value.on,
-                    "temperature": value.temperature,
-                    "schedule": value.schedule.name(),
-                    "start": value.start,
-                    "end": value.end,
-                });
-                serde_json::to_string(&night::sunset_command(&program, Some(&saved)))
-                    .unwrap_or_default()
-            })
-        };
         let available = match &backend {
-            Backend::StandIn(stand_in) => stand_in.found.read_only(),
-            Backend::Native(native) => {
-                let offered = native.globals.find(GAMMA_INTERFACE).is_some()
-                    || native.globals.find(CTM_INTERFACE).is_some();
-                Prop::new(offered).read_only()
+            Backend::Embedded(embedded) => {
+                let (outputs, unsupported) =
+                    (embedded.outputs.clone(), embedded.unsupported.clone());
+                Memo::new(move || !unsupported.get() && outputs.with(|outputs| !outputs.is_empty()))
             }
             Backend::None => Prop::new(false).read_only(),
         };
-        let pid_file = (!matches!(backend, Backend::None))
-            .then(|| PidFile::new(shell, WLSUNSET, &program, "TERM"));
         let restart_timer = Timer::with_interval(RESTART_DELAY);
         let minute_timer = Timer::with_interval(MINUTE_TICK);
         minute_timer.repeat.set(true);
         minute_timer.triggered_on_start.set(true);
 
         let this = Rc::new_cyclic(|this: &Weak<NightLight>| NightLight {
-            sunset_program,
             available,
             settings,
             temperature,
@@ -290,8 +295,6 @@ impl NightLight {
             night,
             minute_of_day,
             keys,
-            pid_file,
-            command_text,
             backend,
             restart_timer,
             minute_timer,
@@ -313,17 +316,17 @@ impl NightLight {
                 }
             }
         };
-        // `onCommandTextChanged`: once the changes stop, the tint is set again. The native path also waits so for the
-        // night's start and end (wlsunset changes the temperature at those times itself).
+        // `onCommandTextChanged` (a new temperature) and the night's start and end (wlsunset changes the temperature at
+        // those times itself): once the changes stop, the tint is set again.
         {
             let restart = on_self(NightLight::restart_soon);
-            subscriptions.push(self.command_text.on_change(move |_| restart()));
+            subscriptions.push(self.temperature.on_change(move |_| restart()));
         }
-        if matches!(self.backend, Backend::Native(_)) {
+        {
             let restart = on_self(NightLight::restart_soon);
             subscriptions.push(self.night.on_change(move |_| restart()));
         }
-        // `onWantedChanged`, `onSunsetFoundChanged`, `Settings.onReadyChanged`, `pidFile.onReadyChanged`.
+        // `onWantedChanged`, `onSunsetFoundChanged` (here: available), `Settings.onReadyChanged`.
         {
             let update = on_self(NightLight::update_tint);
             subscriptions.push(self.wanted.on_change(move |_| update()));
@@ -337,21 +340,14 @@ impl NightLight {
             subscriptions.push(self.keys.ready.on_change(move |_| update()));
         }
         {
-            let update = on_self(NightLight::update_tint);
-            if let Some(pid_file) = &self.pid_file {
-                subscriptions.push(pid_file.ready.on_change(move |_| update()));
-            }
-        }
-        {
             let restart = on_self(NightLight::restart);
             subscriptions.push(self.restart_timer.triggered.connect(move |_| restart()));
         }
-        if let Backend::Native(native) = &self.backend {
-            // A screen that comes or goes while the light is on.
+        if let Backend::Embedded(embedded) = &self.backend {
             let weak = self.this.clone();
-            subscriptions.push(native.outputs.on_change(move |_| {
+            subscriptions.push(embedded.outputs.on_change(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.apply_native();
+                    this.apply_embedded();
                 }
             }));
         }
@@ -404,8 +400,7 @@ impl NightLight {
     /// `if (sunset.running) restartTimer.restart()`.
     fn restart_soon(&self) {
         let running = match &self.backend {
-            Backend::StandIn(stand_in) => stand_in.running.get_untracked(),
-            Backend::Native(native) => native.active.get(),
+            Backend::Embedded(embedded) => embedded.active.get(),
             Backend::None => false,
         };
         if running {
@@ -413,32 +408,19 @@ impl NightLight {
         }
     }
 
-    /// `sunset.update()`: the tint on while wanted, offered, with the settings read and an earlier wlsunset ended.
+    /// `sunset.update()`: the tint on while wanted, offered and with the settings read.
     fn update_tint(&self) {
         let want = self.wanted.get_untracked()
             && self.available.get_untracked()
-            && self.keys.ready.get_untracked()
-            && self
-                .pid_file
-                .as_ref()
-                .is_none_or(|pid_file| pid_file.ready.get_untracked());
+            && self.keys.ready.get_untracked();
         match &self.backend {
-            Backend::StandIn(stand_in) => {
-                let running = stand_in.running.get_untracked();
-                if want && !running && !stand_in.restarting.get() {
-                    self.start_stand_in();
-                } else if !want && running {
+            Backend::Embedded(embedded) => {
+                if want && !embedded.active.get() {
+                    embedded.active.set(true);
+                    self.apply_embedded();
+                } else if !want && embedded.active.get() {
                     self.restart_timer.stop();
-                    stand_in.terminate();
-                }
-            }
-            Backend::Native(native) => {
-                if want && !native.active.get() {
-                    native.active.set(true);
-                    self.apply_native();
-                } else if !want && native.active.get() {
-                    self.restart_timer.stop();
-                    native.release();
+                    embedded.release();
                     self.enabled.set(false);
                 }
             }
@@ -446,17 +428,10 @@ impl NightLight {
         }
     }
 
-    /// `sunset.restart()`: the stand-in ended and started again; the native ramps sent again.
+    /// `sunset.restart()`: the ramps sent again.
     fn restart(&self) {
         match &self.backend {
-            Backend::StandIn(stand_in) => {
-                if !stand_in.running.get_untracked() {
-                    return;
-                }
-                stand_in.restarting.set(true);
-                stand_in.terminate();
-            }
-            Backend::Native(_) => self.apply_native(),
+            Backend::Embedded(_) => self.apply_embedded(),
             Backend::None => {}
         }
     }
@@ -470,179 +445,66 @@ impl NightLight {
         }
     }
 
-    /// Native: every output given the temperature (new outputs get a gamma control, gone ones are dropped).
-    fn apply_native(&self) {
-        let Backend::Native(native) = &self.backend else {
+    /// Embedded: every output with a gamma table given the temperature, the ramp converted to the contract's; the
+    /// light goes off when the host takes it nowhere.
+    fn apply_embedded(&self) {
+        let Backend::Embedded(embedded) = &self.backend else {
             return;
         };
-        if !native.active.get() {
+        if !embedded.active.get() {
             return;
         }
-        let outputs = native.outputs.get_untracked();
-        {
-            let mut tinted = native.tinted.borrow_mut();
-            tinted.retain(|name, entry| {
-                outputs
-                    .iter()
-                    .any(|output| output.name == *name && output.proxy == entry.proxy)
-            });
-        }
-        for output in &outputs {
-            let known = native.tinted.borrow().contains_key(&output.name);
-            if !known {
-                let entry = self.tint_entry(native, output);
-                native
-                    .tinted
-                    .borrow_mut()
-                    .insert(output.name.clone(), entry);
+        let outputs = embedded.outputs.get_untracked();
+        // An output that went away is let go of; the host restored its ramp with it.
+        embedded
+            .tinted
+            .borrow_mut()
+            .retain(|id, _| outputs.iter().any(|output| output.id == *id));
+        // An enabled output with no gamma table is not tinted (the output's one colour matrix is the screen effects').
+        for output in embedded.compositor.outputs() {
+            if output.enabled
+                && output.gamma_size == 0
+                && embedded.told.borrow_mut().insert(output.id)
+            {
+                log::info!(
+                    "night light: {} has no gamma table and is not tinted (the embed contract's other colour \
+                     call, set_ctm, holds the screen effects' matrix)",
+                    output.name
+                );
             }
         }
         let kelvin = self.kelvin();
-        let mut ctm_changed = false;
+        let mut refused = 0;
         for output in &outputs {
-            ctm_changed |= self.apply_output(native, &output.name, kelvin);
-        }
-        if ctm_changed && let Some(ctm) = native.ctm.borrow().as_ref() {
-            ctm.commit();
-        }
-        self.update_enabled(native);
-    }
-
-    /// A new output's entry: a gamma control whose state changes reach `apply_output`.
-    fn tint_entry(&self, native: &Native, output: &OutputRef) -> Tinted {
-        let Some(gamma) = &native.gamma else {
-            return Tinted {
-                proxy: output.proxy.clone(),
-                control: None,
-                _state: None,
-                mode: Mode::Pending,
-                sent: None,
-            };
-        };
-        let control = gamma.control(&output.proxy);
-        let subscription = {
-            let (weak, name) = (self.this.clone(), output.name.clone());
-            control.subscribe(move |_state| {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                let Backend::Native(native) = &this.backend else {
-                    return;
-                };
-                if !native.active.get() {
-                    return;
+            let sent = embedded.tinted.borrow().get(&output.id).copied();
+            if sent == Some(Some(kelvin)) {
+                continue;
+            }
+            if sent == Some(None) && embedded.unsupported.get_untracked() {
+                refused += 1;
+                continue;
+            }
+            let ramp = GammaRamp::from_temperature(output.size, kelvin, 1.0);
+            let ramp = EmbeddedRamp::new(ramp.red, ramp.green, ramp.blue);
+            match embedded.compositor.set_gamma(output.id, Some(ramp)) {
+                Ok(()) => {
+                    embedded.tinted.borrow_mut().insert(output.id, Some(kelvin));
                 }
-                if this.apply_output(native, &name, this.kelvin())
-                    && let Some(ctm) = native.ctm.borrow().as_ref()
-                {
-                    ctm.commit();
-                }
-                this.update_enabled(native);
-            })
-        };
-        Tinted {
-            proxy: output.proxy.clone(),
-            control: Some(control),
-            _state: Some(subscription),
-            mode: Mode::Pending,
-            sent: None,
-        }
-    }
-
-    /// Sends `kelvin` to one output by gamma, or by the CTM where gamma failed; true when a CTM was stored (to be
-    /// committed).
-    fn apply_output(&self, native: &Native, name: &str, kelvin: u32) -> bool {
-        let (proxy, state, mode, sent) = {
-            let tinted = native.tinted.borrow();
-            let Some(entry) = tinted.get(name) else {
-                return false;
-            };
-            (
-                entry.proxy.clone(),
-                entry.control.as_ref().map(GammaControl::state),
-                entry.mode,
-                entry.sent,
-            )
-        };
-        let (new_mode, ctm_stored) = match state {
-            Some(GammaState::Pending) => (Mode::Pending, false),
-            Some(GammaState::Ready { size }) => {
-                if sent == Some((Mode::Gamma, kelvin)) {
-                    (Mode::Gamma, false)
-                } else {
-                    let ramp = GammaRamp::from_temperature(size, kelvin, 1.0);
-                    let set =
-                        native.tinted.borrow().get(name).and_then(|entry| {
-                            entry.control.as_ref().map(|control| control.set(&ramp))
-                        });
-                    match set {
-                        Some(Ok(())) => {
-                            self.mark_sent(native, name, Mode::Gamma, kelvin);
-                            (Mode::Gamma, false)
-                        }
-                        Some(Err(error)) => {
-                            log::warn!("night light: {name}: {error}");
-                            (Mode::Failed, false)
-                        }
-                        None => (Mode::Pending, false),
+                Err(error) => {
+                    if matches!(error, HostError::NotSupported(_)) {
+                        embedded.unsupported.set(true);
+                    } else if sent != Some(None) {
+                        log::warn!("night light: {}: {error}", output.name);
                     }
+                    embedded.tinted.borrow_mut().insert(output.id, None);
+                    refused += 1;
                 }
             }
-            // `failed`, or no gamma manager at all: the CTM.
-            Some(GammaState::Failed) | None => {
-                if mode != Mode::Ctm && mode != Mode::Failed {
-                    log::info!("night light: {name}: gamma control failed, using the CTM");
-                }
-                if sent == Some((Mode::Ctm, kelvin)) {
-                    (Mode::Ctm, false)
-                } else {
-                    match native.ctm() {
-                        Some(ctm) => match ctm.set(&proxy, Ctm::from_temperature(kelvin)) {
-                            Ok(()) => {
-                                self.mark_sent(native, name, Mode::Ctm, kelvin);
-                                (Mode::Ctm, true)
-                            }
-                            Err(error) => {
-                                if mode != Mode::Failed {
-                                    log::warn!("night light: {error}");
-                                }
-                                (Mode::Failed, false)
-                            }
-                        },
-                        None => {
-                            if mode != Mode::Failed {
-                                log::warn!(
-                                    "night light: {name}: the compositor offers no CTM control either"
-                                );
-                            }
-                            (Mode::Failed, false)
-                        }
-                    }
-                }
-            }
-        };
-        if let Some(entry) = native.tinted.borrow_mut().get_mut(name) {
-            entry.mode = new_mode;
         }
-        ctm_stored
-    }
-
-    fn mark_sent(&self, native: &Native, name: &str, mode: Mode, kelvin: u32) {
-        if let Some(entry) = native.tinted.borrow_mut().get_mut(name) {
-            entry.sent = Some((mode, kelvin));
-        }
-    }
-
-    /// `enabled` (the tint applied), and wlsunset's quitting by itself where no output takes the tint at all: the
-    /// light is off then, and saved so.
-    fn update_enabled(&self, native: &Native) {
-        let all_failed = {
-            let tinted = native.tinted.borrow();
-            !tinted.is_empty() && tinted.values().all(|entry| entry.mode == Mode::Failed)
-        };
-        self.enabled.set(native.active.get() && !all_failed);
-        if native.active.get() && all_failed {
-            log::warn!("night light: no output takes the tint (neither gamma nor CTM control)");
+        let all_failed = !outputs.is_empty() && refused == outputs.len();
+        self.enabled.set(!all_failed);
+        if all_failed && !embedded.unsupported.get_untracked() {
+            log::warn!("night light: no output takes the tint");
             let weak = self.this.clone();
             let turn_off = move || {
                 if let Some(this) = weak.upgrade() {
@@ -655,158 +517,7 @@ impl NightLight {
             }
         }
     }
-
-    /// Starts the stand-in with `commandText` (`sunset.update()`'s start).
-    fn start_stand_in(&self) {
-        let Backend::StandIn(stand_in) = &self.backend else {
-            return;
-        };
-        let Some(event_loop) = EventLoop::current() else {
-            log::warn!("night light: no event loop to run {} on", stand_in.program);
-            return;
-        };
-        let argv: Vec<String> =
-            serde_json::from_str(&self.command_text.get_untracked()).unwrap_or_default();
-        let mut builder = ProcessBuilder::new(argv);
-        builder.stdout = StdioMode::Null;
-        builder.stderr = StdioMode::Pipe;
-        builder.collect = true;
-        let process = match Process::spawn(&event_loop, builder) {
-            Ok(process) => process,
-            Err(error) => {
-                log::warn!("night light: {}: {error}", stand_in.program);
-                return;
-            }
-        };
-        let pid = process.pid();
-        {
-            let weak = self.this.clone();
-            process.on_exit(move |output| {
-                if let Some(this) = weak.upgrade() {
-                    let code = match (output.exit.code, output.exit.signal) {
-                        (Some(code), _) => code,
-                        (None, Some(signal)) => 128 + signal,
-                        (None, None) => -1,
-                    };
-                    let said = String::from_utf8_lossy(&output.stderr).into_owned();
-                    let weak = this.this.clone();
-                    // After the handle's own callback: the handle is dropped there.
-                    let finish = move || {
-                        if let Some(this) = weak.upgrade() {
-                            this.stand_in_exited(code, &said);
-                        }
-                    };
-                    match EventLoop::current() {
-                        Some(event_loop) => event_loop.add_idle(finish).detach(),
-                        None => finish(),
-                    }
-                }
-            });
-        }
-        *stand_in.process.borrow_mut() = Some(process);
-        stand_in.running.set(true);
-        self.enabled.set(true);
-        if let Some(pid_file) = &self.pid_file {
-            pid_file.pid.set(pid);
-        }
-    }
-
-    /// The stand-in's exit: `onExited`, the stderr collector, then `onRunningChanged` and `onProcessIdChanged`.
-    fn stand_in_exited(&self, code: i32, said: &str) {
-        let Backend::StandIn(stand_in) = &self.backend else {
-            return;
-        };
-        drop(stand_in.process.borrow_mut().take());
-        // Quit by itself (not stopped here): the light is off, and saved so.
-        if !stand_in.restarting.get() && self.wanted.get_untracked() && code != 0 {
-            log::warn!("night light: {} quit ({code})", stand_in.program);
-            self.update(&|value| value.on = false);
-        }
-        let said = said.trim();
-        if !said.is_empty() {
-            log::warn!("night light: {}: {said}", stand_in.program);
-        }
-        stand_in.running.set(false);
-        self.enabled.set(false);
-        if let Some(pid_file) = &self.pid_file {
-            pid_file.pid.set(0);
-        }
-        if stand_in.restarting.get() {
-            stand_in.restarting.set(false);
-            self.update_tint();
-        }
-    }
 }
-
-impl StandIn {
-    /// `running = false`: SIGTERM; the exit follows on the loop.
-    fn terminate(&self) {
-        if let Some(process) = self.process.borrow().as_ref()
-            && let Err(error) = process.kill(hypertk::core::Signal::Term)
-        {
-            log::warn!("night light: {}: {error}", self.program);
-        }
-    }
-}
-
-impl Native {
-    fn new(conn: Connection, globals: Rc<GlobalList>, outputs: Memo<Vec<OutputRef>>) -> Native {
-        let gamma = if globals.find(GAMMA_INTERFACE).is_some() {
-            match GammaManager::new(&conn, &globals) {
-                Ok(gamma) => Some(gamma),
-                Err(error) => {
-                    log::warn!("night light: {error}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Native {
-            conn,
-            globals,
-            gamma,
-            ctm: RefCell::new(None),
-            outputs,
-            tinted: RefCell::new(BTreeMap::new()),
-            active: Cell::new(false),
-        }
-    }
-
-    /// The CTM manager, bound the first time it is needed; `None` when the compositor has none.
-    fn ctm(&self) -> Option<CtmControl> {
-        if self.ctm.borrow().is_none() && self.globals.find(CTM_INTERFACE).is_some() {
-            match CtmControl::new(&self.conn, &self.globals) {
-                Ok(ctm) => *self.ctm.borrow_mut() = Some(ctm),
-                Err(error) => log::warn!("night light: {error}"),
-            }
-        }
-        self.ctm.borrow().clone()
-    }
-
-    /// Off: the gamma controls dropped (the compositor restores the ramps), the CTMs set back to identity.
-    fn release(&self) {
-        self.active.set(false);
-        let entries = std::mem::take(&mut *self.tinted.borrow_mut());
-        let ctm = self.ctm.borrow().clone();
-        let mut reset = false;
-        for entry in entries.values() {
-            if entry.mode == Mode::Ctm
-                && let Some(ctm) = &ctm
-            {
-                ctm.reset(&entry.proxy);
-                reset = true;
-            }
-        }
-        if reset && let Some(ctm) = &ctm {
-            ctm.commit();
-        }
-        drop(entries);
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod fake_compositor;
 
 #[cfg(test)]
 pub(crate) mod testing;

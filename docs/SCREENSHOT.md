@@ -21,28 +21,31 @@ fork, MIT; the source tree the task names) to Rust on HyperTK. Everything the Go
 code does is ported: the seven capture modes, the interactive region selector
 on every output (frozen frame, drag, move, resize, snap targets, the HUD, the
 size label, Ctrl+C copy, the cursor toggle), the scroll capture with its
-stitcher, the formats (PNG with a cICP chunk, JPEG with a quality, PPM), the
+stitcher, the formats (PNG with an sRGB cICP chunk, JPEG with a quality, PPM), the
 save directory and file names, the clipboard, `--stdout`, `--json`,
 `--geometry`, the notification with its Open action, the one-overlay lock, the
 last region, and the colour picker with its magnifier and output formats.
 
 Only the plumbing changes. DMS speaks Wayland itself (wlr-screencopy,
-layer-shell, its own shm buffers, `hyprctl`); here:
+layer-shell, its own shm buffers, `hyperctl`); here:
 
 | DMS | hyper-screenshot |
 |---|---|
 | wlr-screencopy frames into shm buffers | `hypertk_svc_wayland::Capture::screenshot` (no new capture code): upright premultiplied RGBA8 `Pixmap`s, the buffer transform already undone |
 | `zwlr_layer_surface_v1` + shm render slots | one `hypertk::LayerWindow` per output showing a CPU canvas through a renderer texture (`canvas.rs`) |
-| `wl_output` events, `hyprctl -j monitors/activewindow/clients/version` | `hypertk::Screens` and `hypertk_svc_hyprland::Hyprland` (its IPC) |
-| `wp_color_management_v1` description queries | `hypertk_svc_wayland::OutputColors` |
+| `wl_output` events, `hyperctl -j monitors/activewindow/clients/version` | `hypertk::Screens` and `hypertk_svc_hyperwm::Hyperwm` (its IPC) |
+| `wp_color_management_v1` description queries, to tag HDR captures PQ and convert PQ frames in the picker | not ported: HyperWM's captures are always sRGB (section 8.1) |
 | the forked clipboard child (`internal/clipboard`) | a detached `hyper-screenshot clipboard-serve` child over `hypertk_svc_wayland::DataControl` |
 | godbus Notify + the forked `notify-action` listener | `hypertk_dbus::Bus` (client of `org.freedesktop.Notifications`) + a detached `hyper-screenshot notify-action` child |
 | `xdg-open` | `hypertk_svc_desktop` (`MimeApps::default_for` + `launch`) |
 | `dms ipc call screenshot begin/end/getSurfaces` | `hypertk::ipc::call("hyper-shell", "screenshot", ...)` (best effort, section 6.7) |
-| `dms-colors.json` + `gsettings color-scheme` | the shell's own theme from dconf `org.hyperde.shell`, read only (section 10) |
+| `dms-colors.json` + `gsettings color-scheme` | the shell's own theme from `hyper-shell.lua` and the shell's state file, read only (section 10) |
 
-Compositor support: Hyprland only (HyperDE's compositor). DMS's niri, Mango,
-sway, scroll, miracle and umbriel branches are not ported; where the Go code
+Compositor support: HyperWM only (HyperDE's compositor). DMS has no HyperWM
+branch; its Hyprland branch fits HyperWM's IPC (the same `j/monitors`,
+`j/activewindow` and `j/clients` JSON) and is the one ported, with HyperWM's
+classic dispatch syntax in place of DMS's Lua. DMS's niri, Mango, sway,
+scroll, miracle and umbriel branches are not ported; where the Go code
 branches on `DetectCompositor()`, port the Hyprland branch.
 
 ## 2. Ownership and dependencies
@@ -57,7 +60,7 @@ The public items of the stubs are the contract: change one only through
 `contract_issues`.
 
 Dependencies (the manifest has them, all `workspace = true`): `hypertk`,
-`hypertk-color`, `hypertk-dbus`, `hypertk-svc-desktop`, `hypertk-svc-hyprland`,
+`hypertk-color`, `hypertk-dbus`, `hypertk-svc-desktop`, `hypertk-svc-hyperwm`,
 `hypertk-svc-wayland`, `hyper-shell-logic` (the baseline colours), `serde`,
 `serde_json`, `libc` (`getuid`, `localtime_r`), `log`, `png`; dev:
 `hypertk` (feature `testing`), `hypertk-dbus` (feature `testing`),
@@ -73,7 +76,7 @@ File locking uses `std::fs::File::try_lock` (no `unsafe`).
 ## 3. Command line
 
 The command tree of `dms screenshot` and `dms color pick`, so HyperDE and the
-QML shell switch by changing the program's name: the QML shell runs
+QML original switch by changing the program's name: the QML original runs
 `[program, "screenshot", mode]` and `[program, "color", "pick", "-a", "--hex",
 "--raw", "-l"]` with `program` from `HYPER_SHELL_DMS`, so
 `HYPER_SHELL_DMS=hyper-screenshot` works unchanged; a key binding
@@ -87,6 +90,8 @@ hyper-screenshot help | --help | -h              usage on stdout, exit 0 (also `
 hyper-screenshot --version                       "hyper-screenshot 0.0.1"
 hyper-screenshot clipboard-serve                 hidden: the clipboard child (section 8.3)
 hyper-screenshot notify-action ID PATH           hidden: the notification listener (section 8.4)
+hyper-screenshot scroll-confirm PID              hidden: the scroll phase's global Return bind (section 7)
+hyper-screenshot scroll-cancel PID               hidden: the scroll phase's global Escape bind (section 7)
 ```
 
 A leading `screenshot` word is optional; `color` must be followed by `pick`.
@@ -124,7 +129,7 @@ Combination errors (`runScreenshot`), checked before anything opens:
 each on stderr, exit 1.
 
 `list` prints one line per output, `NAME: WxH+X+Y scale=S transform=T`
-(`runScreenshotList`): the Hyprland monitor geometry (section 5.1), the scale
+(`runScreenshotList`): the HyperWM monitor geometry (section 5.1), the scale
 as an integer when whole, else `%.2f`, the transform as `normal`, `90`, `180`,
 `270`, `flipped`, `flipped-90`, `flipped-180`, `flipped-270` (else the number).
 
@@ -193,9 +198,8 @@ as Go prints them (`1` not `1.0`, `1.5`), `<`, `>`, `&` escaped as `\u003c`,
 `session::Session` holds what every mode needs, created once: a
 `hypertk::App` (app id `hyper-screenshot`, accessibility off), its
 `Screens`, `Capture::new(app.connection(), app.globals(), app.renderer(),
-&app.vulkan())`, `OutputColors::new` (when the compositor has color
-management), and `Hyprland::connect` (absent outside Hyprland: then outputs
-come from `Screens` alone). Async work (`Capture::screenshot`, Hyprland IPC
+&app.vulkan())`, and `Hyperwm::connect` (absent outside HyperWM: then outputs
+come from `Screens` alone). Async work (`Capture::screenshot`, HyperWM IPC
 requests, D-Bus calls) runs with `app.event_loop().block_on(...)` outside
 interactive phases and as `spawn_local` tasks inside them; the App's Wayland
 source is a loop source, so Wayland events are dispatched meanwhile.
@@ -210,16 +214,18 @@ Missing protocols give the Go errors' meaning in HyperTK's words:
 ### 5.1 Outputs
 
 `OutputInfo { name, x, y, width, height, scale, transform, screen }`: the
-logical rectangle is `hyprland::monitor_geometry` of `Hyprland::monitors()`
+logical rectangle is `hyperwm::monitor_geometry` of `Hyperwm::monitors()`
 (DMS's `hyprlandMonitorGeometry`: the mode size swapped for odd transforms,
 divided by the scale and truncated), falling back to
-`Screen::logical_geometry()` without Hyprland; `scale` is the Hyprland scale
-(else `Screen::scale()`); `transform` the Hyprland transform. Region
+`Screen::logical_geometry()` without HyperWM; `scale` is the HyperWM scale
+(else `Screen::scale()`); `transform` the HyperWM transform. A screen whose
+`j/monitors` entry is marked `kiosk` is left out: a kiosk output is not part
+of the desktop, and HyperWM leaves it out of capture. Region
 coordinates are global logical pixels; an output-local logical rectangle is
 the region minus `(x, y)`, the form `Capture::screenshot` takes.
 `capture::find_output_for_region` is DMS's `findOutputForRegion` (the output
 holding the centre, else the one holding the top-left corner);
-`capture::focused_output` is `Hyprland::focused_monitor()`, else the first
+`capture::focused_output` is `Hyperwm::focused_monitor()`, else the first
 output.
 
 ### 5.2 The modes (`screenshot.go`)
@@ -230,7 +236,7 @@ output.
   geometry. Else a capture of the region on that output
   (`captureRegionOnOutput`: `Capture::screenshot(Output, Some(local), cursor)`),
   result scale the output's.
-- `window`: `Hyprland` active window (`Ipc::active_window`; none or size ≤ 0:
+- `window`: HyperWM's active window (`Ipc::active_window`; none or size ≤ 0:
   error `no active window`) → region `at`/`size`; `--geometry` prints it;
   else the output (`Client::monitor` id → monitor name, else
   `find_output_for_region`; none: `could not find output for window`) and
@@ -249,14 +255,18 @@ output.
   canvas at the largest scale as `captureAllScreens` does (canvas position
   `round(x·maxScale)`, size `round(w_buffer·maxScale/scale)`, the
   nearest-neighbour `blitBufferScaled`, transparent black where no output
-  is); cICP kept only when all outputs agree; result scale `maxScale`.
+  is); result scale `maxScale`.
 - `scroll`: the selector, then the scroll phase (section 7).
 
 Every result: `capture::CaptureResult { pixmap, region, scale, cicp,
 copy_only }`, where `pixmap` is upright (no y-inversion, no transform left:
-HyperTK did that) and `cicp` is `encode::Cicp::from_description` of the
-output's current `ImageDescription` (DMS's `outputCICP`: only wide-gamut or
-HDR descriptions are tagged).
+HyperTK did that) and `cicp` is `capture::capture_cicp()`, always
+`encode::Cicp::SRGB` (a geometry result has none). DMS's `outputCICP` tagged
+a capture with its output's colour description; that is wrong on HyperWM,
+whose captures are 8-bit sRGB whatever the output is: an HDR output's capture
+is tonemapped to sRGB SDR with 203 cd/m² at sRGB white, and SDR content is
+captured exactly. A PQ/BT.2020 tag made HDR-aware viewers read the sRGB codes
+as PQ (audit finding `capture-shell-screenshot-cicp-mislabel`).
 
 ## 6. The region selector
 
@@ -412,29 +422,49 @@ outputs`, an empty one with `empty scroll capture region`. Then:
   (constants `scrollPreview*`); each window's input region is only the bar
   and the preview on the selection's output, nothing elsewhere
   (`setInputPassthrough`), so scrolling reaches the application;
-- Hyprland (`enterHyprlandScrollInput`): every window's keyboard
-  interactivity becomes `None`; the window under the hole's centre is
-  focused (`hyprland::window_at`: the mapped, not hidden client with the
-  lowest `focusHistoryID` containing the point, then `Hyprland::dispatch`
-  of `hyprland::focus_args`); Return and Escape are
-  bound globally with `Hyprland::eval` of `hyprland::bind_scroll_keys_code(pid)`
-  (`hl.bind("Return", hl.dsp.exec_cmd("kill -USR1 PID")); hl.bind("Escape",
-  hl.dsp.exec_cmd("kill -USR2 PID"))`), SIGUSR1 finishing and SIGUSR2
-  cancelling through `EventLoop::add_signal` (`Session::open` blocks both
-  signals and SIGHUP in the main thread before the App starts its threads,
-  which inherit the mask: a thread that did not block them would die of
-  their default action); the binds are removed with
-  `hyprland::unbind_scroll_keys_code()` whenever the phase ends (also on
-  errors and cancel). SIGTERM, SIGINT and SIGHUP (a closing terminal or
-  session) have handlers for the whole selector run (the error `region
-  selection: interrupted by SIGTERM`/`SIGINT`/`SIGHUP`, exit 1): the
-  clean-up, the unbinding included, runs before the process exits. Outside
-  the selector run SIGHUP ends the App's loop with code 129 (`Session`'s
-  handler; a `HangupGuard` held for the run leaves it to the selector). Without
-  them the loop only records a quit request, which fails every later
-  `block_on` at once, and the binds stayed in Hyprland, running `kill -USR1
-  PID` for every Return typed afterwards (DMS dies of the signal and leaves
-  them too);
+- HyperWM (DMS's `enterHyprlandScrollInput`, adapted): every window's
+  keyboard interactivity becomes `OnDemand`; the window under the hole's
+  centre is focused (`hyperwm::window_at`: the mapped, not hidden client with
+  the lowest `focusHistoryID` containing the point, then `Hyperwm::dispatch`
+  of `hyperwm::focus_args`, HyperWM's classic `focuswindow address:0x…`).
+  DMS then binds Return and Escape globally for the phase (Lua binds
+  running `kill -USR1 PID`/`kill -USR2 PID`); here the same two binds go through
+  `hyperctl keyword` (HyperWM's runtime layer, which is never saved;
+  `../hyperwm/docs/KEYWORD.md`), over `hypertk-svc-hyperwm`'s `Ipc::batch`: when
+  the scroll phase starts, one batch resets both keys first (`keyword reset bind
+  , Return`, `keyword reset bind , Escape`, so binds a killed capture left behind
+  cannot fire beside the new ones) and then binds `keyword bind , Return, exec,
+  <program> scroll-confirm PID` and `keyword bind , Escape, exec, <program>
+  scroll-cancel PID` (the running executable's path; empty modifiers), so Return finishes and
+  Escape cancels whichever window has the keyboard, and when the phase ends the
+  batch `keyword reset bind , Return` and `keyword reset bind , Escape` drops
+  both. The bound command is the hidden `scroll-confirm|scroll-cancel PID`, not
+  `kill`: it sends SIGUSR1 or SIGUSR2 to the pid only while `/proc/PID/exe` is
+  hyper-screenshot; otherwise (a stale bind of a capture that is gone) it drops
+  the binds with `keyword reset bind` and exits 1. A capture killed with SIGKILL
+  (or one that panics) cannot reset its binds: they stay until the first Return
+  or Escape press, which the stale bind takes before it drops itself, or until
+  HyperWM reloads or restarts. The phase logs "scroll phase started", "scroll
+  phase: Return and Escape bound globally through keyword" and "scroll phase:
+  the global Return and Escape binds reset". The reset
+  also runs when the phase ends in an error, and on SIGTERM, SIGINT and SIGHUP
+  (the clean-up of the selector run, below); a reset that finds nothing to drop
+  answers `ok`, so running it twice is harmless. When HyperWM refuses the batch
+  the phase continues without global keys: Return and Escape reach the selector
+  only while one of its windows has the keyboard (a click on the bar gives it
+  back), as the on-demand keyboard of every window above stays the fallback.
+  SIGUSR1 still finishes and
+  SIGUSR2 still cancels through `EventLoop::add_signal` (`Session::open`
+  blocks both signals and SIGHUP in the main thread before the App starts
+  its threads, which inherit the mask: a thread that did not block them
+  would die of their default action). SIGTERM, SIGINT and SIGHUP (a closing
+  terminal or session) have handlers for the whole selector run (the error
+  `region selection: interrupted by SIGTERM`/`SIGINT`/`SIGHUP`, exit 1): the
+  clean-up (the windows closed) runs before the process exits. Outside the
+  selector run SIGHUP ends the App's loop with code 129 (`Session`'s
+  handler; a `HangupGuard` held for the run leaves it to the selector).
+  Without them the loop only records a quit request, which fails every
+  later `block_on` at once, so the run would end without its clean-up;
 - every `--interval` ms (no capture in flight, stitcher not full) a
   `Capture::screenshot(Output, Some(local logical hole), cursor off)` (the
   cursor is never in scroll frames); a frame goes to the stitcher
@@ -454,19 +484,22 @@ samples use the same channel weights on the right channels.
 
 - PNG (`png.go`): 8-bit RGB (no alpha), filter Sub, fast deflate
   (`png::Compression::Fast`, `png::Filter::Sub`), a `cICP` chunk right after
-  IHDR when tagged (payload primaries, transfer, 0, 1). DMS's parallel band
+  IHDR when tagged (payload primaries, transfer, 0, 1); a capture is tagged
+  `Cicp::SRGB`, 1/13/0/1 (see below). DMS's parallel band
   deflate is a speed measure; one stream is fine.
 - JPEG (`jpeg.go`): `image::codecs::jpeg::JpegEncoder::new_with_quality` on
   RGB. DMS's parallel banding with restart markers is a speed measure, not
   ported.
 - PPM: `P6\n{w} {h}\n255\n` then RGB.
-- `Cicp::from_description` (`cicp.go` `cicpFromNamed`): named primaries and
-  transfer functions to H.273 code points (sRGB 1, PAL-M 4, PAL 5, NTSC 6,
-  generic film 8, BT.2020 9, CIE 1931 XYZ 10, DCI-P3 11, Display P3 12;
-  BT.1886 1, gamma 2.2 4, gamma 2.8 5, ST 240 7, ext linear 8, log 100 9,
-  log 316 10, xvYCC 11, sRGB 13, ext sRGB 13, PQ 16, ST 428 17, HLG 18);
-  `None` unless HDR (PQ, HLG) or wide (BT.2020, XYZ, DCI-P3, Display P3),
-  and `None` for anything not named.
+- `Cicp::SRGB`: the one tag a capture gets, H.273 primaries 1 (BT.709/sRGB)
+  and transfer 13 (sRGB). It is written explicitly rather than leaving the
+  file untagged: `cICP` is an ancillary chunk, so viewers that do not know it
+  show the image as untagged sRGB, and the ones that do (browsers and image
+  viewers with HDR support) get a statement instead of a guess. DMS's
+  `cicp.go` (`cicpFromNamed`, named primaries and transfer functions to
+  code points; PQ/HLG and wide gamuts tagged) is not ported: it has no use
+  while every capture is sRGB. A capture path that ever delivers another
+  encoding must tag from that encoding, never from the output's description.
 - `thumbnail_rgba` (`bufferToRGBAThumbnail`): box average to a longest side of
   640, straight RGBA, alpha 255.
 - Pixels: the `Pixmap` is premultiplied; screens are opaque, so RGB is taken
@@ -551,11 +584,12 @@ nothing else (no `xdg-open`).
 `state.go`:
 
 - Lock unless `--allow-multiple` (the same lock as the selector).
-- Per output a frozen frame without the cursor; when the output's
-  description is PQ with BT.2020 primaries, the frame is converted to sRGB
-  with `pq::pq2020_to_srgb(pixmap, reference_luminance)` (DMS's
-  `ConvertPQ2020ToSRGB` from `internal/wayland/shm/buffer.go`; the
-  reference luminance from `Luminances.reference`, 203 when unknown).
+- Per output a frozen frame without the cursor, used as it is: HyperWM's
+  captures are sRGB on every output (an HDR output's is tonemapped, 203
+  cd/m² to sRGB white), so DMS's PQ conversion of a PQ output's frame
+  (`ConvertPQ2020ToSRGB` from `internal/wayland/shm/buffer.go`) is not
+  ported; applied to an sRGB frame it turned code 128 into 181 and clipped
+  everything from 191 up (audit finding `capture-shell-colorpicker-double-pq`).
 - Per output a `CanvasWindow` (namespace `hyper-screenshot-picker`,
   overlay, exclusive keyboard). Motion: `pointerX = trunc(x)`, sample at
   `round(pointerX·scaleX)` clamped; redraw the magnifier and the preview
@@ -598,19 +632,25 @@ nothing else (no `xdg-open`).
 DMS reads `surface`, `on_surface` and `primary` of its matugen JSON for the
 HUD (background, text, accent; `DefaultOverlayStyle` 30,30,30,220 /
 255,255,255 / 100,180,255 when there is none). HyperDE's colours are the
-shell's: `theme::load_overlay_style()` reads `org.hyperde.shell` from dconf
-read only (`/org/hyperde/shell/dark-mode`, `wallpaper`, `seed-color`,
-`color-scheme`, defaults `true`, `''`, `'#6750A4'`, `'scheme-tonal-spot'`
-from `data/org.hyperde.shell.gschema.xml`) and computes the roles exactly
+shell's: `theme::load_overlay_style()` reads the shell's settings read
+only: `hyper-shell.lua` (the layered Lua file in the desktop's configuration directory, with its `.d` modules and the
+packaged defaults; `$HYPER_SHELL_CONFIG` names another main file; `../hyperwm/docs/CONFIG.md`) with `dark_mode`,
+`theme_source`, `seed_color`, `color_scheme`, and the shell's state file with `theme_wallpaper` (`ThemeSettings`,
+evaluated once per process with hypertk-luaconf's `data::evaluate` and `StateFile::load`; defaults `true`, `'wallpaper'`,
+`'#6750A4'`, `'scheme-tonal-spot'`, `''`, the built-in values of hyper-shell-logic's catalogue, docs/SHELL.md section 11;
+never `wallpaper`, whose image the shell copies into `theme_wallpaper`) and computes the roles exactly
 as hyper-shell's `core/theme.rs` does (`role_table_for`: hypertk-color's
 `role_table_with(source, variant, 0.0, Spec2021, Original2021)`; the source
-from the wallpaper image at `extraction_size`, else the seed; the baseline
+from the colour source's image (hyper-shell-logic's
+`core::theme_source::image_of`, the shell's rule: `theme-wallpaper` with
+`theme-source` `wallpaper`, none with `accent`) at `extraction_size`, else the
+seed; the baseline
 of hyper-shell-logic's `core::baseline` for missing roles), picking
 `surface`, `onSurface`, `primary` in the current mode. `prefetch_overlay_style`
 starts that on a worker thread when the selector starts (`PrefetchOverlayStyle`);
 the first paint waits for it at most 200 ms, then uses `DEFAULT_OVERLAY_STYLE`
-and repaints when the style arrives. No dconf (no bus, no database): the
-defaults of the schema.
+and repaints when the style arrives. No settings files (a directory that cannot be located, safe mode, files that fail to
+load; errors are logged at debug level, the shell reports them): the catalogue's defaults.
 
 ### 10.2 Last region (`state.rs`)
 
@@ -662,7 +702,8 @@ LICENSES/MIT-DankMaterialShell.txt.`); files without an upstream say
 | `run.rs` | `cmd/dms/commands_screenshot.go` (`runScreenshot`, `screenshotMetadata`, `formatMime`, `runScreenshotList`, `transformName`) |
 | `session.rs` | no upstream counterpart (HyperTK plumbing) |
 | `capture.rs` | `internal/screenshot/screenshot.go` |
-| `hyprland.rs` | `internal/screenshot/compositor.go` (Hyprland parts), `internal/screenshot/scroll.go` (`hyprlandFocusWindowAt`, `hyprlandFocusArgs`, `hyprlandBindScrollKeysArgs`, `hyprlandUnbindScrollKeysArgs`) |
+| `hyperwm.rs` | `internal/screenshot/compositor.go` (Hyprland parts), `internal/screenshot/scroll.go` (`hyprlandFocusWindowAt`, `hyprlandFocusArgs`) |
+| `scroll/binds.rs` | `internal/screenshot/scroll.go` (`hyprlandBindScrollKeys`, `hyprlandUnbindScrollKeys`) |
 | `selector.rs` | `internal/screenshot/region.go` |
 | `selector/model.rs` | `internal/screenshot/region_input.go` (and the state parts of `region.go`) |
 | `selector/render.rs` | `internal/screenshot/region_render.go` |
@@ -680,7 +721,6 @@ LICENSES/MIT-DankMaterialShell.txt.`); files without an upstream say
 | `colorpicker.rs` | `internal/colorpicker/picker.go`, `cmd/dms/commands_colorpicker.go` (`runColorPick`) |
 | `colorpicker/color.rs` | `internal/colorpicker/color.go` |
 | `colorpicker/surface.rs` | `internal/colorpicker/state.go` |
-| `colorpicker/pq.rs` | `internal/wayland/shm/buffer.go` (`ConvertPQ2020ToSRGB` and its PQ/sRGB helpers) |
 
 Not ported: `niri_window.go`, the non-Hyprland parts of `compositor.go`,
 `shm.go` (shm buffers: HyperTK owns them), the 24-bit and 10-bit conversions
@@ -690,10 +730,10 @@ inversion and transform handling (`FlipVertical`, `untransformFrame`,
 
 ## 12. Deviations from DMS (all forced by the platform; keep them listed)
 
-1. 8-bit only: HyperTK's `Screenshot` is RGBA8 (10-bit formats rounded), so
-   HDR captures are 8-bit PNGs with the cICP tag (DMS writes 16-bit), and the
-   picker's PQ conversion works on 8-bit codes (precision 1/255 instead of
-   1/1023).
+1. 8-bit sRGB only: HyperTK's `Screenshot` is RGBA8 and HyperWM delivers
+   every capture as sRGB (HDR outputs are tonemapped), so captures are 8-bit
+   PNGs tagged sRGB (DMS writes 16-bit PQ for an HDR output), and the picker
+   has no PQ conversion.
 2. No keyboard-shortcuts-inhibit (not vendored in HyperTK): compositor key
    bindings stay active while the selector and the picker are open.
 3. No hidden cursor in the picker (HyperTK's `CursorShape` has none):
@@ -710,7 +750,11 @@ inversion and transform handling (`FlipVertical`, `untransformFrame`,
    `DMS_SCROLL_DEBUG`: one `scroll frame dup=… unmatched=… placed=… added=…
    canvas=… kept=…` line per stitched frame, at error level as in DMS.
 8. Single-stream PNG and JPEG encoders (no parallel bands).
-9. Hyprland only.
+9. HyperWM only.
+10. The global Return/Escape of the scroll phase are `hyperctl keyword` binds
+    (a run-time layer, never saved) in place of DMS's Lua binds; they are reset
+    when the phase ends (section 7). Without them (the request refused) the keys
+    work only while a capture window has the keyboard.
 
 Selector errors: every error of the selector proper (not the lock's) is
 prefixed `region selection: ` in `Error: …` and in the JSON `error` field, as
@@ -723,15 +767,15 @@ nothing under the real home: lookups injected; paths under the target
 directory's `tmp`, found from the test executable by
 `crate::test_support::tmp_dir()`, because cargo sets `CARGO_TARGET_TMPDIR`
 for integration tests only, not for the unit tests of a binary). Expected values come from DMS's Go tests and code, the PNG and
-H.273 specifications, Hyprland's sources, and the system's own tools in the
-rig (`grim`, `hyprctl`, `wl-paste`), never from running the code under test.
+H.273 specifications, HyperWM's sources, and the system's own tools in the
+rig (`grim`, `hyperctl`, `wl-paste`), never from running the code under test.
 
 - `cli`: every mode and flag form; defaults (`Config::default()` =
   `DefaultConfig()`); clamps (`-q 0` → 1, `-q 500` → 100, `--interval 5` →
   30, `--interval 9999` → 1000); `--cursor=ON` on; `-f JPEG` JPEG, `-f gif`
   PNG; `-g` turns clipboard, file and notification off; `output DP-1` and
   `-o DP-1`; `--interval` outside `scroll` is an error; the three
-  combination errors; `color pick -a --hex --raw -l` (the QML shell's call);
+  combination errors; `color pick -a --hex --raw -l` (the QML original's call);
   `--hex --rgb` is the group error; the leading `screenshot` word optional.
 - `run`: `Metadata::to_json_line` for success, aborted, error, geometry
   (field order, omissions, `scale` `1` vs `1.5`, `&` escaped as `\u0026`).
@@ -741,22 +785,23 @@ rig (`grim`, `hyprctl`, `wl-paste`), never from running the code under test.
   (`TestHyprlandMonitorGeometryFollowsRotation`), `region_geometry_test.go`,
   `region_key_test.go`, `region_resize_test.go`, `region_render_test.go`,
   `region_snap_test.go`, `region_touch_test.go`, `scroll_preview_test.go`,
-  `scroll_hyprland_test.go` (the exact `hl.bind`/`hl.unbind`/focus
-  strings), `scroll_sim_test.go`, `stitch_test.go`, `cicp_test.go`,
+  `scroll_hyprland_test.go` (the focus command, in HyperWM's classic
+  syntax; its bind and unbind strings have no counterpart here),
+  `scroll_sim_test.go`, `stitch_test.go`,
   `png_test.go` (`TestEncodePNGRoundTrip`, `TestEncodePNGEmpty`,
   `TestEncodePNGTagged` — the cICP chunk right after IHDR with the bytes
-  `00 00 00 04 'cICP' 09 10 00 01` + CRC for BT.2020/PQ —
+  `00 00 00 04 'cICP'` + payload + CRC, run with Display P3 and with the sRGB
+  tag `01 0d 00 01` that captures get —
   `TestEncodePNGTaggedNil`; `TestAdlerCombine` only if a band deflate is
   written), `jpeg_test.go` (`TestEncodeBufferJPEGEmpty`; a decode of the
   JPEG through `hypertk::image::decode` within ±8 per channel of a flat
   colour), `encode_test.go` where it applies to RGBA8, colorpicker
   `state_test.go` (the single-threaded cases: zero scale, zero-size
   configure, nil buffers, `TestBlendColors`, incremental redraw) and
-  `picker_test.go`; `internal/wayland/shm/buffer_test.go`'s PQ cases
-  (`TestConvertPQ2020ToSRGB` on 8-bit codes made from the 10-bit
-  `pq2020Code` rounded to 8 bits: the tolerance needed is ±10 (DMS: ±3 on
-  10-bit codes; one 8-bit PQ step near black spans several sRGB codes:
-  teal's red comes back as 10, red's green as 6); the 1000 cd/m² clip).
+  `picker_test.go`. Not ported: `cicp_test.go` and
+  `internal/wayland/shm/buffer_test.go`'s PQ cases (their code is not
+  ported). Instead: a capture's tag is sRGB, never PQ/BT.2020, and the
+  picker returns a frame's codes as they are (128 stays `#808080`).
 - `colorpicker::color`: `#FF8040` → rgb `255 128 64`, hsl `20 100% 63%`,
   hsv `20 75% 100%`, cmyk `0% 50% 75% 0%`; black, white, grey 128
   (hsl `0 0% 50%`); `to_json` text byte for byte as Go's `MarshalIndent`
@@ -793,7 +838,10 @@ rig (`grim`, `hyprctl`, `wl-paste`), never from running the code under test.
   `CARGO_TARGET_TMPDIR` whose `Exec` is a test program that records its
   arguments; `NotificationClosed` ends it; other ids are ignored.
 - `theme`: the style from injected settings (baseline seed → baseline
-  `surface`/`onSurface`/`primary` dark and light), defaults without dconf.
+  `surface`/`onSurface`/`primary` dark and light), defaults without settings files;
+  the colour source: `wallpaper` takes the style of a one-colour theme image
+  (not of the seed), `accent` takes the seed whatever image (also an unreadable
+  one) `theme-wallpaper` names, and the `wallpaper` key is not read.
 - Headless item tests (`hypertk::testing::HeadlessWindow`): `CanvasWindow`'s
   content item tree (a `CaptureView` filling the window, `smooth` false) —
   build it with the crate-private `canvas::build_content` on a headless
@@ -809,7 +857,7 @@ rig (`grim`, `hyprctl`, `wl-paste`), never from running the code under test.
   `hypertk-pointer` and `hypertk-keyboard`, `HYPERTK_POINTER`/
   `HYPERTK_KEYBOARD` or built in the same target directory):
   - region: start `hyper-screenshot region --no-notify --no-clipboard -d
-    DIR --filename r.png`, wait for its layer surfaces (`hyprctl -j layers`
+    DIR --filename r.png`, wait for its layer surfaces (`hyperctl -j layers`
     namespace `hyper-screenshot`), drag the pointer from (100, 100) to
     (299, 199) in the first output's logical coordinates, press Return;
     the PNG equals `grim -g "100,100 200x100"` taken before the start
@@ -819,7 +867,7 @@ rig (`grim`, `hyprctl`, `wl-paste`), never from running the code under test.
   - `--geometry`: the same drag prints `100,100 200x100`;
   - window: a test `ToplevelWindow` (an `App` in the test or `hypertk-
     toplevel`) focused; `hyper-screenshot window --no-notify --no-clipboard
-    -d DIR --filename w.png` equals `grim -g` of `hyprctl -j activewindow`'s
+    -d DIR --filename w.png` equals `grim -g` of `hyperctl -j activewindow`'s
     `at`/`size`;
   - clipboard: `hyper-screenshot full --no-file --no-notify`; the clipboard
     then holds exactly `image/png` whose decoded pixels equal `grim -o OUTPUT`'s
@@ -834,21 +882,27 @@ rig (`grim`, `hyprctl`, `wl-paste`), never from running the code under test.
   - colour picker: a window or layer surface of a known colour; the pointer
     over it; `hyper-screenshot color pick --hex --raw` and a click print
     that colour (`#RRGGBB`, equal to the pixel `grim` reads there);
-  - `list`: one line per `hyprctl -j monitors` entry with its geometry.
+  - `list`: one line per `hyperctl -j monitors` entry with its geometry.
   - also in the file: each output's screenshot equals `grim -o`; `last`
     replays the saved region (geometry and pixels); the scroll phase in
-    Hyprland (Return through the temporary global bind finishes, the
-    stitched image of still content equals `grim -g` of the hole, Escape
-    cancels, the binds are gone afterwards); SIGTERM, SIGINT and SIGHUP during
-    the scroll phase exit 1 with nothing written and the binds removed
-    (`a_terminated_scroll_phase_removes_its_binds`); the selector's canvas
+    HyperWM (it binds Return and Escape with `keyword` while it captures and
+    resets them when it ends; SIGUSR1 finishes, the stitched image of still content equals
+    `grim -g` of the hole; SIGUSR2 cancels:
+    `scroll_captures_the_hole_and_ends_on_its_signals`); SIGTERM, SIGINT and
+    SIGHUP during the scroll phase exit 1 with nothing written
+    (`a_terminated_scroll_phase_ends_as_an_error`); both tests also assert that
+    the binds appear in `hyperctl -j binds` during the phase and disappear
+    after it; Return and Escape pressed in the rig end the phase through the
+    global binds (`return_and_escape_end_the_scroll_phase_through_the_global_binds`);
+    binds a killed capture left drop themselves on the next press
+    (`binds_left_by_a_killed_capture_drop_themselves`); the selector's canvas
     shows the dimmed frame 1:1 on the 1× and 1.5× outputs.
 - `tests/cli.rs` (the program as a process, empty environment, no display):
   usage errors exit 1 with cobra's lines; an argument that is not UTF-8 is a
   usage error, not a panic.
   - Rig observations the tests allow for: a new virtual pointer's first
     motion enters the overlay at (−1, −1), so the tests move once more
-    before pressing; Hyprland's software cursor shows in the rig's
+    before pressing; HyperWM's software cursor shows in the rig's
     captures even without the cursor asked for (`grim` too), so the
     pointer is kept out of the compared areas.
 

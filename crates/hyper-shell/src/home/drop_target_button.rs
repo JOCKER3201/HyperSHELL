@@ -154,8 +154,10 @@ impl DropTargetButton {
         }
         {
             let (profile, height) = (profile.clone(), item.height.clone());
-            rect.radius
-                .bind(move || (f64::from(height.get()) / 2.0).min(profile.dp(80.0)) as f32);
+            rect.radius.bind(move || {
+                (f64::from(height.get()) / 2.0).min(profile.radius(80.0, f64::from(height.get())))
+                    as f32
+            });
         }
         {
             let (theme, selected) = (theme.clone(), selected.clone());

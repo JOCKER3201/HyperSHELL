@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::js::{number_to_string, round, to_number};
 
 // The screen effects of quick settings (Color inversion, Color correction, Extra dim) as one fragment shader for
-// Hyprland's decoration:screen_shader, which holds a single shader: the effects are composed into it. Android applies
+// HyperWM's decoration:screen_shader, which holds a single shader: the effects are composed into it. Android applies
 // them as colour matrices on the whole display (ColorDisplayService through DisplayTransformManager, in the order of
 // its levels: LEVEL_COLOR_MATRIX_GRAYSCALE 200, LEVEL_COLOR_MATRIX_REDUCE_BRIGHT_COLORS 250,
 // LEVEL_COLOR_MATRIX_INVERT_COLOR 300; the daltonizer in SurfaceFlinger), and so does this shader: correction and
@@ -21,11 +21,11 @@ use crate::js::{number_to_string, round, to_number};
 // tests/qml/tst_screen_shader.qml.
 //
 // The matrices are for sRGB: the shader decodes with the sRGB curve, weighs by Rec. 709's primaries and inverts the
-// encoded value. Hyprland runs the screen shader after its colour management to the monitor's image description
-// (OpenGL.cpp's final pass), so on a monitor in another mode (HDR's PQ with BT.2020 primaries, a wide gamut) it would
-// work on values it does not understand: inverted black would ask for the PQ maximum, 10 000 nits. The shader acts
-// only on the outputs in sRGB mode (Hyprland's colorManagementPreset "srgb"), told apart by the `wl_output` uniform
-// Hyprland gives screen shaders (the monitor's id); the others are passed through untouched.
+// encoded value. HyperWM runs the screen shader in its final pass, after its colour management to the monitor's image
+// description (render/vulkan.rs, the final blit), so on a monitor in another mode (HDR's PQ with BT.2020 primaries, a
+// wide gamut) it would work on values it does not understand: inverted black would ask for the PQ maximum, 10 000
+// nits. The shader acts only on the outputs in sRGB mode (HyperWM's colorManagementPreset "srgb"), told apart by the
+// `wl_output` uniform HyperWM gives screen shaders (the monitor's id); the others are passed through untouched.
 
 /// The colour correction modes, as Android's Settings offers them (AccessibilityManager's DALTONIZER_* values), and
 /// none.
@@ -314,9 +314,11 @@ pub struct SrgbOutputs {
     pub all: bool,
 }
 
-// The ids of the monitors in sRGB mode, from `hyprctl monitors -j` (text or the parsed list): [{id,
-// colorManagementPreset}]; a monitor without the field (a Hyprland before colour management) counts as sRGB, a
+// The ids of the monitors in sRGB mode, from `hyperctl monitors -j` (text or the parsed list): [{id,
+// colorManagementPreset}]; a monitor without the field (a compositor without colour management) counts as sRGB, a
 // disabled one not at all. {ids, all}: all when every monitor is in sRGB mode (the shader needs no test then).
+// PORT: HyperWM also lists its kiosk outputs (`"kiosk": true`), which are no part of the desktop; they are left out
+// like disabled ones.
 pub fn srgb_outputs(monitors: &Value) -> SrgbOutputs {
     let parsed;
     let list = match monitors {
@@ -332,6 +334,7 @@ pub fn srgb_outputs(monitors: &Value) -> SrgbOutputs {
             .filter(|monitor| {
                 monitor.get("id").is_some_and(Value::is_number)
                     && monitor.get("disabled") != Some(&Value::Bool(true))
+                    && monitor.get("kiosk") != Some(&Value::Bool(true))
             })
             .collect()
     });
@@ -349,8 +352,9 @@ pub fn srgb_outputs(monitors: &Value) -> SrgbOutputs {
     }
 }
 
-// The shader: GLSL ES 3.00 as Hyprland's own screen pass (src/render/shaders/glsl/passthru.frag; a screen shader not
-// starting with `#version 320 es` is linked with tex300.vert, whose output is v_texcoord). One line per stage that is
+// The shader: GLSL ES 3.00 written against the GLES screen-shader interface that HyperWM adapts to Vulkan and compiles
+// with naga (render/screen_shader.rs: `tex`, `v_texcoord`, `wl_output`). Whether HyperWM accepts this exact
+// composition is not verified. One line per stage that is
 // on, each named in a comment, so the file says what it does. `outputs`: the ids of the monitors to act on (the
 // others pass through), or null (left out) for every one.
 pub fn source(effects: Option<&Value>, outputs: Option<&[f64]>) -> String {
@@ -368,7 +372,7 @@ pub fn source(effects: Option<&Value>, outputs: Option<&[f64]>) -> String {
     .into();
     if only.is_some() {
         lines.push(
-            "// The monitor drawn (Hyprland's monitor id): only those in sRGB mode get the effects."
+            "// The monitor drawn (HyperWM's monitor id): only those in sRGB mode get the effects."
                 .to_string(),
         );
         lines.push("uniform int wl_output;".to_string());
@@ -444,7 +448,7 @@ pub fn source(effects: Option<&Value>, outputs: Option<&[f64]>) -> String {
     lines.join("\n") + "\n"
 }
 
-// A short stable name for a shader's text (FNV-1a), so each distinct shader gets its own file: Hyprland compiles the
+// A short stable name for a shader's text (FNV-1a), so each distinct shader gets its own file: HyperWM compiles the
 // file when the option's value changes, and a new name is a new value.
 pub fn hash(text: &str) -> String {
     let mut h: u32 = 0x811c9dc5;
@@ -453,14 +457,6 @@ pub fn hash(text: &str) -> String {
         h = h.wrapping_mul(0x01000193);
     }
     format!("{h:08x}")
-}
-
-// The Lua the compositor evaluates (`hyprctl eval`, as HyperDE's rotation does) to set or clear the shader.
-pub fn lua_set_shader(path: &str) -> String {
-    format!(
-        "hl.config({{ decoration = {{ screen_shader = {} }} }})",
-        serde_json::to_string(path).unwrap_or_default()
-    )
 }
 
 #[cfg(test)]
@@ -669,7 +665,8 @@ mod tests {
         assert!(!inverted.contains("toLinear(color)"));
     }
 
-    // Hyprland's monitors: only those in sRGB mode get the effects; a Hyprland without the field counts as sRGB.
+    // HyperWM's monitors: only those in sRGB mode get the effects; a monitor without the field counts as sRGB, a kiosk
+    // output not at all.
     #[test]
     fn srgb_outputs() {
         let monitors = json!([
@@ -677,7 +674,8 @@ mod tests {
             { "id": 1, "colorManagementPreset": "hdr" },
             { "id": 2, "colorManagementPreset": "wide" },
             { "id": 3 },
-            { "id": 4, "colorManagementPreset": "srgb", "disabled": true }
+            { "id": 4, "colorManagementPreset": "srgb", "disabled": true },
+            { "id": 6, "colorManagementPreset": "srgb", "kiosk": true }
         ]);
         let outputs = |ids: &[f64], all| SrgbOutputs {
             ids: ids.to_vec(),
@@ -699,6 +697,14 @@ mod tests {
             outputs(&[], false)
         );
         assert_eq!(shader::srgb_outputs(&json!(null)), outputs(&[], false));
+        // A kiosk output beside a desktop one: every desktop monitor is in sRGB mode.
+        assert_eq!(
+            shader::srgb_outputs(&json!([
+                { "id": 5, "colorManagementPreset": "srgb" },
+                { "id": 6, "colorManagementPreset": "hdr", "kiosk": true }
+            ])),
+            outputs(&[5.0], true)
+        );
     }
 
     // With a list of outputs the shader passes every other monitor through untouched.
@@ -733,17 +739,9 @@ mod tests {
     }
 
     #[test]
-    fn hash_and_lua() {
+    fn hash_names_each_text() {
         assert_eq!(shader::hash("abc"), shader::hash("abc"));
         assert_ne!(shader::hash("abc"), shader::hash("abd"));
         assert_eq!(shader::hash("").len(), 8);
-        assert_eq!(
-            shader::lua_set_shader("/run/user/x/screen.frag"),
-            r#"hl.config({ decoration = { screen_shader = "/run/user/x/screen.frag" } })"#
-        );
-        assert_eq!(
-            shader::lua_set_shader(""),
-            r#"hl.config({ decoration = { screen_shader = "" } })"#
-        );
     }
 }

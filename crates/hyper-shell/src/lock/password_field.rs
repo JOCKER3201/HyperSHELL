@@ -161,7 +161,9 @@ impl PasswordField {
         }
         {
             let profile = profile.clone();
-            field.radius.bind(move || profile.dp(28.0) as f32);
+            field
+                .radius
+                .bind(move || profile.surface_radius(28.0) as f32);
         }
         {
             let theme = theme.clone();

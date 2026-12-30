@@ -129,7 +129,8 @@ impl MediaCard {
         }
         {
             let profile = profile.clone();
-            card.radius.bind(move || profile.dp(RADIUS_DP) as f32);
+            card.radius
+                .bind(move || profile.surface_radius(RADIUS_DP) as f32);
         }
         {
             let theme = theme.clone();
@@ -247,7 +248,7 @@ impl MediaCard {
                     (models.clone(), profile.clone(), rect.width.clone());
                 rect.radius.bind(move || {
                     if models.with(|models| models[slot].primary) {
-                        profile.dp(16.0) as f32
+                        profile.surface_radius(16.0) as f32
                     } else {
                         width.get() / 2.0
                     }

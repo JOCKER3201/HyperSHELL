@@ -1,11 +1,12 @@
 // hyper-shell, no QML counterpart: the lock in the rig (docs/SHELL-P4.md, "Tests", p4-lock): the shell with
 // `HYPER_SHELL_MODULES=Lock`, HyperTK's fake libpam and a script of the shell's PAM service, locked by IPC and by
-// logind's `Lock` from a fake logind on the rig's bus, unlocked by a password typed with `hypertk-keyboard` (wrong,
-// then right) or tapped on the lock screen's own on-screen keyboard. Expected values come from Lock.qml and the
-// protocols (`hyprctl -j locked`, the fake's transcript), never from the code under test.
+// logind's `Lock` from a fake logind on the shell's system bus, unlocked by a password typed with `hypertk-keyboard`
+// (wrong, then right) or tapped on the lock screen's own on-screen keyboard. Expected values come from Lock.qml and the
+// protocols (`hyperctl -j locked`, the fake's transcript), never from the code under test.
 //
-// Run: HYPERTK_RIG_HYPRLAND=<Hyprland> cargo xtask rig run --instance <slug> -- cargo test --offline -p hyper-shell
-// --test rig_lock -- --ignored --test-threads=1 (the helper programs as `HYPERTK_KEYBOARD` and `HYPERTK_POINTER`).
+// Run: cargo test --offline -p hyper-shell --test rig_lock -- --ignored --test-threads=1, with HYPERTK_RIG_HYPERCTL
+// set (every shell start is a rig of its own, tests/common); the helper programs as `HYPERTK_KEYBOARD` and
+// `HYPERTK_POINTER`.
 //
 // Owner: p4-lock (docs/SHELL-P4.md).
 
@@ -15,9 +16,8 @@ mod p4_lock_support;
 use std::time::Duration;
 
 use p4_lock_support::{
-    FakeLogind, RIGHT, SESSION_ID, UnlockOnDrop, WRONG, allow_lock_restore, changed_fraction,
-    click, contrast, fake_libpam, keyboard, marker, monitors, pam_script, session_locked,
-    unlock_if_locked, wait_for, wait_for_line,
+    FakeLogind, RIGHT, SESSION_ID, WRONG, changed_fraction, click, contrast, fake_libpam, keyboard,
+    marker_path, monitors, pam_script, session_locked, wait_for, wait_for_line,
 };
 
 /// The rig's default outputs: a 6.5-inch phone and a 13.3-inch laptop (docs/SHELL-P4.md, "Tests").
@@ -34,8 +34,8 @@ fn start(
     password: &str,
     extra: &[(&str, &str)],
 ) -> (common::RunningShell, std::path::PathBuf) {
-    unlock_if_locked();
-    allow_lock_restore();
+    // A fresh rig per start never begins locked; the shell's restart lock needs HyperWM to let a new lock client take
+    // over a lock whose client died, so the key is in the database before HyperWM starts.
     let dir = common::test_dir(name);
     let pam_dir = dir.join("pam");
     let transcript = pam_script(&pam_dir, password);
@@ -49,7 +49,15 @@ fn start(
         ("HYPER_SHELL_PAM_DIR", pam_dir.as_str()),
     ];
     env.extend_from_slice(extra);
-    let shell = common::start_shell_in(&dir, &env, Duration::from_secs(30));
+    let shell = common::start_shell_with(common::ShellStart {
+        dir: Some(dir),
+        env: env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        hyperwm: "hyperwm.config{ misc = { allow_session_lock_restore = true } }\n".to_owned(),
+        ..common::ShellStart::default()
+    });
     (shell, transcript)
 }
 
@@ -63,11 +71,10 @@ const ERROR_TOLERANCE: u8 = 10;
 /// either of the rig's outputs.
 const ERROR_PIXELS: usize = 200;
 
-/// Theme.error for the shell's `dark-mode` (the schema's default, true, while the test's database has no value).
+/// Theme.error for the shell's `dark_mode` (its built-in default, true, while the test's files set no value).
 fn error_colour(shell: &common::RunningShell) -> [u8; 3] {
-    let dark = common::dconf_client(&shell.dir)
-        .read("/org/hyperde/shell/dark-mode")
-        .and_then(|value| value.as_bool())
+    let dark = common::shell_setting_or_default(&shell.dir, "dark_mode")
+        .as_bool()
         .unwrap_or(true);
     ERROR_ROLE[usize::from(!dark)]
 }
@@ -92,7 +99,7 @@ fn is_locked() -> bool {
     common::ipc(&["lock", "isLocked"]).1.trim() == "true"
 }
 
-/// Waits until both the shell and Hyprland say the session is locked.
+/// Waits until both the shell and HyperWM say the session is locked.
 fn wait_locked(shell: &common::RunningShell) {
     assert!(
         wait_for(Duration::from_secs(10), || session_locked() && is_locked()),
@@ -111,9 +118,8 @@ fn wait_unlocked(shell: &common::RunningShell) {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_typed_password_unlocks_the_lock_on_every_output() {
-    let _unlock = UnlockOnDrop;
     let (shell, transcript) = start("lock-typed", RIGHT, &[]);
     let outputs = monitors();
     assert_eq!(outputs.len(), 2, "the rig's two outputs");
@@ -125,7 +131,11 @@ fn a_typed_password_unlocks_the_lock_on_every_output() {
     // `shell lock` (ShellState.lockRequested).
     assert_eq!(common::ipc(&["shell", "lock"]).0, 0);
     wait_locked(&shell);
-    assert_eq!(marker(), "1\n");
+    // The lock is the compositor's (HyperWM's lock state, `wait_locked`/`wait_unlocked`): the shell writes no marker.
+    assert!(
+        !marker_path().exists(),
+        "no lock marker in the rig's runtime directory"
+    );
     // Every output shows a lock surface; the active one (the focused monitor) the lock screen with the lock icon and
     // the hint at the bottom, the other one a clock in the middle.
     std::thread::sleep(Duration::from_millis(1500));
@@ -212,16 +222,19 @@ fn a_typed_password_unlocks_the_lock_on_every_output() {
         shell.log_text()
     );
     wait_unlocked(&shell);
-    assert_eq!(marker(), "0\n");
+    // The lock is the compositor's (HyperWM's lock state, `wait_locked`/`wait_unlocked`): the shell writes no marker.
+    assert!(
+        !marker_path().exists(),
+        "no lock marker in the rig's runtime directory"
+    );
     // Nothing of the passwords in the shell's log.
     let log = shell.log_text();
     assert!(!log.contains(RIGHT) && !log.contains(WRONG), "{log}");
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_lock_screens_keyboard_taps_the_password_in_tablet_mode() {
-    let _unlock = UnlockOnDrop;
     let (shell, transcript) = start("lock-tablet", RIGHT, &[("HYPER_SHELL_INPUT", TABLET_INPUT)]);
     assert_eq!(common::ipc(&["lock", "lock"]).0, 0);
     wait_locked(&shell);
@@ -276,15 +289,18 @@ fn the_lock_screens_keyboard_taps_the_password_in_tablet_mode() {
         shell.log_text()
     );
     wait_unlocked(&shell);
-    assert_eq!(marker(), "0\n");
+    // The lock is the compositor's (HyperWM's lock state, `wait_locked`/`wait_unlocked`): the shell writes no marker.
+    assert!(
+        !marker_path().exists(),
+        "no lock marker in the rig's runtime directory"
+    );
     // The played taps need HYPER_SHELL_DEV=1 and a bouncer.
     assert_eq!(common::ipc(&["lock", "tapKey", "a"]).1.trim(), "no bouncer");
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn loginds_lock_signal_locks_the_session() {
-    let _unlock = UnlockOnDrop;
     let logind = FakeLogind::start();
     let log = logind.log();
     let (shell, transcript) = start("lock-logind", RIGHT, &[("XDG_SESSION_ID", SESSION_ID)]);

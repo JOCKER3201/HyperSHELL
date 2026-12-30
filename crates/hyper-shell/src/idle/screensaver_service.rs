@@ -53,6 +53,9 @@ pub enum ScreenSaverRequest {
 pub struct ScreenSaverService {
     /// The inhibitors, oldest first.
     pub inhibitors: Prop<Vec<Inhibitor>>,
+    /// The inhibitors of HyperDE's session manager that hold idle back (docs/SHELL-P7.md section 8.3), followed while
+    /// the names are claimed and `org.hyperde.SessionManager` is on the bus; the `peer` is empty.
+    pub hyperde_inhibitors: Prop<Vec<Inhibitor>>,
     /// What `GetActive` answers (the screensaver shown); a change emits `ActiveChanged`.
     pub active: Prop<bool>,
     /// `SetActive` and `Lock` calls.
@@ -94,6 +97,8 @@ struct Link {
     gnome: Vec<Served<GnomeScreenSaver>>,
     _names: Vec<OwnedName>,
     _peers: Option<SignalWatch>,
+    /// HyperDE's inhibitors, followed while its session manager is on the bus (docs/SHELL-P7.md section 8.3).
+    _hyperde: crate::services::hyperde::InhibitorFollower,
     _registration: hypertk::core::Registration,
 }
 
@@ -210,7 +215,7 @@ impl ScreenSaverService {
         service
     }
 
-    /// The policy's client backend: the names are claimed on `Bus::session()` only while the policy runs (its `start`
+    /// The policy's D-Bus backend: the names are claimed on `Bus::session()` only while the policy runs (its `start`
     /// calls [`ScreenSaverService::claim`], its `stop` [`ScreenSaverService::release`]), so that a shell without the
     /// `Idle` module neither answers `Inhibit` for a policy that is not there nor keeps the names from an idle daemon.
     pub(crate) fn serve_session_on_claim() -> Rc<ScreenSaverService> {
@@ -235,6 +240,7 @@ impl ScreenSaverService {
     fn with_deferred(deferred: Option<Deferred>) -> Rc<ScreenSaverService> {
         Rc::new(ScreenSaverService {
             inhibitors: Prop::new(Vec::new()),
+            hyperde_inhibitors: Prop::new(Vec::new()),
             active: Prop::new(false),
             requests: Signal::new(),
             claimed: Prop::new(Vec::new()),
@@ -302,12 +308,17 @@ impl ScreenSaverService {
         if self.inhibitors.with(|list| !list.is_empty()) {
             self.inhibitors.set(Vec::new());
         }
+        if self.hyperde_inhibitors.with(|list| !list.is_empty()) {
+            self.hyperde_inhibitors.set(Vec::new());
+        }
     }
 
-    /// Whether any inhibitor exists, tracked.
+    /// Whether any inhibitor exists (the listener's or HyperDE's), tracked.
     pub fn inhibited(&self) -> Memo<bool> {
-        let inhibitors = self.inhibitors.clone();
-        Memo::new(move || inhibitors.with(|list| !list.is_empty()))
+        let (inhibitors, hyperde) = (self.inhibitors.clone(), self.hyperde_inhibitors.clone());
+        Memo::new(move || {
+            inhibitors.with(|list| !list.is_empty()) || hyperde.with(|list| !list.is_empty())
+        })
     }
 
     /// `GetActive`'s snapshot and `ActiveChanged` follow `active`.
@@ -475,12 +486,17 @@ impl ScreenSaverService {
             }
             service.claiming.set(false);
         }
+        let hyperde = crate::services::hyperde::InhibitorFollower::start(
+            &bus,
+            service.hyperde_inhibitors.clone(),
+        );
         *service.link.borrow_mut() = Some(Link {
             bus,
             freedesktop,
             gnome,
             _names: names,
             _peers: peers,
+            _hyperde: hyperde,
             _registration: registration,
         });
         service.claimed.set(claimed);

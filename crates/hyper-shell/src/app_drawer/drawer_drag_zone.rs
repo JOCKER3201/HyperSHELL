@@ -14,8 +14,8 @@
 // apps, or a pointer presses an icon (which a drag past the slop lifts), the zone stands aside: the drag is the icon's
 // (Core/DragController.qml).
 //
-// HyperDE's Hyprland turns a finger resting half a second into a right click, cancelling the touch first: all apps'
-// window-level pointer (DrawerContent.qml) keeps every touch on it with hl.dsp.cancel_long_press.
+// HyperWM turns a finger resting half a second into a right click, cancelling the touch first: all apps'
+// window-level pointer (DrawerContent.qml) keeps every touch on it with HyperWM's `cancellongpress` dispatcher.
 //
 // The touch cancelled (Qt or the compositor took it) decides nothing: the list stays where it is, all apps settles
 // where it is nearest, with no speed (Launcher3 ends a cancelled drag with none).
@@ -141,7 +141,7 @@ impl DrawerDragZone {
             !stand_aside.get() && (!settled.get() || drawer::closes_from(zone, list_at_top.get()))
         }));
 
-        let handler = TouchDragHandler::new(&item, &shell.services.hyprland);
+        let handler = TouchDragHandler::new(&item, &shell.services.hyperwm);
         {
             let (takes_drags, active, lifting, stand_aside) = (
                 takes_drags.clone(),

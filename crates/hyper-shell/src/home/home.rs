@@ -102,7 +102,8 @@ pub struct Mover {
 #[derive(Clone)]
 struct OverlaySlot {
     overlay: Rc<HomeOverlay>,
-    /// `None`: the overlay's window's own surface.
+    /// The surface its played keys name (`HomeOverlayWindow::key_surface` for a screen's window; an extra overlay's
+    /// own); `None`: the overlay's item's window's `wl_surface`, if any.
     surface: Option<Proxy>,
 }
 
@@ -217,7 +218,7 @@ impl Home {
             .into_iter()
             .map(|window| OverlaySlot {
                 overlay: window.overlay.clone(),
-                surface: None,
+                surface: window.key_surface(),
             })
             .collect();
         slots.extend(self.extra.borrow().iter().cloned());
@@ -771,8 +772,28 @@ impl Home {
                     "output": outcome.output,
                 })
             });
+        // Who has the keyboard per home overlay: whether it asks for it (exclusive keyboard interactivity), whether its
+        // window has the keyboard focus, and the folder's name field's focus and active focus.
+        let keyboard: serde_json::Map<String, Value> = self
+            .overlays()
+            .into_iter()
+            .map(|slot| {
+                let overlay = &slot.overlay;
+                let field = &overlay.folder_panel.name_field;
+                (
+                    overlay.screen_name.clone(),
+                    json!({
+                        "takes": overlay.takes_keyboard.get_untracked(),
+                        "windowActive": overlay.item.window().is_some_and(|window| hypertk::untracked(|| window.active())),
+                        "nameFieldFocus": field.focus().get_untracked(),
+                        "nameFieldActiveFocus": field.active_focus().get_untracked(),
+                    }),
+                )
+            })
+            .collect();
         json!({
             "drag": drag,
+            "keyboard": Value::Object(keyboard),
             "desktop": Value::Object(desktop),
             "dock": Value::Object(dock),
             "dockItems": model.dock,
@@ -1121,10 +1142,12 @@ impl Home {
                 .and_then(|window| window.surface())
                 .and_then(|surface| surface.proxy())
         });
-        if let Some(surface) = surface {
-            let time = Duration::from_millis(now_ms() as u64);
-            hypertk::batch(|| overlay.handle_key(&played_key(surface, keysym, time)));
-        }
+        let Some(surface) = surface else {
+            return "the home overlay's window has no surface to name in a key event yet"
+                .to_owned();
+        };
+        let time = Duration::from_millis(now_ms() as u64);
+        hypertk::batch(|| overlay.handle_key(&played_key(surface, keysym, time)));
         "ok".to_owned()
     }
 

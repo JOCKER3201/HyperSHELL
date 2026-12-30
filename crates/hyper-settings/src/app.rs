@@ -1,313 +1,218 @@
-// hyper-shell, no QML counterpart: the application (docs/SETTINGS.md section 10): one instance per session, the
-// services, the window, the IPC target.
+// hyper-shell, no QML counterpart: the settings application (docs/SETTINGS.md sections 1 and 12): its own App and
+// window, its own theme, fonts and clock, the services of the session's environment, and its IPC server, which makes
+// it a single instance: a second start forwards its target and search to the running one and exits.
 //
 // Owner: settings-core.
 
-use std::io::{self, Write};
+//! [`run`]: the `hyper-settings` program's application.
+
+pub mod fonts;
+pub mod theme;
+
+use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Duration;
 
-use hypertk::ipc::{self, IpcValue};
-use hypertk::{App, AppOptions, IpcHandler, IpcServer, IpcType, Prop, Subscription};
+use hypertk::app::AppOptions;
+use hypertk::{App, IpcServer, IpcValue, Memo, Prop, Timer};
 
-use crate::cli::OpenRequest;
-use crate::fonts::{self, Fonts};
-use crate::overlay::Overlay;
-use crate::page::PageContext;
-use crate::registry;
-use crate::schema::SchemaModel;
-use crate::search::SearchIndex;
-use crate::store::Store;
-use crate::style::Style;
-use crate::theme::Theme;
-use crate::window::SettingsWindow;
+use crate::host::{Host, LocalDateTime};
+use crate::service::{self, OpenError, SettingsService};
+use crate::services::ServiceConfig;
+use crate::session::session_icon_theme;
 
-/// The window's app id (the desktop entry `hyper-settings.desktop`).
-pub const APP_ID: &str = "hyper-settings";
-/// The IPC name (`$XDG_RUNTIME_DIR/hypertk-ipc/hyper-settings.sock`) and target.
-pub const IPC_NAME: &str = "hyper-settings";
-pub const IPC_TARGET: &str = "settings";
-/// With `1`, the IPC target also has `layout()` (section 10.2).
-pub const DEV_VARIABLE: &str = "HYPER_SETTINGS_DEV";
+/// The application's IPC name (its socket `$XDG_RUNTIME_DIR/hypertk-ipc/hyper-settings.sock`): the shell's
+/// `settings` target and a second `hyper-settings` reach the running instance through it.
+pub const APP_IPC_NAME: &str = "hyper-settings";
 
-/// Runs the application: forwards the request to a running instance (exit 0), else creates the App (accessibility
-/// on), the model, store, theme, fonts, pages, index, window and IPC, opens the request and runs the loop.
-/// A start failure (no Wayland, no Vulkan): `hyper-settings: <error>` on stderr, exit 1.
-pub fn run(request: &OpenRequest) -> ExitCode {
-    match forward_to_running(request) {
-        Ok(true) => return ExitCode::SUCCESS,
-        Ok(false) => {}
-        Err(error) => log::warn!("settings: the running instance did not answer: {error}"),
+/// Opens the settings window on `target` (`None`: the first category) with `search` in the search field, raised with
+/// the activation `token` when given; runs until the window closes. When another instance answers on
+/// [`APP_IPC_NAME`], forwards to it instead ([`forward`]).
+pub fn run(target: Option<String>, search: Option<String>, token: Option<String>) -> ExitCode {
+    if hypertk::core::log::init().is_err() {
+        // A logger was installed already: nothing to do.
     }
-    match start(request) {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("hyper-settings: {error}");
-            ExitCode::FAILURE
-        }
+    if let Some(code) = forward(target.as_deref(), search.as_deref(), token.as_deref()) {
+        return code;
     }
-}
-
-/// The application's life after the single-instance check.
-fn start(request: &OpenRequest) -> Result<ExitCode, String> {
-    let app = App::new(AppOptions {
-        app_id: APP_ID.to_owned(),
+    let app = match App::new(AppOptions {
+        app_id: crate::APP_ID.to_owned(),
         ..AppOptions::default()
-    })
-    .map_err(|error| error.to_string())?;
-    // The IPC server first: a race with another start forwards to the winner.
-    let server = match IpcServer::bind(IPC_NAME) {
+    }) {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!(
+                "hyper-settings: the application could not start (Wayland connection): {error}"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(theme) = session_icon_theme(&app) {
+        app.set_icon_theme(&theme);
+    }
+    let server = match IpcServer::bind(APP_IPC_NAME) {
         Ok(server) => Some(server),
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            if forward_to_running(request).unwrap_or(false) {
-                return Ok(ExitCode::SUCCESS);
-            }
-            log::warn!("settings: another instance holds the IPC socket and does not answer");
-            None
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            // Another instance started meanwhile.
+            return forward(target.as_deref(), search.as_deref(), token.as_deref()).unwrap_or_else(
+                || {
+                    eprintln!(
+                        "hyper-settings: another instance holds the IPC socket but does not answer"
+                    );
+                    ExitCode::FAILURE
+                },
+            );
         }
         Err(error) => {
-            log::warn!("settings: no IPC: {error}");
+            log::warn!(
+                "settings: no IPC socket ({error}); the shell and a second start cannot reach this window"
+            );
             None
         }
     };
-    let model = Rc::new(SchemaModel::from_env());
-    let store = match Store::for_app(model.clone(), &app) {
-        Ok(store) => store,
-        Err(error) => {
-            log::warn!("settings: dconf is not available: {error}");
-            Store::in_memory(model.clone())
-        }
-    };
-    let store = Rc::new(store);
-    let theme = Theme::new(&store, Some(&app.event_loop()));
-    let fonts = {
-        let fonts = app.fonts();
-        let mut fonts = fonts.borrow_mut();
-        Fonts::load(&mut fonts, fonts::data_dir().as_deref())
-    };
-    let style = Style::new(Prop::new(1.0), fonts);
-    let overlay = Overlay::new(theme.clone(), style.clone());
-    let context = Rc::new(PageContext {
-        store,
-        theme,
-        style,
-        overlay,
+    let store = service::store_for(Some(&app));
+    let theme = theme::live(&store, Some(&app.event_loop()));
+    let (clock, _clock_timer) = minute_clock();
+    let host = Host {
         app: Some(app.clone()),
-    });
-    let pages = Rc::new(registry::shown_pages(&model));
-    let index = Rc::new(SearchIndex::build(&pages, &model));
-    let window =
-        SettingsWindow::new(&app, context.clone(), pages, index).map_err(|e| e.to_string())?;
-    let dev = std::env::var(DEV_VARIABLE).is_ok_and(|value| value == "1");
-    let _ipc = server
-        .as_ref()
-        .map(|server| register_ipc(server, &window, dev));
-    // The request opens once the window shows at its configured size (a row revealed earlier would move when the
-    // compositor's size and the screen's density arrive).
-    {
-        let (weak, request, done) = (
-            Rc::downgrade(&window),
-            request.clone(),
-            std::cell::Cell::new(false),
-        );
-        window
-            .toplevel()
-            .window()
-            .on_frame(move |surface, _| {
-                if !done.get()
-                    && surface.mapped()
-                    && let Some(window) = weak.upgrade()
-                {
-                    done.set(true);
-                    open_request(&window, &request);
-                }
-            })
-            .detach();
-    }
-    if let Some(token) = app
-        .startup_activation_token()
-        .filter(|token| !token.is_empty())
-    {
-        // The window is mapped on the first frames; activate it once it is.
-        let (app, weak) = (app.clone(), Rc::downgrade(&window));
-        let done = std::cell::Cell::new(false);
-        window
-            .toplevel()
-            .window()
-            .on_frame(move |surface, _| {
-                if !done.get()
-                    && surface.mapped()
-                    && let Some(window) = weak.upgrade()
-                {
-                    done.set(true);
-                    app.activate_window(&token, window.toplevel().window());
-                }
-            })
-            .detach();
-    }
-    let code = app.run().map_err(|error| error.to_string())?;
-    window.toplevel().close();
-    Ok(if code == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(u8::try_from(code).unwrap_or(1))
-    })
-}
-
-/// Opens a request in the window: the target (an unknown one in the snackbar) and the search.
-fn open_request(window: &Rc<SettingsWindow>, request: &OpenRequest) {
-    let view = window.view();
-    if let Some(target) = &request.target
-        && view.open_target(target).is_err()
-    {
-        let overlay = view_overlay(window);
-        overlay.snackbar(&format!("No page or key {target}"));
-    }
-    if let Some(text) = &request.search {
-        view.search(text);
-    }
-}
-
-/// The window's overlay.
-fn view_overlay(window: &Rc<SettingsWindow>) -> Rc<Overlay> {
-    window.context().overlay.clone()
-}
-
-/// Sends the request to a running instance (`activate` with `$XDG_ACTIVATION_TOKEN` when set, then `open` and/or
-/// `search`); `Ok(true)` when one answered, `Ok(false)` when none runs.
-pub fn forward_to_running(request: &OpenRequest) -> io::Result<bool> {
-    let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
-    match ipc::call(IPC_NAME, IPC_TARGET, "activate", &[token]) {
-        Ok(Ok(_)) => {}
-        Ok(Err(message)) => return Err(io::Error::other(message)),
-        Err(error) => {
-            return match error.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Ok(false),
-                _ => Err(error),
-            };
-        }
-    }
-    if let Some(target) = &request.target {
-        match ipc::call(IPC_NAME, IPC_TARGET, "open", std::slice::from_ref(target))? {
-            Ok(IpcValue::String(answer)) if !answer.is_empty() => {
-                eprintln!("hyper-settings: {answer}")
-            }
-            Ok(_) => {}
-            Err(message) => return Err(io::Error::other(message)),
-        }
-    }
-    if let Some(text) = &request.search
-        && let Err(message) = ipc::call(IPC_NAME, IPC_TARGET, "search", std::slice::from_ref(text))?
-    {
-        return Err(io::Error::other(message));
-    }
-    Ok(true)
-}
-
-/// Registers the `settings` target (section 10.1; `layout` only when `dev`); dropped with the subscription.
-pub fn register_ipc(server: &IpcServer, window: &Rc<SettingsWindow>, dev: bool) -> Subscription {
-    let handler = IpcHandler::new(server, IPC_TARGET);
-    let weak = Rc::downgrade(window);
-    let text = |args: &[IpcValue]| match args.first() {
-        Some(IpcValue::String(text)) => text.clone(),
-        _ => String::new(),
+        theme: theme.source(),
+        fonts: fonts::load(&app),
+        clock,
+        services: ServiceConfig::from_env(),
+        dev: std::env::var("HYPER_SHELL_DEV").is_ok_and(|value| value == "1"),
     };
+    let service = SettingsService::start_with_store(host, store);
+    let _ipc = server.as_ref().map(|server| service.register_ipc(server));
     {
-        let weak = weak.clone();
-        handler.function(
-            "open",
-            &[("target", IpcType::String)],
-            IpcType::String,
-            move |args| {
-                let Some(window) = weak.upgrade() else {
-                    return IpcValue::String(String::new());
-                };
-                match window.view().open_target(&text(args)) {
-                    Ok(()) => IpcValue::String(String::new()),
-                    Err(message) => IpcValue::String(message),
-                }
-            },
-        );
+        let app = app.clone();
+        service.closed().connect(move |()| app.quit(0)).detach();
     }
-    {
-        let weak = weak.clone();
-        handler.function(
-            "search",
-            &[("text", IpcType::String)],
-            IpcType::Void,
-            move |args| {
-                if let Some(window) = weak.upgrade() {
-                    window.view().search(&text(args));
-                }
-                IpcValue::Void
-            },
-        );
+    match service.open(target.as_deref(), token.as_deref()) {
+        Ok(()) => {}
+        Err(OpenError::UnknownTarget(target)) => {
+            // The window opened at the start and its snackbar says so.
+            log::warn!("settings: no page or key {target}");
+        }
+        Err(error @ OpenError::Window(_)) => {
+            log::error!("settings: {error}");
+            eprintln!("hyper-settings: {error}");
+            service.shutdown();
+            return ExitCode::FAILURE;
+        }
     }
-    {
-        let weak = weak.clone();
-        handler.function(
-            "activate",
-            &[("token", IpcType::String)],
-            IpcType::Void,
-            move |args| {
-                let token = text(args);
-                if !token.is_empty()
-                    && let Some(window) = weak.upgrade()
-                    && let Some(app) = window.context().app.clone()
-                {
-                    app.activate_window(&token, window.toplevel().window());
-                }
-                IpcValue::Void
-            },
-        );
+    if let Some(text) = search.as_deref() {
+        service.search(text);
     }
-    {
-        let weak = weak.clone();
-        handler.function("current", &[], IpcType::String, move |_| {
-            IpcValue::String(
-                weak.upgrade()
-                    .map(|w| w.view().current_page())
-                    .unwrap_or_default(),
-            )
-        });
-    }
-    {
-        let weak = weak.clone();
-        handler.function("back", &[], IpcType::Bool, move |_| {
-            IpcValue::Bool(weak.upgrade().is_some_and(|w| w.view().back()))
-        });
-    }
-    if dev {
-        handler.function("layout", &[], IpcType::String, move |_| {
-            IpcValue::String(
-                weak.upgrade()
-                    .map(|w| w.view().layout_report())
-                    .unwrap_or_default(),
-            )
-        });
-    }
-    handler.into_subscription()
-}
-
-/// `--pages`: the id and title of every page shown with the installed schemas (`id<TAB>title` lines), no window.
-pub fn list_pages() -> ExitCode {
-    let model = SchemaModel::from_env();
-    let mut out = String::new();
-    for page in registry::shown_pages(&model) {
-        out.push_str(page.id);
-        out.push('\t');
-        out.push_str(page.title);
-        out.push('\n');
-    }
-    let mut stdout = std::io::stdout().lock();
-    match stdout
-        .write_all(out.as_bytes())
-        .and_then(|()| stdout.flush())
-    {
-        Ok(()) => ExitCode::SUCCESS,
+    let result = app.run();
+    service.shutdown();
+    drop(theme);
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("hyper-settings: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Forwards to the running instance: `settings openWithToken(TARGET, TOKEN)`, then `settings search(TEXT)` when
+/// given; `None` when no instance listens on [`APP_IPC_NAME`]'s socket (none, a stale socket, or no usable socket
+/// path). Its refusal (an unknown target) or a later I/O error is printed on stderr with exit 1; the search is not
+/// sent after a refusal.
+pub fn forward(
+    target: Option<&str>,
+    search: Option<&str>,
+    token: Option<&str>,
+) -> Option<ExitCode> {
+    let args = [
+        target.unwrap_or_default().to_owned(),
+        token.unwrap_or_default().to_owned(),
+    ];
+    match hypertk::ipc::call(APP_IPC_NAME, crate::IPC_TARGET, "openWithToken", &args) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            // No socket (or no usable socket path): nobody to forward to.
+            return None;
+        }
+        result => {
+            if let Err(message) = answer_of(result) {
+                eprintln!("hyper-settings: {message}");
+                return Some(ExitCode::FAILURE);
+            }
+        }
+    }
+    if let Some(text) = search {
+        let result = hypertk::ipc::call(
+            APP_IPC_NAME,
+            crate::IPC_TARGET,
+            "search",
+            &[text.to_owned()],
+        );
+        if let Err(message) = answer_of(result) {
+            eprintln!("hyper-settings: {message}");
+            return Some(ExitCode::FAILURE);
+        }
+    }
+    Some(ExitCode::SUCCESS)
+}
+
+/// A call's outcome; `Err` with the sentence to print.
+fn answer_of(result: std::io::Result<Result<IpcValue, String>>) -> Result<(), String> {
+    match result {
+        Err(error) => Err(format!(
+            "the running settings application does not answer: {error}"
+        )),
+        Ok(Err(message)) => Err(message),
+        Ok(Ok(IpcValue::String(answer))) if !answer.is_empty() => Err(answer),
+        Ok(Ok(_)) => Ok(()),
+    }
+}
+
+/// The local time now, as the Date and time page shows it.
+fn local_now() -> LocalDateTime {
+    let now = hyper_shell_logic::core::local_time::now();
+    LocalDateTime {
+        year: now.year,
+        month: now.month,
+        day: now.day,
+        weekday: now.weekday,
+        hour: now.hour,
+        minute: now.minute,
+    }
+}
+
+/// The time until the next minute starts (at least a second).
+fn until_next_minute() -> Duration {
+    let second = hyper_shell_logic::core::local_time::now().second.min(59);
+    Duration::from_secs(u64::from(60 - second).max(1))
+}
+
+/// The clock: the local time, updated at the start of every minute by the returned timer.
+fn minute_clock() -> (Memo<LocalDateTime>, Timer) {
+    let time = Prop::new(local_now());
+    let timer = Timer::with_interval(until_next_minute());
+    let weak_timer: Rc<RefCell<Option<Timer>>> = Rc::default();
+    {
+        let (time, weak_timer) = (time.clone(), weak_timer.clone());
+        timer
+            .triggered
+            .connect(move |()| {
+                time.set(local_now());
+                if let Some(timer) = weak_timer.borrow().as_ref() {
+                    timer.interval.set(until_next_minute());
+                    timer.restart();
+                }
+            })
+            .detach();
+    }
+    *weak_timer.borrow_mut() = Some(timer.clone());
+    timer.start();
+    (time.read_only(), timer)
 }

@@ -1,6 +1,6 @@
 // hyper-shell, no QML counterpart: what the lock's rig tests share: HyperTK's fake libpam built for the tests (never
 // the system's libpam, never a real account or a real /etc/pam.d service), its scripts and transcript, a fake logind
-// on the rig's private bus (the shell under test takes that bus as its system bus), screenshots' contrast, and the
+// on the shell's private system bus (tests/common's `system_bus_address`), screenshots' contrast, and the
 // rig's session left unlocked whatever a test did.
 //
 // The fake libpam is HyperTK's `crates/svc-pam/tests/fake_libpam/lib.rs` (beside this workspace, or
@@ -27,7 +27,8 @@ pub const RIGHT: &str = "right-made-up";
 pub const WRONG: &str = "wrong-made-up";
 /// The PAM service's name (the script's file name).
 pub const SERVICE: &str = "hyper-shell";
-/// The marker the shell writes in the rig's runtime directory.
+/// The marker the shell wrote in the rig's runtime directory while it was HyperWM's client; the embedded shell writes
+/// none (the lock is the compositor's), which rig_lock asserts.
 pub const MARKER: &str = "hyper-shell-locked";
 
 /// The fake libpam (`full` variant), built once per test process.
@@ -159,16 +160,17 @@ pub fn wait_for(timeout: Duration, done: impl Fn() -> bool) -> bool {
     }
 }
 
-/// The variables of the test's environment (the rig's) that hyprctl and the helper programs need.
+/// The variables of the test's environment (the rig's) that hyperctl and the helper programs need.
 fn rig_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    std::env::vars_os()
+    crate::common::passed_env()
+        .into_iter()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
             [
                 "PATH",
                 "WAYLAND_DISPLAY",
                 "XDG_RUNTIME_DIR",
-                "HYPRLAND_INSTANCE_SIGNATURE",
+                "HYPERWM_INSTANCE_SIGNATURE",
             ]
             .contains(&name.as_ref())
         })
@@ -187,50 +189,45 @@ fn program(name: &str, variable: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// `hyprctl ARGS` in the rig: its stdout.
-pub fn hyprctl(args: &[&str]) -> String {
-    let output = Command::new(program("hyprctl", "HYPERTK_RIG_HYPRCTL"))
+/// `hyperctl ARGS` in the rig: its stdout.
+pub fn hyperctl(args: &[&str]) -> String {
+    let output = Command::new(program("hyperctl", "HYPERTK_RIG_HYPERCTL"))
         .args(args)
         .env_clear()
         .envs(rig_env())
         .stdin(Stdio::null())
         .output()
-        .expect("hyprctl runs");
+        .expect("hyperctl runs");
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// `hyprctl -j locked`: whether Hyprland's session is locked.
+/// `hyperctl -j locked`: whether HyperWM's session is locked.
 pub fn session_locked() -> bool {
-    serde_json::from_str::<Value>(&hyprctl(&["-j", "locked"]))
+    serde_json::from_str::<Value>(&hyperctl(&["-j", "locked"]))
         .ok()
         .and_then(|value| value.get("locked").and_then(Value::as_bool))
         .unwrap_or(false)
 }
 
-/// Lets a lock client take over a lock whose client died (`misc:allow_session_lock_restore`), so that a failed test
-/// can be cleaned up and the shell's restart lock can be tested; the rig's own compositor only.
+/// Lets a lock client take over a lock whose client died (`misc:allow_session_lock_restore` in the rig's
+/// `hyperwm.lua`), so that a failed test can be cleaned up and the shell's restart lock can be tested; the rig's own
+/// compositor only.
 pub fn allow_lock_restore() {
-    let reply = hyprctl(&[
-        "eval",
-        "hl.config({ misc = { allow_session_lock_restore = true } })",
-    ]);
-    assert_eq!(reply.trim(), "ok", "hyprctl eval: {reply}");
+    crate::common::set_hyperwm_option("misc.allow_session_lock_restore", "true");
 }
 
-/// The marker in the rig's runtime directory.
+/// Where the client shell wrote its marker in the rig's runtime directory.
 pub fn marker_path() -> PathBuf {
-    PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("the rig's runtime directory"))
-        .join(MARKER)
+    crate::common::rig_runtime_dir().join(MARKER)
 }
 
-/// What the marker says ("" without one).
-pub fn marker() -> String {
-    std::fs::read_to_string(marker_path()).unwrap_or_default()
-}
-
-/// Leaves the rig's session unlocked: when Hyprland is still locked (a test failed with the lock up and its shell was
-/// killed), a lock client of this process takes the lock over and unlocks; the marker goes.
+/// Leaves the running rig's session unlocked: when HyperWM is still locked (the shell's lock client died with the lock
+/// up), a lock client of this process takes the lock over and unlocks; the marker goes. Does nothing when no shell
+/// runs: every shell start is a fresh rig, which never begins locked, and a stopped shell's rig is gone with its lock.
 pub fn unlock_if_locked() {
+    if !crate::common::shell_runs() {
+        return;
+    }
     let _ = std::fs::remove_file(marker_path());
     if !session_locked() {
         return;
@@ -239,6 +236,7 @@ pub fn unlock_if_locked() {
     let app = hypertk::App::new(hypertk::AppOptions {
         app_id: "hyper-shell-rig-unlock".to_owned(),
         disable_accessibility: true,
+        wayland_display: Some(crate::common::rig_wayland_display()),
         ..hypertk::AppOptions::default()
     })
     .expect("a connection to the rig's compositor");
@@ -260,18 +258,9 @@ pub fn unlock_if_locked() {
     );
 }
 
-/// Unlocks the rig's session when dropped (declare it before the shell, so that the shell goes first).
-pub struct UnlockOnDrop;
-
-impl Drop for UnlockOnDrop {
-    fn drop(&mut self) {
-        unlock_if_locked();
-    }
-}
-
 /// `hypertk-keyboard STEPS...` into the focused surface.
 pub fn keyboard(steps: &[&str]) {
-    let status = Command::new(crate::common::hypertk_program(
+    let status = crate::common::rig_command(crate::common::hypertk_program(
         "hypertk-keyboard",
         "HYPERTK_KEYBOARD",
     ))
@@ -293,7 +282,7 @@ pub struct Monitor {
     pub scale: f64,
 }
 
-/// The rig's monitors (`hyprctl monitors -j`).
+/// The rig's monitors (`hyperctl monitors -j`).
 pub fn monitors() -> Vec<Monitor> {
     crate::common::monitors()
         .iter()
@@ -316,7 +305,7 @@ pub fn monitors() -> Vec<Monitor> {
 
 /// A left click at a point of a monitor (logical px) with `hypertk-pointer`.
 pub fn click(monitor: &Monitor, x: f64, y: f64) {
-    let status = Command::new(crate::common::hypertk_program(
+    let status = crate::common::rig_command(crate::common::hypertk_program(
         "hypertk-pointer",
         "HYPERTK_POINTER",
     ))
@@ -563,18 +552,21 @@ impl Session {
     }
 }
 
-/// A fake logind serving the manager and one session on the rig's bus (the shell's system bus); dropped, it leaves.
+/// A fake logind serving the manager and one session on the shell's system bus; dropped, it leaves.
 pub struct FakeLogind {
     connection: zbus::blocking::Connection,
     state: Arc<LogindState>,
+    /// The test's private system bus ([`crate::common::system_bus`]), held while the fake lives.
+    _bus: Arc<hypertk_dbus::testing::PrivateBus>,
 }
 
 impl FakeLogind {
-    /// Serves `org.freedesktop.login1` on `DBUS_SESSION_BUS_ADDRESS` (the rig's private bus).
+    /// Serves `org.freedesktop.login1` on the shell's system bus ([`crate::common::system_bus_address`]); may start
+    /// before the shell.
     pub fn start() -> FakeLogind {
-        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus");
+        let bus = crate::common::system_bus();
         let state = Arc::new(LogindState::default());
-        let connection = zbus::blocking::connection::Builder::address(address.as_str())
+        let connection = zbus::blocking::connection::Builder::address(bus.address())
             .expect("the bus's address")
             .serve_at(
                 LOGIN1_PATH,
@@ -594,7 +586,11 @@ impl FakeLogind {
             .expect("the name")
             .build()
             .expect("the fake logind");
-        FakeLogind { connection, state }
+        FakeLogind {
+            connection,
+            state,
+            _bus: bus,
+        }
     }
 
     /// What it was asked.

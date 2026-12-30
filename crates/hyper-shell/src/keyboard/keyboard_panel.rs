@@ -19,7 +19,7 @@
 // gesture by its id, as the touch area's points: HyperTK's `PointHandler` follows only the gesture's first pointer.
 // Point ids are strings, as the QML's `String(point.pointId)`. `TextMetrics` is a hidden `Text` of the label's font.
 // The desktop branches call `desktop_actions` (p4-keyboard-desktop's). `Hyprland.dispatch(...)` is
-// `services::hyprland::CANCEL_LONG_PRESS_DISPATCH` on every finger press. The trackers are hyper-shell-logic's
+// `services::hyperwm::CANCEL_LONG_PRESS_DISPATCH` on every finger press. The trackers are hyper-shell-logic's
 // `pointer::Tracker`s. `Date.now()` is `core::now_ms()`. The JS's identity of key objects (`preview.keyData === key`)
 // is the keys' equality. The Repeater of keys keeps one `KeyItem` per place in the list of keys and gives it its key.
 //
@@ -51,7 +51,7 @@ use crate::keyboard::key_action::KeyAction;
 use crate::keyboard::key_item::KeyItem;
 use crate::keyboard::key_preview::KeyPreview;
 use crate::keyboard::more_keys_panel::MoreKeysPanel;
-use crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH;
+use crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH;
 use crate::widgets::icon;
 
 macro_rules! cloned {
@@ -85,6 +85,23 @@ pub const LONG_PRESS_ID: &str = "longpress";
 /// The gesture handle's size in dp (SystemUI NavigationHandle).
 const HANDLE_WIDTH_DP: f64 = 108.0;
 const HANDLE_HEIGHT_DP: f64 = 4.0;
+
+/// How far a finger on the space bar goes sideways before it moves the text cursor instead of typing a space (Gboard's
+/// space-bar swipe): more than a tap's wobble.
+pub const SPACE_SWIPE_START_DP: f64 = 16.0;
+/// The finger's way per step of the text cursor, one character left or right, once the swipe has begun.
+pub const SPACE_SWIPE_STEP_DP: f64 = 12.0;
+
+/// A finger that went down on the space bar of the touch keyboard, in this item's coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpaceSwipe {
+    /// Where it went down.
+    start_x: f64,
+    /// Where the steps taken so far end: the cursor has moved by `(anchor_x - start_x) / step`.
+    anchor_x: f64,
+    /// It went [`SPACE_SWIPE_START_DP`] sideways: the space was cancelled and the finger moves the cursor.
+    moving: bool,
+}
 
 /// keyboardState.js's names of the shift states.
 fn shift_name(shift: Shift) -> &'static str {
@@ -168,6 +185,11 @@ pub struct KeyboardPanel {
     key_list: Memo<Vec<Key>>,
     /// `hysteresisPx`, `slideAllowancePx`, `normalKeyWidth`.
     hysteresis_px: Memo<f64>,
+    /// [`SPACE_SWIPE_START_DP`] and [`SPACE_SWIPE_STEP_DP`] in px.
+    space_swipe_start_px: Memo<f64>,
+    space_swipe_step_px: Memo<f64>,
+    /// The fingers that went down on the space bar, by pointer id.
+    space_swipes: RefCell<HashMap<String, SpaceSwipe>>,
     slide_allowance_px: Memo<f64>,
     normal_key_width: Memo<f64>,
     /// `pressedKeys`: "row:id" of the keys under a finger.
@@ -262,6 +284,10 @@ impl KeyboardPanel {
         let hysteresis_px =
             cloned!(profile => Memo::new(move || profile.dp(key_geometry::KEY_HYSTERESIS_DP)));
         let slide_allowance_px = cloned!(profile => Memo::new(move || profile.dp(pointer::MORE_KEYS_SLIDE_ALLOWANCE_DP)));
+        let space_swipe_start_px =
+            cloned!(profile => Memo::new(move || profile.dp(SPACE_SWIPE_START_DP)));
+        let space_swipe_step_px =
+            cloned!(profile => Memo::new(move || profile.dp(SPACE_SWIPE_STEP_DP)));
         let normal_key_width = {
             let (width, element_data) = (item.width.clone(), element_data.clone());
             Memo::new(move || {
@@ -292,8 +318,10 @@ impl KeyboardPanel {
         cloned!(profile => gesture_handle.width.bind(move || profile.dp(HANDLE_WIDTH_DP) as f32));
         cloned!(profile => gesture_handle.height.bind(move || profile.dp(HANDLE_HEIGHT_DP) as f32));
         {
-            let height = gesture_handle.height.clone();
-            gesture_handle.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (gesture_handle.height.clone(), profile.clone());
+            gesture_handle
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         gesture_handle
             .anchors()
@@ -404,6 +432,9 @@ impl KeyboardPanel {
             element_data,
             key_list,
             hysteresis_px,
+            space_swipe_start_px,
+            space_swipe_step_px,
+            space_swipes: RefCell::new(HashMap::new()),
             slide_allowance_px,
             normal_key_width,
             pressed_keys: Prop::new(BTreeSet::new()),
@@ -747,6 +778,7 @@ impl KeyboardPanel {
 
     fn forget(&self, pointer_id: &str) {
         self.trackers.borrow_mut().remove(pointer_id);
+        self.space_swipes.borrow_mut().remove(pointer_id);
         self.finger_order
             .update(|order| order.retain(|id| id != pointer_id));
         if self.finger_order.with(Vec::is_empty) {
@@ -785,12 +817,11 @@ impl KeyboardPanel {
     /// `fingerPressed(pointerId, x, y)` (this item's coordinates).
     pub fn finger_pressed(&self, pointer_id: &str, x: f64, y: f64) {
         let now = self.now();
-        // HyperDE's Hyprland turns a finger resting half a second into a right click, cancelling the touch first: a
-        // long press on a key would never open its more keys. hl.dsp.cancel_long_press keeps this touch; a Hyprland
-        // without it gets no_op.
+        // HyperWM turns a finger resting half a second into a right click, cancelling the touch first: a long press
+        // on a key would never open its more keys. Its `cancellongpress` dispatcher keeps this touch.
         self.shell
             .services
-            .hyprland
+            .hyperwm
             .dispatch(CANCEL_LONG_PRESS_DISPATCH);
         if self.more_panel.with(Option::is_some) {
             // Another finger while the panel is open dismisses it.
@@ -818,6 +849,21 @@ impl KeyboardPanel {
         self.trackers
             .borrow_mut()
             .insert(pointer_id.to_owned(), tracker);
+        // A finger on the touch keyboard's space bar may move the text cursor instead (`space_swipe`).
+        let on_space = !self.desktop.get_untracked()
+            && key.as_ref().is_some_and(|key| key.spec.code == "space");
+        if on_space {
+            self.space_swipes.borrow_mut().insert(
+                pointer_id.to_owned(),
+                SpaceSwipe {
+                    start_x: x,
+                    anchor_x: x,
+                    moving: false,
+                },
+            );
+        } else {
+            self.space_swipes.borrow_mut().remove(pointer_id);
+        }
         self.finger_order.update(|order| {
             order.retain(|id| id != pointer_id);
             order.push(pointer_id.to_owned());
@@ -857,6 +903,9 @@ impl KeyboardPanel {
             self.more_selected.set(selected.unwrap_or(-1));
             return;
         }
+        if self.space_swipe(pointer_id, x) {
+            return;
+        }
         let now = self.now();
         let events = {
             let mut trackers = self.trackers.borrow_mut();
@@ -867,6 +916,48 @@ impl KeyboardPanel {
                 .with(|keyboard| pointer::move_to(tracker, keyboard, x, y, now))
         };
         self.handle(events, pointer_id);
+    }
+
+    /// Gboard's space-bar swipe: a finger that went down on the space bar and has gone [`SPACE_SWIPE_START_DP`]
+    /// sideways cancels the space (nothing is typed when it lifts) and moves the text cursor a character left or right
+    /// (the Left and Right keys) every [`SPACE_SWIPE_STEP_DP`] of its way. True while the finger is the swipe's, which
+    /// then takes the move.
+    fn space_swipe(&self, pointer_id: &str, x: f64) -> bool {
+        let (start_px, step_px) = (
+            self.space_swipe_start_px.get_untracked(),
+            self.space_swipe_step_px.get_untracked(),
+        );
+        let (began, steps) = {
+            let mut swipes = self.space_swipes.borrow_mut();
+            let Some(swipe) = swipes.get_mut(pointer_id) else {
+                return false;
+            };
+            let began = !swipe.moving && (x - swipe.start_x).abs() >= start_px;
+            if began {
+                swipe.moving = true;
+            }
+            if !swipe.moving || step_px <= 0.0 {
+                return false;
+            }
+            let steps = ((x - swipe.anchor_x) / step_px).trunc();
+            swipe.anchor_x += steps * step_px;
+            (began, steps as i64)
+        };
+        if began {
+            // The space key lets go without typing, and no long press or preview follows.
+            let events = self
+                .trackers
+                .borrow_mut()
+                .get_mut(pointer_id)
+                .map(pointer::cancel)
+                .unwrap_or_default();
+            self.handle(events, pointer_id);
+        }
+        let name = if steps < 0 { "Left" } else { "Right" };
+        for _ in 0..steps.unsigned_abs() {
+            self.key_action.emit(KeyAction::key(name));
+        }
+        true
     }
 
     /// `fingerReleased(pointerId, x, y)`.

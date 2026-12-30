@@ -102,8 +102,10 @@ impl HomeToast {
         }
         {
             let (height, profile) = (card.height.clone(), profile.clone());
-            card.radius
-                .bind(move || (f64::from(height.get()) / 2.0).min(profile.dp(28.0)) as f32);
+            card.radius.bind(move || {
+                (f64::from(height.get()) / 2.0).min(profile.radius(28.0, f64::from(height.get())))
+                    as f32
+            });
         }
         {
             let theme = theme.clone();

@@ -2,46 +2,54 @@
 //   tools/hyper-shell.in
 // See LICENSES/Apache-2.0.txt.
 //
-// PORT: the launcher script becomes the binary's command line (`cli.rs`): `hyper-shell` runs the shell itself (no QML
-// runtime), `hyper-shell ipc TARGET FUNCTION [ARGS]` calls it through HyperTK's IPC, `hyper-shell --version`.
+// PORT: the launcher's `ipc` case is this binary's `ipc` command (`hypertk::ipc::run_cli("hyper-shell", ...)`); running
+// the shell is running HyperWM with the shell inside, and `--version`/`--help` are the compositor's.
 
-//! hyper-shell, Android's system interface as a desktop shell, on HyperTK: the QML shell ported 1:1 (docs/PORT-MAP.md;
-//! the structure of this crate and the contract of phase P1 are in docs/SHELL.md).
+//! The `hyper-shell` binary: the HyperWM compositor with the shell inside
+//! (docs/SHELL-P7.md section 4). The command line is the compositor's (`hyper-shell --help` is HyperWM's), plus one
+//! command of the shell's own: `hyper-shell ipc TARGET FUNCTION [ARGS]` (also `ipc call ...` and `ipc show`) calls
+//! the running shell through HyperTK's IPC and never starts the compositor.
 //!
-//! This file is final: the module declarations are fixed by the contract (docs/SHELL.md, "Ownership"); builders add
-//! private submodules only inside their own files.
+//! Only one shell runs per session (section 4.3): when another shell answers on the shell's IPC socket, the binary
+//! logs it and runs the compositor alone.
+//!
+//! The compositor's `--safe-mode` also reaches the embedded shell: only the defaults of hyper-shell.lua load, as with
+//! `HYPERDE_SAFE_MODE=1`.
 
-// The only `unsafe` is `localtime_r` in services/clock.rs (the panel's clock in the local time zone).
-#![deny(unsafe_op_in_unsafe_fn)]
+mod loop_driver;
 
-mod app_drawer;
-mod cli;
-mod context;
-mod core;
-mod debug;
-mod dialogs;
-mod dock;
-mod frame;
-mod home;
-mod idle;
-mod ipc;
-mod keyboard;
-mod lock;
-mod navigation;
-mod notifications;
-mod osd;
-mod panel;
-mod power_menu;
-mod recents;
-mod screen_shell;
-mod screensaver;
-mod services;
-mod shade;
-mod shaders;
-mod shell;
-mod wallpaper;
-mod widgets;
+use std::os::unix::net::UnixStream;
+
+/// Whether another shell answers on the shell's IPC socket.
+fn another_shell_runs() -> bool {
+    hypertk::ipc::socket_path(hyper_shell::embedded::IPC_NAME)
+        .is_some_and(|path| UnixStream::connect(path).is_ok())
+}
 
 fn main() -> std::process::ExitCode {
-    cli::main()
+    let args: Vec<String> = std::env::args().collect();
+    // The shell's IPC client, before anything of the compositor: the compositor's own command line (start-hyperwm
+    // passes `--watchdog-fd` first) never starts with `ipc`.
+    if args.get(1).map(String::as_str) == Some("ipc") {
+        return hypertk::ipc::run_cli(hyper_shell::embedded::IPC_NAME, &args[2..]);
+    }
+    // The shell's and HyperTK's log lines (stderr, `HYPERTK_LOG`); without it every one of them is lost.
+    if let Err(error) = hypertk::core::log::init() {
+        eprintln!("hyper-shell: no logger: {error}");
+    }
+    let factory = if another_shell_runs() {
+        eprintln!(
+            "hyper-shell: another hyper-shell is running; the compositor runs without the shell"
+        );
+        None
+    } else {
+        // The compositor reads its own command line; the flag is the same word there.
+        let safe_mode = args.iter().skip(1).any(|arg| arg == "--safe-mode");
+        Some(hyper_shell::embedded::shell_factory(
+            loop_driver::compositor_loop(),
+            safe_mode,
+        ))
+    };
+    let code = hyperwm_compositor::main::main(args, factory);
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

@@ -88,6 +88,29 @@ pub const DOCK_TOUCH_PHONE: DockSize = DockSize {
     spacing: 12.0,
 };
 
+/// The dock strip's thickness across its edge: the dock's own (`base`, a [`DockSize`]'s thickness) plus the frame's band
+/// on that edge. The icons stand in the middle of the strip together with that band, so that the space between them
+/// and the windows equals the space between them and the screen's edge, the band included
+/// ([`dock_icon_offset`]). The work area and the dock's strip are computed from this thickness, so the windows keep
+/// out of all of it.
+pub fn dock_strip_thickness(base: f64, frame_band: f64) -> f64 {
+    base + frame_band.max(0.0)
+}
+
+/// The clear space beside the icons on the strip's screen-edge side (and, beyond the `lead`, on its window side): half
+/// of what the strip leaves after the icon and the `lead`.
+pub fn dock_icon_margin(thickness: f64, icon: f64, lead: f64) -> f64 {
+    ((thickness - lead - icon) / 2.0).max(0.0)
+}
+
+/// How far the icons stand from the strip's window-side edge: the `lead` plus the margin. At rest the `lead` is the
+/// frame's band on the dock's edge, so the space between the icons and the windows is `margin + band`, exactly the space
+/// between them and the screen's edge (the margin in the strip, then the band). While all apps carries the dock across
+/// the work area the `lead` shrinks to 0: the icons are then centred in the strip, with no frame band beside it.
+pub fn dock_icon_offset(thickness: f64, icon: f64, lead: f64) -> f64 {
+    lead + dock_icon_margin(thickness, icon, lead)
+}
+
 // The frame (from DankMaterialShell's, with a thickness of its own): none up to a 7-inch diagonal, where only the
 // rounded corners remain (and the gesture handle's band at the bottom while the handle shows: bottomBand), then thicker
 // with every inch, each inch adding less than the one before (about 1.6 mm at 14 inches, 2.9 mm at 24, 4.8 mm at 55).
@@ -95,7 +118,7 @@ pub const DOCK_TOUCH_PHONE: DockSize = DockSize {
 // the keyboard is part of the frame's bottom band, larger screens get a floating keyboard.
 pub const FRAME_FROM_DIAGONAL: f64 = 7.0;
 pub const FRAME_GROWTH_MM: f64 = 2.35;
-// The cutout's corners follow the windows' rounding in Hyprland (Core/HyprlandDecoration.qml, cutoutCornerRadius).
+// The cutout's corners follow the windows' rounding in HyperWM (Core/HyprlandDecoration.qml, cutoutCornerRadius).
 // Without it they keep DankMaterialShell's proportion of rounding to thickness (23 to 16), never less round than the
 // smallest radius, about that of a phone's screen corners.
 pub const CORNER_RATIO: f64 = 23.0 / 16.0;
@@ -146,28 +169,19 @@ pub fn corner_radius_mm(diagonal: f64) -> f64 {
     MIN_CORNER_MM.max(frame_thickness_mm(diagonal) * CORNER_RATIO)
 }
 
-// The radius of the cutout's corners, in logical pixels. decorationRadius: concentric with the windows' corners in
-// Hyprland (Core/js/hyprlandDecoration.js cutoutRadius, from their rounding, their border and this screen's gaps), -1
-// while unknown; rounding: Hyprland's decoration:rounding; ownRadius: the frame's own rounding (cornerRadiusMm). Windows
-// that Hyprland rounds get concentric corners, so that the frame never covers a window's corner. Windows it does not
-// round leave nothing to be concentric with: the corners are then never less round than the frame's own, so that they
-// are always rounded, also where neither a band nor a gap stands beside the windows (a phone-sized screen, which has
-// no gaps). Outside Hyprland the frame's own rounding.
-pub fn cutout_corner_radius(
-    decoration_radius: f64,
-    rounding: f64,
-    own_radius: f64,
-    scale: f64,
-) -> f64 {
+// The radius of the cutout's corners, in logical pixels. decorationRadius: concentric with the windows' outer corners in
+// HyperWM, so that the frame is as far from a window at the corners as along the sides: rounding + gaps_out +
+// border_size (core/window_decoration.rs cutout_radius explains why the border adds to the gap's distance, and is
+// the one place the rule is stated; this screen's gaps count), -1
+// while unknown; ownRadius: the frame's own rounding (cornerRadiusMm). HyperWM's rounding is the one radius of the
+// shell (core/rounding.rs), so with the decoration known the corners are exactly concentric with the windows', also
+// where they are square (a rounding of 0), and the frame never covers a window's corner. Outside HyperWM the frame's
+// own rounding.
+pub fn cutout_corner_radius(decoration_radius: f64, own_radius: f64, scale: f64) -> f64 {
     if decoration_radius < 0.0 {
         return own_radius;
     }
-    let concentric = snap(decoration_radius, scale);
-    if rounding > 0.0 {
-        concentric
-    } else {
-        concentric.max(own_radius)
-    }
+    snap(decoration_radius, scale)
 }
 
 // The frame's bottom band, in logical pixels: the frame's own thickness there. A screen with no frame at all gives the
@@ -182,16 +196,12 @@ pub fn bottom_band(frame_thickness: f64, handle_shown: bool, navigation_bar: f64
     }
 }
 
-// Hyprland's workspace rule (Lua, for `hyprctl eval`) that gives every workspace on the phone-sized screen named
-// screenName one window at a time and no gaps (Modules/Frame/SmallScreenLayout.qml): the monocle layout, no gap
-// between the windows and the edges of their area or between windows (gaps_out, gaps_in), nor for floating windows
-// (float_gaps, which would otherwise fall back to the global general:gaps_out).
-pub fn phone_workspace_rule(screen_name: &str) -> String {
-    // JSON.stringify of a string.
-    let workspace = serde_json::to_string(&format!("m[{screen_name}]")).unwrap_or_default();
-    format!(
-        "hl.workspace_rule({{ workspace = {workspace}, layout = \"monocle\", gaps_in = 0, gaps_out = 0, float_gaps = 0 }})"
-    )
+// The built-in panel of a laptop, a tablet or a phone, by its connector's name (eDP, LVDS or DSI): the screen whose
+// backlight brightnessctl sets and where a built-in touchscreen lands.
+pub fn is_built_in_panel(output: &str) -> bool {
+    ["eDP", "LVDS", "DSI"]
+        .iter()
+        .any(|prefix| output.starts_with(prefix))
 }
 
 // The edge the dock takes: the right one on a landscape screen, the bottom one on a portrait one.
@@ -615,34 +625,22 @@ mod tests {
         assert_close(profile::bottom_band(9.0, false, 63.0), 9.0);
     }
 
-    // The corners follow rounded windows concentrically (no gap on a phone: rounding + border), and stay rounded where
-    // the windows are not: never less than the frame's own rounding then, nor outside Hyprland.
+    // The corners follow the windows' rounding concentrically (no gap on a phone: rounding + border), square windows
+    // included; outside HyperWM the frame has its own rounding.
     #[test]
-    fn cutout_corners_are_always_rounded() {
+    fn cutout_corners_follow_the_windows() {
         // rounding 10, border 2, gaps 10
-        assert_close(profile::cutout_corner_radius(22.0, 10.0, 14.0, 1.0), 22.0);
+        assert_close(profile::cutout_corner_radius(22.0, 14.0, 1.0), 22.0);
         // a phone: no gaps, concentric with the rounded windows
-        assert_close(profile::cutout_corner_radius(12.0, 10.0, 19.0, 1.0), 12.0);
-        // square windows, no gaps: the frame's own rounding
-        assert_close(profile::cutout_corner_radius(2.0, 0.0, 19.0, 1.0), 19.0);
-        // square windows with gaps: concentric is rounder
-        assert_close(profile::cutout_corner_radius(21.0, 0.0, 14.0, 1.0), 21.0);
-        // outside Hyprland
-        assert_close(profile::cutout_corner_radius(-1.0, -1.0, 19.0, 1.0), 19.0);
+        assert_close(profile::cutout_corner_radius(12.0, 19.0, 1.0), 12.0);
+        // square windows, no gaps: the border only
+        assert_close(profile::cutout_corner_radius(2.0, 19.0, 1.0), 2.0);
+        // square windows with gaps
+        assert_close(profile::cutout_corner_radius(21.0, 14.0, 1.0), 21.0);
+        // outside HyperWM
+        assert_close(profile::cutout_corner_radius(-1.0, 19.0, 1.0), 19.0);
         // on whole device pixels
-        assert_close(profile::cutout_corner_radius(12.3, 10.0, 19.0, 2.0), 12.5);
-    }
-
-    // One window at a time and no gaps on a phone-sized screen: one rule for every workspace on its monitor.
-    #[test]
-    fn phone_workspace_rule() {
-        let rule = profile::phone_workspace_rule("DSI-1");
-        assert!(rule.starts_with("hl.workspace_rule({"), "{rule}");
-        assert!(rule.contains(r#"workspace = "m[DSI-1]""#), "{rule}");
-        assert!(rule.contains(r#"layout = "monocle""#), "{rule}");
-        for gap in ["gaps_in = 0", "gaps_out = 0", "float_gaps = 0"] {
-            assert!(rule.contains(gap), "{gap}");
-        }
+        assert_close(profile::cutout_corner_radius(12.3, 19.0, 2.0), 12.5);
     }
 
     #[test]
@@ -1097,6 +1095,16 @@ mod tests {
     }
 
     #[test]
+    fn built_in_panels_by_connector_name() {
+        for name in ["eDP-1", "LVDS-1", "DSI-1"] {
+            assert!(profile::is_built_in_panel(name), "{name}");
+        }
+        for name in ["DP-3", "HDMI-A-1", "HEADLESS-1", ""] {
+            assert!(!profile::is_built_in_panel(name), "{name}");
+        }
+    }
+
+    #[test]
     fn touch_first() {
         assert!(!profile::touch_first(&DESK));
         assert!(profile::touch_first(&TABLET));
@@ -1139,6 +1147,59 @@ mod tests {
             p.dock_icon_size
                 > profile::profile(&measure(2560.0, 1600.0, 11.0, 2.0), &DESK).dock_icon_size,
             "bigger icons for fingers"
+        );
+    }
+
+    // The same space on both sides of the dock's icons: between them and the windows, and between them and the edge of
+    // the screen (the dock's margin and the frame's band).
+    #[test]
+    fn the_dock_icons_have_equal_space_on_both_sides() {
+        let (base, icon, band) = (56.0, 44.0, 20.0);
+        let thickness = profile::dock_strip_thickness(base, band);
+        assert_close(thickness, 76.0);
+        let bands = Bands {
+            top: 30.0,
+            left: band,
+            right: band,
+            bottom: band,
+        };
+        let offset = profile::dock_icon_offset(thickness, icon, band);
+        // Right edge (landscape): x runs across the strip.
+        let (width, height) = (1920.0, 1080.0);
+        let strip = profile::dock_strip(width, height, &bands, Edge::Right, thickness, None);
+        let area = profile::work_area(width, height, &bands, Edge::Right, thickness, None);
+        assert_close(area.x + area.width, strip.x);
+        let icon_x = strip.x + offset;
+        let to_windows = icon_x - (area.x + area.width);
+        let to_edge = width - (icon_x + icon);
+        assert_close(to_windows, to_edge);
+        assert_close(to_windows, (base - icon) / 2.0 + band);
+        // Bottom edge (portrait): y runs across the strip.
+        let (width, height) = (1080.0, 1920.0);
+        let strip = profile::dock_strip(width, height, &bands, Edge::Bottom, thickness, None);
+        let area = profile::work_area(width, height, &bands, Edge::Bottom, thickness, None);
+        assert_close(area.y + area.height, strip.y);
+        let icon_y = strip.y + offset;
+        assert_close(icon_y - (area.y + area.height), height - (icon_y + icon));
+        // No frame: the dock is what it was, its icons centred.
+        let plain = profile::dock_strip_thickness(base, 0.0);
+        assert_close(plain, base);
+        assert_close(
+            profile::dock_icon_offset(plain, icon, 0.0),
+            (base - icon) / 2.0,
+        );
+        // A negative band counts as none.
+        assert_close(profile::dock_strip_thickness(base, -3.0), base);
+        // With all apps open the lead is gone and the icons are centred in the strip.
+        assert_close(
+            profile::dock_icon_offset(thickness, icon, 0.0),
+            (thickness - icon) / 2.0,
+        );
+        // Midway the offset follows the lead.
+        let lead = band / 2.0;
+        assert_close(
+            profile::dock_icon_offset(thickness, icon, lead),
+            lead + (thickness - lead - icon) / 2.0,
         );
     }
 

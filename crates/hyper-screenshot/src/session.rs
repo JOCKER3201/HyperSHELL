@@ -1,5 +1,5 @@
 // hyper-shell, no QML counterpart: what every capture needs from HyperTK, opened once: the App, its screens, the
-// screenshot service, the output colour descriptions and Hyprland's IPC (DMS's Screenshoter connected to Wayland and
+// screenshot service, the output colour descriptions and HyperWM's IPC (DMS's Screenshoter connected to Wayland and
 // ran hyprctl instead).
 //
 // Owner: app-screenshot.
@@ -13,32 +13,28 @@ use hypertk::core::{Registration, Signal};
 use hypertk::image::Pixmap;
 use hypertk::screens::OutputTransform;
 use hypertk::{App, AppOptions, Screen, untracked};
-use hypertk_svc_hyprland::{ConnectionState, Hyprland};
-use hypertk_svc_wayland::{
-    Capture, CaptureSource, ImageDescription, OutputColors, ScreenshotOptions,
-};
+use hypertk_svc_hyperwm::{ConnectionState, Hyperwm};
+use hypertk_svc_wayland::{Capture, CaptureSource, ScreenshotOptions};
 
 use crate::config::Region;
 
-/// How long opening waits for Hyprland's first fetch.
-const HYPRLAND_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long a colour description may take.
-const DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long opening waits for HyperWM's first fetch.
+const HYPERWM_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// An output as the capture code sees it (DMS's `WaylandOutput` after `bounds()` and `effectiveScale()`).
 #[derive(Clone)]
 pub struct OutputInfo {
     /// The connector name (`DP-1`).
     pub name: String,
-    /// The logical rectangle in the global layout: Hyprland's monitor geometry
-    /// (`hyprland::monitor_geometry`), else `Screen::logical_geometry()`.
+    /// The logical rectangle in the global layout: HyperWM's monitor geometry
+    /// (`hyperwm::monitor_geometry`), else `Screen::logical_geometry()`.
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
-    /// Hyprland's scale, else `Screen::scale()`.
+    /// HyperWM's scale, else `Screen::scale()`.
     pub scale: f64,
-    /// `wl_output.transform` (0..=7) as Hyprland reports it.
+    /// `wl_output.transform` (0..=7) as HyperWM reports it.
     pub transform: i32,
     /// The HyperTK screen (its `wl_output` is the capture source).
     pub screen: Screen,
@@ -82,13 +78,13 @@ fn transform_value(transform: OutputTransform) -> i32 {
 }
 
 /// The signals only the App's loop takes, besides SIGTERM and SIGINT (which `EventLoop::new` blocks): SIGUSR1 and
-/// SIGUSR2, which the scroll phase's global Return/Escape binds send, and SIGHUP, which must not end the process while
-/// those binds exist (the interactive phase ends its run and removes them first; see [`HangupGuard`]).
+/// SIGUSR2, which finish and cancel the scroll phase, and SIGHUP, which must not end the process in the middle of the
+/// interactive phase (that phase ends its run and closes its windows first; see [`HangupGuard`]).
 const LOOP_SIGNALS: [Signal; 3] = [Signal::Usr1, Signal::Usr2, Signal::Hup];
 
 /// Blocks [`LOOP_SIGNALS`] in the main thread before the App starts its threads, which inherit the mask: only the
 /// loop's signalfd may take them (a thread that does not block them would die of their default action, the process
-/// with it, leaving the scroll phase's binds in Hyprland). A short-lived loop's `add_signal` does the blocking;
+/// with it, the interactive phase's clean-up skipped). A short-lived loop's `add_signal` does the blocking;
 /// removing the handler leaves the mask as it is.
 fn block_loop_signals() {
     match hypertk::core::EventLoop::new() {
@@ -109,7 +105,7 @@ thread_local! {
 }
 
 /// While it lives, SIGHUP belongs to the interactive phase (its own handler ends the run through the clean-up, the
-/// scroll phase's binds removed); otherwise SIGHUP quits the App's loop as its default action would end the process
+/// windows closed); otherwise SIGHUP quits the App's loop as its default action would end the process
 /// (exit code 129, as the loop treats SIGTERM without a handler: 143).
 pub struct HangupGuard(());
 
@@ -141,17 +137,15 @@ fn handle_hangup(event_loop: &hypertk::core::EventLoop) -> std::io::Result<Regis
 pub struct Session {
     pub app: App,
     pub capture: Capture,
-    /// `None` without `wp_color_manager_v1`.
-    pub colors: Option<OutputColors>,
-    /// `None` outside Hyprland (no instance signature or no socket).
-    pub hyprland: Option<Hyprland>,
+    /// `None` outside HyperWM (no instance signature or no socket).
+    pub hyperwm: Option<Hyperwm>,
     /// SIGHUP's handler outside the interactive phase.
     _hangup: Option<Registration>,
 }
 
 impl Session {
-    /// Creates the App (app id `hyper-screenshot`, accessibility off), the capture service, the colour descriptions
-    /// and the Hyprland connection, and waits until the screens and Hyprland's monitors are known.
+    /// Creates the App (app id `hyper-screenshot`, accessibility off), the capture service and the HyperWM
+    /// connection, and waits until the screens and HyperWM's monitors are known.
     pub fn open() -> Result<Session, String> {
         block_loop_signals();
         let app = App::new(AppOptions {
@@ -168,13 +162,6 @@ impl Session {
         let globals = app.globals();
         let capture = Capture::new(&conn, &globals, app.renderer(), &app.vulkan())
             .map_err(|error| error.to_string())?;
-        let colors = match OutputColors::new(&conn, &globals) {
-            Ok(colors) => Some(colors),
-            Err(error) => {
-                log::debug!("no colour management: {error}");
-                None
-            }
-        };
         let hangup = match handle_hangup(&app.event_loop()) {
             Ok(registration) => Some(registration),
             Err(error) => {
@@ -185,22 +172,21 @@ impl Session {
         let mut session = Session {
             app,
             capture,
-            colors,
-            hyprland: None,
+            hyperwm: None,
             _hangup: hangup,
         };
-        match Hyprland::connect(&session.app.event_loop()) {
-            Ok(hyprland) => {
-                let connected = session.run_until(HYPRLAND_TIMEOUT, || {
-                    hyprland.state() == ConnectionState::Connected
+        match Hyperwm::connect(&session.app.event_loop()) {
+            Ok(hyperwm) => {
+                let connected = session.run_until(HYPERWM_TIMEOUT, || {
+                    hyperwm.state() == ConnectionState::Connected
                 });
                 if connected {
-                    session.hyprland = Some(hyprland);
+                    session.hyperwm = Some(hyperwm);
                 } else {
-                    log::debug!("Hyprland did not answer; outputs from Wayland alone");
+                    log::debug!("HyperWM did not answer; outputs from Wayland alone");
                 }
             }
-            Err(error) => log::debug!("not on Hyprland: {error}"),
+            Err(error) => log::debug!("not on HyperWM: {error}"),
         }
         if let Err(error) = session.app.connection().roundtrip() {
             return Err(format!("roundtrip: {error}"));
@@ -236,16 +222,24 @@ impl Session {
     /// The outputs, in the order of `Screens::list()`.
     pub fn outputs(&self) -> Vec<OutputInfo> {
         let monitors = self
-            .hyprland
+            .hyperwm
             .as_ref()
-            .map(Hyprland::monitors)
+            .map(Hyperwm::monitors)
             .unwrap_or_default();
         untracked(|| self.app.screens().list())
             .into_iter()
+            // A kiosk output is not part of the desktop (HyperWM marks it `kiosk` in `j/monitors` and leaves it out
+            // of capture), so it is neither a capture target nor part of the `all` canvas.
+            .filter(|screen| {
+                let name = screen.name();
+                !monitors
+                    .iter()
+                    .any(|monitor| monitor.kiosk && monitor.name == name)
+            })
             .map(|screen| {
                 let name = screen.name();
                 let monitor = monitors.iter().find(|monitor| monitor.name == name);
-                let (x, y, width, height) = crate::hyprland::monitor_geometry(&monitors, &name)
+                let (x, y, width, height) = crate::hyperwm::monitor_geometry(&monitors, &name)
                     .unwrap_or_else(|| {
                         let rect = screen.logical_geometry();
                         (
@@ -272,18 +266,6 @@ impl Session {
                 }
             })
             .collect()
-    }
-
-    /// The output's current colour description, `None` when unknown.
-    pub fn description(&self, output: &OutputInfo) -> Option<ImageDescription> {
-        let colors = self.colors.as_ref()?;
-        let proxy = output.screen.wl_output()?.proxy()?;
-        let watch = colors
-            .watch(&proxy)
-            .inspect_err(|error| log::debug!("colour description of {}: {error}", output.name))
-            .ok()?;
-        self.run_until(DESCRIPTION_TIMEOUT, || watch.description().is_some());
-        watch.description()
     }
 
     /// One frame of the whole output (`region` `None`) or of an output-local logical rectangle, upright RGBA8
@@ -331,7 +313,7 @@ mod tests {
     }
 
     /// SIGHUP, SIGUSR1 and SIGUSR2 are blocked before the App's threads start: a thread that inherits an unblocked
-    /// SIGHUP would let it end the process with the scroll phase's binds still in Hyprland.
+    /// SIGHUP would let it end the process in the middle of the interactive phase, its clean-up skipped.
     #[test]
     fn the_loops_signals_are_blocked_for_every_later_thread() {
         let blocked = std::thread::spawn(|| {

@@ -7,8 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# The shell's settings catalogue (hyper-shell.lua and the state file): its types only.
+hypertk-luaconf = { workspace = true, default-features = false }
 serde.workspace = true
 # preserve_order: JSON objects keep their insertion order, as a JS object does (the models rely on it)
 serde_json = { workspace = true, features = ["preserve_order"] }
 # the local time of a recording's file name (`localtime_r`)
 libc.workspace = true
+
+[dev-dependencies]
+# The catalogue's tests evaluate the packaged defaults.
+hypertk-luaconf.workspace = true

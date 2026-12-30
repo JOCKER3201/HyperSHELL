@@ -89,8 +89,10 @@ impl ToggleSwitch {
         item.add_child(&track);
         track.anchors().fill(Some(&item));
         {
-            let height = track.height.clone();
-            track.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (track.height.clone(), profile.clone());
+            track
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let (theme, checked) = (theme.clone(), checked.clone());
@@ -175,8 +177,9 @@ impl ToggleSwitch {
             margins.bind(move || -profile.dp(3.0) as f32);
         }
         {
-            let height = ring.height.clone();
-            ring.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (ring.height.clone(), profile.clone());
+            ring.radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         ring.color.set(Color::TRANSPARENT);
         {

@@ -1,399 +1,412 @@
-// hyper-shell, no QML counterpart: the tests of ScreenEffects: the shader text (`screen_shader::source` for the sRGB
-// outputs of a `j/monitors` reply), the requests through a headless `HyprlandState` (`getoption`, then `eval` with
-// `lua_set_shader`), the `previous` file and the older files, nothing applied at the start without effects, a
-// configuration reload, and the stand-in path with a fixture hyprctl.
+// hyper-shell, no QML counterpart: the tests of ScreenEffects: one colour matrix per output on a recording host of the
+// embed contract, what the matrix cannot draw named in `limits`, and not offered without a compositor or without an
+// output in sRGB mode that takes a matrix.
 //
-// Expected values: hyper-shell-logic's screenShader.js port (normalize, srgbOutputs, source, hash, luaSetShader), the
-// monitors' JSON as Hyprland 0.57.2 prints `j/monitors` (src/debug/HyprCtl.cpp: `id`, `name`, `disabled`,
-// `colorManagementPreset`), and the QML's apply script; never the code under test.
-
-use std::path::Path;
+// Expected values: hyper-shell-logic's screenShader.js port (normalize, linear_matrix); never the code under test.
 
 use hyper_shell_logic::core::screen_shader::{self as shader, SrgbOutputs};
-use hypertk_svc_hyprland::Event;
-use serde_json::json;
 
 use super::*;
-use crate::core::night_light::testing::{
-    event_loop, fixture_program, headless_in, program_log, run_until,
-};
+use crate::core::night_light::testing::headless_in;
+use crate::dialogs::dialogs::test_support::{capture_logs, captured_logs};
 
-/// `j/monitors` of three monitors: DP-1 in sRGB mode, DP-2 in HDR (`hdr`), HDMI-A-1 without the field (a Hyprland
-/// before colour management: sRGB).
-fn monitors_reply() -> String {
-    json!([
-        { "id": 0, "name": "DP-1", "disabled": false, "colorManagementPreset": "srgb" },
-        { "id": 1, "name": "DP-2", "disabled": false, "colorManagementPreset": "hdr" },
-        { "id": 2, "name": "HDMI-A-1", "disabled": false }
-    ])
-    .to_string()
-}
-
-fn setup(name: &str) -> (Shell, std::path::PathBuf, Rc<ScreenEffects>) {
-    let (shell, dir) = headless_in(name, |hooks, _| hooks.in_hyprland = true);
-    shell.services.hyprland.connected.set(true);
+#[test]
+fn not_offered_without_a_compositor_or_an_srgb_output_that_takes_a_matrix() {
+    // Headless: no compositor, nothing read, nothing wanted.
+    let (shell, _dir) = headless_in("effects-headless", |_, _| {});
     let effects = ScreenEffects::new(&shell);
-    (shell, dir, effects)
-}
+    assert_eq!(effects.outputs.get(), None);
+    assert!(!effects.available.get());
+    effects.set_invert(true);
+    assert_eq!(effects.wanted.get(), "");
+    assert_eq!(effects.applied.get(), None);
+    assert!(shell.services.hyperwm.take_requests().is_empty());
 
-/// The requests held, but HyprlandDecoration's (its `j/getoption` of the decoration's options, answered with a
-/// failure).
-fn requests(shell: &Shell) -> Vec<crate::services::hyprland::PendingRequest> {
-    let (decoration, ours): (Vec<_>, Vec<_>) = shell
-        .services
-        .hyprland
-        .take_requests()
-        .into_iter()
-        .partition(|request| request.command.starts_with("j/getoption "));
-    for request in decoration {
-        request.answer(Err(std::io::Error::other("not in this test")));
-    }
-    ours
-}
-
-/// Takes the one request held and answers it.
-fn answer(shell: &Shell, command: &str, reply: std::io::Result<String>) {
-    let mut requests = requests(shell);
-    assert_eq!(requests.len(), 1, "one request: {requests:?}");
-    let request = requests.remove(0);
-    assert_eq!(request.command, command);
-    request.answer(reply);
-}
-
-fn frag_files(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.ends_with(".frag"))
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    names
+    // Only an HDR output: not offered, nothing sent.
+    use crate::idle::recording_host::RecordingHost;
+    use hypertk::embedded::contract::color::ColorDescription;
+    let (shell, _dir) = headless_in("effects-hdr", |_, _| {});
+    let host = RecordingHost::with_outputs(&[(0, "DP-1", 0, true)]);
+    host.set_color(0, ColorDescription::bt2020_pq());
+    let effects = ScreenEffects::with_compositor(&shell, Some(host.compositor()));
+    assert!(!effects.available.get());
+    effects.set_extra_dim(true);
+    assert_eq!(effects.wanted.get(), "");
+    assert!(host.calls().is_empty());
 }
 
 #[test]
-fn effects_are_written_set_and_cleared_through_the_ipc() {
-    let (shell, dir, effects) = setup("effects-native");
-    let shaders = dir.join("runtime/hyper-shell");
-    // The monitors are read at the start.
-    assert!(effects.in_hyprland.get());
-    assert_eq!(effects.outputs.get(), None);
-    assert!(!effects.available.get());
-    answer(&shell, "j/monitors", Ok(monitors_reply()));
-    let outputs = shader::srgb_outputs(&serde_json::Value::String(monitors_reply()));
-    assert_eq!(
-        outputs,
-        SrgbOutputs {
-            ids: vec![0.0, 2.0],
-            all: false
-        }
-    );
-    assert_eq!(effects.outputs.get(), Some(outputs.clone()));
-    assert!(effects.available.get());
-    // Nothing on: the shader set elsewhere is left alone (nothing asked, nothing written).
-    assert_eq!(effects.wanted.get(), "");
-    assert_eq!(effects.applied.get(), Some(String::new()));
-    assert!(requests(&shell).is_empty());
-    assert!(!shaders.exists());
-
-    // Color inversion on: the shader for DP-1 and HDMI-A-1 only.
-    effects.set_invert(true);
-    assert!(effects.invert.get());
-    assert!(shell.settings.invert_colors.get());
-    let inverted = shader::source(Some(&json!({"invert": true})), Some(&[0.0, 2.0]));
-    assert_eq!(effects.wanted.get(), inverted);
-    let path = shaders.join(format!("screen-{}.frag", shader::hash(&inverted)));
-    // The user's own shader is read first and kept.
-    answer(
-        &shell,
-        "getoption decoration:screen_shader",
-        Ok("str: /usr/share/hypr/shaders/own.frag\nset: true".to_owned()),
-    );
-    assert_eq!(
-        std::fs::read_to_string(shaders.join("previous")).unwrap(),
-        "/usr/share/hypr/shaders/own.frag"
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), inverted);
-    answer(
-        &shell,
-        &format!(
-            "eval {}",
-            shader::lua_set_shader(&path.display().to_string())
-        ),
-        Ok("ok".to_owned()),
-    );
-    assert_eq!(effects.applied.get(), Some(inverted.clone()));
-
-    // Extra dim too: a new file, the older one dropped, the previous shader not asked again.
+fn the_settings_are_kept_and_a_correction_name_is_normalised() {
+    let (shell, _host, effects) = embedded_setup("fx-settings");
     effects.set_extra_dim(true);
-    let both = shader::source(
-        Some(&json!({"invert": true, "extraDim": true})),
-        Some(&[0.0, 2.0]),
-    );
-    assert_eq!(effects.wanted.get(), both);
-    let both_path = shaders.join(format!("screen-{}.frag", shader::hash(&both)));
-    answer(
-        &shell,
-        &format!(
-            "eval {}",
-            shader::lua_set_shader(&both_path.display().to_string())
-        ),
-        Ok("ok".to_owned()),
-    );
-    assert_eq!(
-        frag_files(&shaders),
-        vec![format!("screen-{}.frag", shader::hash(&both))]
-    );
-
-    // Correction: a mode is remembered; "none" keeps the memory.
     effects.set_correction("protanomaly");
     assert_eq!(effects.correction.get(), "protanomaly");
     assert_eq!(shell.settings.last_color_correction.get(), "protanomaly");
-    let corrected = shader::source(
-        Some(&json!({"invert": true, "extraDim": true, "correction": "protanomaly"})),
-        Some(&[0.0, 2.0]),
-    );
-    let corrected_path = shaders.join(format!("screen-{}.frag", shader::hash(&corrected)));
-    answer(
-        &shell,
-        &format!(
-            "eval {}",
-            shader::lua_set_shader(&corrected_path.display().to_string())
-        ),
-        Ok("ok".to_owned()),
-    );
+    // Correction: "none" keeps the memory; a name that is no mode is read as none (normalize).
     effects.set_correction("none");
-    assert_eq!(effects.correction.get(), "none");
     assert_eq!(effects.effects.get().last_correction.name(), "protanomaly");
-    answer(
-        &shell,
-        &format!(
-            "eval {}",
-            shader::lua_set_shader(&both_path.display().to_string())
-        ),
-        Ok("ok".to_owned()),
-    );
-    // A name that is no mode is read as none, with the default mode to turn back on (normalize).
     effects.set_correction("sepia");
     assert_eq!(effects.correction.get(), "none");
     assert_eq!(
         effects.effects.get().last_correction,
         shader::DEFAULT_CORRECTION
     );
-    assert!(requests(&shell).is_empty());
-
-    // Everything off: the user's shader set back, `previous` removed, the files dropped.
-    effects.update(&|value| {
-        value.invert = false;
-        value.extra_dim = false;
-    });
-    assert_eq!(effects.wanted.get(), "");
-    answer(
-        &shell,
-        &format!(
-            "eval {}",
-            shader::lua_set_shader("/usr/share/hypr/shaders/own.frag")
-        ),
-        Ok("ok".to_owned()),
-    );
-    assert!(!shaders.join("previous").exists());
-    assert!(frag_files(&shaders).is_empty());
-    assert_eq!(effects.applied.get(), Some(String::new()));
-}
-
-#[test]
-fn a_shader_of_its_own_or_none_clears_to_nothing_and_failures_still_count_as_applied() {
-    let (shell, dir, effects) = setup("effects-previous");
-    let shaders = dir.join("runtime/hyper-shell");
-    // Every monitor in sRGB mode: the shader needs no test.
-    answer(
-        &shell,
-        "j/monitors",
-        Ok(json!([{ "id": 3, "name": "eDP-1", "colorManagementPreset": "srgb" }]).to_string()),
-    );
-    effects.set_correction("grayscale");
-    let gray = shader::source(Some(&json!({"correction": "grayscale"})), None);
-    assert_eq!(effects.wanted.get(), gray);
-    assert!(!gray.contains("wl_output"));
-    // A shader of an earlier run of the shell is not the user's: nothing to set back later.
-    answer(
-        &shell,
-        "getoption decoration:screen_shader",
-        Ok(format!(
-            "str: {}/screen-0123abcd.frag\nset: true",
-            shaders.display()
-        )),
-    );
-    assert_eq!(
-        std::fs::read_to_string(shaders.join("previous")).unwrap(),
-        ""
-    );
-    let path = shaders.join(format!("screen-{}.frag", shader::hash(&gray)));
-    // Hyprland refuses: logged, and counted as applied (the QML sets `applied` whatever the exit).
-    answer(
-        &shell,
-        &format!(
-            "eval {}",
-            shader::lua_set_shader(&path.display().to_string())
-        ),
-        Ok("error: the screen shader failed to compile".to_owned()),
-    );
-    assert_eq!(effects.applied.get(), Some(gray));
-    // Off: cleared to "" (Hyprland's own shader is none).
-    effects.set_correction("none");
-    answer(
-        &shell,
-        &format!("eval {}", shader::lua_set_shader("")),
-        Err(std::io::Error::other("gone")),
-    );
-    assert_eq!(effects.applied.get(), Some(String::new()));
-}
-
-#[test]
-fn not_offered_without_an_srgb_monitor_or_outside_hyprland() {
-    let (shell, _dir, effects) = setup("effects-hdr");
-    answer(
-        &shell,
-        "j/monitors",
-        Ok(json!([{ "id": 0, "name": "DP-1", "colorManagementPreset": "hdr" }]).to_string()),
-    );
-    assert!(!effects.available.get());
     effects.set_invert(true);
-    // Not offered: nothing wanted, nothing asked.
-    assert_eq!(effects.wanted.get(), "");
-    assert!(requests(&shell).is_empty());
-
-    // Without HYPRLAND_INSTANCE_SIGNATURE: not in Hyprland, the monitors not read.
-    let (other, _dir) = headless_in("effects-outside", |_, _| {});
-    other.services.hyprland.connected.set(true);
-    let outside = ScreenEffects::new(&other);
-    assert!(!outside.in_hyprland.get());
-    assert!(requests(&other).is_empty());
+    assert!(effects.invert.get());
+    assert!(shell.settings.invert_colors.get());
 }
 
 #[test]
-fn a_configuration_reload_sets_the_effects_again_and_monitors_are_read_again() {
-    let (shell, dir, effects) = setup("effects-reload");
-    let shaders = dir.join("runtime/hyper-shell");
-    answer(&shell, "j/monitors", Ok(monitors_reply()));
-    effects.set_invert(true);
-    answer(
-        &shell,
-        "getoption decoration:screen_shader",
-        Ok("str: [[EMPTY]]\nset: false".to_owned()),
-    );
-    let wanted = effects.wanted.get();
-    let path = shaders.join(format!("screen-{}.frag", shader::hash(&wanted)));
-    let eval = format!(
-        "eval {}",
-        shader::lua_set_shader(&path.display().to_string())
-    );
-    answer(&shell, &eval, Ok("ok".to_owned()));
+fn saved_effects_are_drawn_at_the_start_and_the_left_out_ones_logged_once() {
+    use crate::idle::recording_host::{Call, RecordingHost};
+
+    let captured = capture_logs();
+    let (shell, _dir) = headless_in("fx-start", |_, _| {});
+    shell.settings.extra_dim.set(true);
+    shell.settings.invert_colors.set(true);
+    let host = RecordingHost::with_outputs(&[(0, "DP-1", 0, true)]);
+    let effects = ScreenEffects::with_compositor(&shell, Some(host.compositor()));
     assert_eq!(
-        std::fs::read_to_string(shaders.join("previous")).unwrap(),
-        ""
+        host.calls(),
+        vec![Call::SetCtm(
+            OutputId(0),
+            Some(Ctm([0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5]))
+        )]
     );
-
-    // A monitor came: read again (and nothing set while the effects are the same).
-    shell
-        .services
-        .hyprland
-        .raw_event
-        .emit(Event::parse("monitoraddedv2>>3,DP-3,a monitor").expect("an event"));
-    answer(&shell, "j/monitors", Ok(monitors_reply()));
-    assert!(requests(&shell).is_empty());
-
-    // The configuration reloaded: Hyprland's own shader is back, so the effects are set again.
-    shell
-        .services
-        .hyprland
-        .raw_event
-        .emit(Event::parse("configreloaded>>").expect("an event"));
-    assert_eq!(effects.applied.get(), None);
-    // The QML reads the monitors and applies at once, both under way together.
-    let pending = requests(&shell);
-    let commands: Vec<&str> = pending
-        .iter()
-        .map(|request| request.command.as_str())
-        .collect();
-    assert_eq!(commands, ["j/monitors", eval.as_str()]);
-    for request in pending {
-        let reply = if request.command == "j/monitors" {
-            monitors_reply()
-        } else {
-            "ok".to_owned()
-        };
-        request.answer(Ok(reply));
+    assert_eq!(effects.limits.get(), ["invert"]);
+    effects.update(&|value| value.extra_dim_intensity = 0.25);
+    if captured {
+        let lines: Vec<String> = captured_logs()
+            .into_iter()
+            .filter(|line| line.contains(NO_MATRIX))
+            .collect();
+        assert_eq!(lines.len(), 1, "logged once: {lines:?}");
+        assert!(lines[0].contains("invert"), "{lines:?}");
+        assert!(lines[0].contains("Host::set_ctm"), "{lines:?}");
+    } else {
+        println!("skipped: another logger is installed, the log lines are not seen");
     }
-    assert_eq!(effects.applied.get(), Some(wanted));
-    assert!(requests(&shell).is_empty());
+}
+
+fn dim(intensity: f64) -> Effects {
+    Effects {
+        invert: false,
+        correction: Correction::None,
+        last_correction: shader::DEFAULT_CORRECTION,
+        extra_dim: true,
+        extra_dim_intensity: intensity,
+    }
+}
+
+fn plain() -> Effects {
+    Effects {
+        extra_dim: false,
+        ..dim(0.5)
+    }
+}
+
+fn near(left: &[f64; 9], right: &[f64; 9]) -> bool {
+    left.iter().zip(right).all(|(a, b)| (a - b).abs() < 1e-9)
 }
 
 #[test]
-fn the_stand_in_runs_the_qml_apply_script() {
-    let event_loop = event_loop();
-    let (shell, dir) = headless_in("effects-stand-in", |hooks, dir| {
-        hooks.in_hyprland = true;
-        let program = fixture_program(
-            dir,
-            "hyprctl",
-            &format!(
-                r#"case "$1" in
-  monitors) printf '%s' '{}' ;;
-  getoption) printf 'str: [[EMPTY]]\nset: false\n' ;;
-  eval) echo ok ;;
-esac"#,
-                monitors_reply()
-            ),
+fn the_plan_is_the_shaders_linear_stage_as_one_matrix() {
+    // Nothing on: the identity, nothing left out.
+    let plan = ctm_plan(&plain());
+    assert!(plan.is_identity());
+    assert!(plan.dropped.is_empty());
+    // Extra dim scales every channel by 1 - intensity.
+    let plan = ctm_plan(&dim(0.25));
+    assert!(near(
+        &plan.matrix,
+        &[0.75, 0.0, 0.0, 0.0, 0.75, 0.0, 0.0, 0.0, 0.75]
+    ));
+    assert!(plan.dropped.is_empty());
+    // Grayscale is Rec. 709's luminance in every row: no negative component, so the host takes it; with dim, scaled.
+    let mut gray = plain();
+    gray.correction = Correction::Grayscale;
+    let plan = ctm_plan(&gray);
+    assert!(near(&plan.matrix, &shader::GRAYSCALE));
+    assert!(plan.dropped.is_empty());
+    gray.extra_dim = true;
+    gray.extra_dim_intensity = 0.5;
+    let plan = ctm_plan(&gray);
+    let half: [f64; 9] = shader::GRAYSCALE.map(|value| value * 0.5);
+    assert!(near(&plan.matrix, &half));
+    // Inversion needs an offset: left out, whatever else is on.
+    let mut inverted = dim(0.5);
+    inverted.invert = true;
+    let plan = ctm_plan(&inverted);
+    assert_eq!(plan.dropped, ["invert"]);
+    assert!(near(
+        &plan.matrix,
+        &[0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5]
+    ));
+}
+
+#[test]
+fn a_correction_with_a_negative_component_is_left_out_and_never_sent_negative() {
+    for correction in [
+        Correction::Deuteranomaly,
+        Correction::Protanomaly,
+        Correction::Tritanomaly,
+    ] {
+        let mut effects = dim(0.5);
+        effects.correction = correction;
+        // The correction matrix itself has a negative component, so the plan cannot send it.
+        let scaled = shader::correction_matrix(correction).map(|value| value * 0.5);
+        assert!(
+            scaled.iter().any(|value| *value < 0.0),
+            "{correction:?}: {scaled:?}"
         );
-        hooks.hyprctl = Some(program.display().to_string());
-    });
-    let shaders = dir.join("runtime/hyper-shell");
-    let effects = ScreenEffects::new(&shell);
-    // `command -v` found the stand-in, and HYPRLAND_INSTANCE_SIGNATURE is set.
-    assert!(effects.in_hyprland.get());
-    run_until(&event_loop, "the monitors", || {
-        effects.outputs.get().is_some()
-    });
+        let plan = ctm_plan(&effects);
+        // Whatever goes to the host has no negative component.
+        assert!(
+            plan.matrix
+                .iter()
+                .all(|value| value.is_finite() && *value >= 0.0),
+            "{correction:?}: {:?}",
+            plan.matrix
+        );
+        // The correction is named as left out and extra dim alone remains.
+        assert_eq!(plan.dropped, ["correction"], "{correction:?}");
+        assert!(near(
+            &plan.matrix,
+            &[0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5]
+        ));
+    }
+}
+
+/// A headless context with the effects on a recording host: DP-1 in sRGB mode with a CTM, DP-2 in HDR with one, and
+/// DP-3 in sRGB mode without.
+fn embedded_setup(
+    name: &str,
+) -> (
+    Shell,
+    Rc<crate::idle::recording_host::RecordingHost>,
+    Rc<ScreenEffects>,
+) {
+    use crate::idle::recording_host::RecordingHost;
+    use hypertk::embedded::contract::color::ColorDescription;
+
+    let (shell, _dir) = headless_in(name, |_, _| {});
+    let host = RecordingHost::with_outputs(&[
+        (0, "DP-1", 0, true),
+        (1, "DP-2", 0, true),
+        (2, "DP-3", 0, false),
+    ]);
+    host.set_color(1, ColorDescription::bt2020_pq());
+    let effects = ScreenEffects::with_compositor(&shell, Some(host.compositor()));
+    (shell, host, effects)
+}
+
+fn ctm_calls(host: &crate::idle::recording_host::RecordingHost) -> Vec<(i64, Option<[f64; 9]>)> {
+    use crate::idle::recording_host::Call;
+
+    host.calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::SetCtm(output, ctm) => Some((output.0, ctm.map(|ctm| ctm.0))),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn embedded_the_matrix_goes_to_the_srgb_outputs_that_take_one() {
+    let (shell, host, effects) = embedded_setup("fx-embedded");
+    // Offered: one output in sRGB mode takes a matrix; the monitors are not asked of HyperWM's IPC.
     assert!(effects.available.get());
-    assert_eq!(effects.applied.get(), Some(String::new()));
+    assert!(shell.services.hyperwm.take_requests().is_empty());
+    assert_eq!(
+        effects.outputs.get(),
+        Some(SrgbOutputs {
+            ids: vec![0.0],
+            all: false
+        })
+    );
+    // Nothing on at the start: nothing sent, whatever else sets CTMs is left alone.
+    assert!(host.calls().is_empty());
+    assert_eq!(effects.sent(OutputId(0)), None);
+
     effects.set_extra_dim(true);
-    let wanted = shader::source(Some(&json!({"extraDim": true})), Some(&[0.0, 2.0]));
-    assert_eq!(effects.wanted.get(), wanted);
-    run_until(&event_loop, "applied", || {
-        effects.applied.get() == Some(wanted.clone())
-    });
-    let path = shaders.join(format!("screen-{}.frag", shader::hash(&wanted)));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), wanted);
     assert_eq!(
-        std::fs::read_to_string(shaders.join("previous")).unwrap(),
-        ""
+        ctm_calls(&host),
+        vec![(0, Some([0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5]))]
     );
-    // hyprctl's own command lines.
-    let log = program_log(&dir, "hyprctl");
-    assert_eq!(log[0], "monitors -j");
-    assert_eq!(log[1], "getoption decoration:screen_shader");
+    // The HDR output and the one without a CTM are untouched.
+    assert_eq!(effects.sent(OutputId(1)), None);
+    assert!(effects.limits.get().is_empty());
+
+    // A new intensity is one more matrix; the same one again is not sent again.
+    host.clear_calls();
+    effects.update(&|effects| effects.extra_dim_intensity = 0.75);
     assert_eq!(
-        log[2],
-        format!(
-            "eval {}",
-            shader::lua_set_shader(&path.display().to_string())
-        )
+        ctm_calls(&host),
+        vec![(0, Some([0.25, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.25]))]
     );
-    // Off: cleared to the (empty) previous shader.
+    host.clear_calls();
+    effects.apply();
+    assert!(host.calls().is_empty());
+
+    // Off: the identity matrix goes back (`None`: the host's default).
     effects.set_extra_dim(false);
-    run_until(&event_loop, "cleared", || {
-        effects.applied.get() == Some(String::new())
-    });
-    run_until(&event_loop, "the clearing logged", || {
-        program_log(&dir, "hyprctl").len() == 4
-    });
+    assert_eq!(ctm_calls(&host), vec![(0, None)]);
+    assert_eq!(effects.sent(OutputId(0)), Some(None));
+}
+
+#[test]
+fn embedded_inversion_is_reported_and_not_faked() {
+    let (_shell, host, effects) = embedded_setup("fx-embedded-invert");
+    effects.set_invert(true);
+    assert_eq!(effects.limits.get(), ["invert"]);
+    // The matrix is the identity: nothing to send, and nothing pretends to invert.
+    assert!(ctm_calls(&host).is_empty());
+    effects.set_extra_dim(true);
     assert_eq!(
-        program_log(&dir, "hyprctl")[3],
-        format!("eval {}", shader::lua_set_shader(""))
+        ctm_calls(&host),
+        vec![(0, Some([0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5]))]
     );
-    assert!(!path.exists());
+    assert_eq!(effects.limits.get(), ["invert"]);
+}
+
+#[test]
+fn embedded_a_host_without_ctm_makes_the_effects_unavailable() {
+    let (_shell, host, effects) = embedded_setup("fx-embedded-unsupported");
+    host.make_unsupported("set_ctm");
+    assert!(effects.available.get());
+    effects.set_extra_dim(true);
+    assert!(!effects.available.get());
+    assert!(host.calls().is_empty());
+    // No retry loop: a later change asks nothing more.
+    effects.update(&|effects| effects.extra_dim_intensity = 0.25);
+    assert!(host.calls().is_empty());
+}
+
+#[test]
+fn embedded_outputs_that_come_later_are_followed() {
+    use crate::idle::recording_host::RecordingHost;
+    use hypertk::embedded::contract::Event;
+
+    let (_shell, host, effects) = embedded_setup("fx-embedded-outputs");
+    effects.set_extra_dim(true);
+    host.clear_calls();
+    let embedded = effects.embedded.as_ref().expect("the embedded backend");
+    // A second sRGB output with a CTM appears while the effects are on: it gets the matrix too.
+    let info = RecordingHost::output_info(5, "DP-5", 0, true);
+    host.set_outputs(&[
+        (0, "DP-1", 0, true),
+        (1, "DP-2", 0, true),
+        (2, "DP-3", 0, false),
+        (5, "DP-5", 0, true),
+    ]);
+    embedded.compositor.handle_event(&Event::OutputAdded(info));
+    assert_eq!(
+        effects.outputs.get().map(|outputs| outputs.ids),
+        Some(vec![0.0, 5.0])
+    );
+    assert!(
+        ctm_calls(&host).contains(&(5, Some([0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5]))),
+        "{:?}",
+        ctm_calls(&host)
+    );
+}
+
+#[test]
+fn embedded_a_matrix_the_host_refuses_is_not_asked_again_until_it_changes() {
+    use hypertk::embedded::contract::HostError;
+
+    let (_shell, host, effects) = embedded_setup("fx-embedded-refused");
+    host.fail_ctm(HostError::InvalidArgument(
+        "a matrix component was invalid".into(),
+    ));
+    effects.set_extra_dim(true);
+    // The effects stay available (only `NotSupported` takes them away); the refused matrix is not sent in a loop.
+    assert!(effects.available.get());
+    assert!(host.calls().is_empty());
+    effects.apply();
+    assert!(host.calls().is_empty());
+    assert_eq!(
+        effects.sent(OutputId(0)),
+        Some(Some([0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5]))
+    );
+}
+
+#[test]
+fn embedded_the_compositors_own_srgb_description_counts_as_srgb_mode() {
+    use crate::idle::recording_host::RecordingHost;
+    use hypertk::embedded::contract::color::{Chromaticities, ColorDescription, Primaries};
+
+    let (shell, _dir) = headless_in("fx-embedded-custom-srgb", |_, _| {});
+    let host = RecordingHost::with_outputs(&[
+        (0, "DP-1", 0, true),
+        (1, "DP-2", 0, true),
+        (2, "DP-3", 0, true),
+        (3, "DP-4", 0, true),
+    ]);
+    // DP-1: what the compositor reports for its sRGB mode: the chromaticities, and the gamma 2.2 transfer.
+    let mut gamma = ColorDescription::srgb();
+    gamma.primaries = Primaries::Custom(Chromaticities {
+        red: (0.6400, 0.3300),
+        green: (0.3000, 0.6000),
+        blue: (0.1500, 0.0600),
+        white: (0.3127, 0.3290),
+    });
+    gamma.transfer = TransferFunction::Gamma22;
+    host.set_color(0, gamma);
+    // DP-2: other chromaticities (Display P3's) are not sRGB.
+    let mut wide = gamma;
+    wide.primaries = Primaries::Custom(Chromaticities {
+        red: (0.680, 0.320),
+        green: (0.265, 0.690),
+        blue: (0.150, 0.060),
+        white: (0.3127, 0.3290),
+    });
+    host.set_color(1, wide);
+    // DP-3: sRGB primaries with the PQ curve is HDR.
+    let mut hdr = ColorDescription::srgb();
+    hdr.transfer = TransferFunction::St2084Pq;
+    host.set_color(2, hdr);
+    // DP-4 stays the named sRGB.
+    let effects = ScreenEffects::with_compositor(&shell, Some(host.compositor()));
+    assert!(effects.available.get());
+    assert_eq!(
+        effects.outputs.get(),
+        Some(SrgbOutputs {
+            ids: vec![0.0, 3.0],
+            all: false
+        })
+    );
+    effects.set_extra_dim(true);
+    let sent: Vec<i64> = ctm_calls(&host).iter().map(|(id, _)| *id).collect();
+    assert_eq!(sent, [0, 3]);
+}
+
+#[test]
+fn embedded_an_output_added_while_every_output_is_srgb_gets_the_matrix() {
+    use crate::idle::recording_host::RecordingHost;
+    use hypertk::embedded::contract::Event;
+
+    let (shell, _dir) = headless_in("fx-embedded-hotplug", |_, _| {});
+    let host = RecordingHost::with_outputs(&[(0, "DP-1", 0, true), (1, "DP-2", 0, true)]);
+    let effects = ScreenEffects::with_compositor(&shell, Some(host.compositor()));
+    assert_eq!(effects.outputs.get().map(|outputs| outputs.all), Some(true));
+    effects.set_extra_dim(true);
+    host.clear_calls();
+    // The shader text is the same with every output sRGB: only the output change tells of the third one.
+    host.set_outputs(&[
+        (0, "DP-1", 0, true),
+        (1, "DP-2", 0, true),
+        (2, "DP-3", 0, true),
+    ]);
+    let embedded = effects.embedded.as_ref().expect("the embedded backend");
+    embedded
+        .compositor
+        .handle_event(&Event::OutputAdded(RecordingHost::output_info(
+            2, "DP-3", 0, true,
+        )));
+    assert_eq!(
+        ctm_calls(&host),
+        vec![(2, Some([0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5]))]
+    );
 }

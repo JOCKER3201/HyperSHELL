@@ -5,11 +5,12 @@
 //   crates/daemon/src/player.rs (wants_hdr_path)
 // See LICENSES/MIT-mpvbackground.txt.
 //
-// PORT: libmpv is replaced by the video backend seam (`VideoBackend`, `VideoPlayer`): the client backend plays on
+// PORT: libmpv is replaced by the video backend seam (`VideoBackend`, `VideoPlayer`): the embedded backend plays on
 // hypertk-video (Vulkan Video), the tests on a fake. A probe runs in the backend and answers on the main loop instead of
 // a thread with a calloop ping; "waiting for the probe" never blocks: a surface shows black until the probe answers or
 // `WAIT_LIMIT` passes. The tone-mapping curves keep mpv's names as the schema's nicks; the backend maps a curve it does
-// not implement to its own default (BT.2390).
+// not implement to its own default (BT.2390). `hdr-peak-nits` 0 (the default) follows the output's peak instead of
+// mpvbackground's fixed 1000 nits: the embedded backend knows each output's colour description.
 //
 // Owner: p5-wallpaper-video.
 
@@ -168,19 +169,24 @@ impl ToneMapping {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HdrSettings {
     pub mode: HdrMode,
-    /// Target peak luminance, nits; also the ceiling brighter highlights are tone-mapped to.
+    /// Target peak luminance, nits; also the ceiling brighter highlights are tone-mapped to. 0 follows the output: the
+    /// peak of its colour description ([`VideoBackend::output_peak`]), 1000 nits while that is unknown; any other value
+    /// (100 to 10000) is the user's explicit choice, which wins over the output's.
     pub peak_nits: u32,
     pub tone_mapping: ToneMapping,
     /// Measure each frame's brightness instead of trusting the metadata.
     pub peak_detection: bool,
 }
 
+/// [`HdrSettings::peak_nits`] that follows the output's peak.
+pub const PEAK_FROM_OUTPUT: u32 = 0;
+
 impl Default for HdrSettings {
-    /// mpvbackground's: passthrough, 1000 nits, automatic, peak detection on.
+    /// mpvbackground's, except the peak: passthrough, the output's peak, automatic, peak detection on.
     fn default() -> HdrSettings {
         HdrSettings {
             mode: HdrMode::Passthrough,
-            peak_nits: 1000,
+            peak_nits: PEAK_FROM_OUTPUT,
             tone_mapping: ToneMapping::Auto,
             peak_detection: true,
         }
@@ -273,7 +279,7 @@ pub trait VideoPlayer {
     fn failure(&self) -> Memo<Option<PlayerFailure>>;
 }
 
-/// The video backend: probes and players. Client backend: hypertk-video (`backend.rs`); tests: [`fake`].
+/// The video backend: probes and players. The embedded backend: hypertk-video (`embedded.rs`); tests: [`fake`].
 pub trait VideoBackend {
     /// Probes `path` (container, codec, HDR, hardware decoding on this device), bounded by [`PROBE_TIMEOUT`], one probe
     /// at a time; `done` runs on the main loop.
@@ -283,8 +289,23 @@ pub trait VideoBackend {
     /// The compositor tags HDR surfaces (`wp_color_manager_v1` with `set_luminances`): `status`'s `color_management`.
     fn color_management(&self) -> bool;
     /// The output named `screen` currently runs a PQ signal (its colour description says so; false while unknown or
-    /// without a colour manager): mpvbackground's `output_is_pq` for [`wants_hdr_path`].
+    /// without a colour manager): mpvbackground's `output_is_pq` for [`wants_hdr_path`]. Tracked where the backend
+    /// can (the embedded backend reads the screen's colour description), so that a view's player follows a switch
+    /// between SDR and HDR.
     fn output_is_pq(&self, screen: &str) -> bool;
+    /// The peak luminance of the HDR output named `screen`, cd/m² (its colour description's maximum), tracked like
+    /// [`Self::output_is_pq`]; `None` for an SDR output or while unknown. The passthrough target when
+    /// [`HdrSettings::peak_nits`] follows the output.
+    fn output_peak(&self, screen: &str) -> Option<f64> {
+        let _ = screen;
+        None
+    }
+    /// Whether video can be shown at all now, tracked (`None`: always). The embedded backend says no while the host
+    /// cannot take images (no device, no external images), and the views let the still wallpaper show instead
+    /// (docs/SHELL-P7.md section 7.4).
+    fn usable(&self) -> Option<Memo<bool>> {
+        None
+    }
 }
 
 /// Identifies the probed file: path plus modification time and size.
@@ -635,12 +656,18 @@ pub(crate) mod fake {
         /// Every player made, in order, with its request (weak: a dropped player is gone).
         pub(crate) players: RefCell<Vec<(PlayerRequest, Weak<FakePlayer>)>>,
         pub(crate) color_management: Cell<bool>,
-        /// The outputs whose colour description says PQ.
+        /// The outputs whose colour description says PQ (untracked; [`Self::set_output_hdr`] also tells the views).
         pub(crate) pq_screens: RefCell<Vec<String>>,
+        /// The HDR outputs' peaks (`output_peak`).
+        pub(crate) peaks: RefCell<HashMap<String, f64>>,
+        /// Bumped by [`Self::set_output_hdr`]: `output_is_pq` and `output_peak` read it, so they are tracked.
+        pub(crate) outputs_changed: Prop<u64>,
         /// Probes are held (never answered) while true.
         pub(crate) hold_probes: Cell<bool>,
         /// `player` fails with this sentence when set.
         pub(crate) player_error: RefCell<Option<String>>,
+        /// `usable`: the embedded backend's "video can be shown now".
+        pub(crate) usable: Prop<bool>,
     }
 
     /// A fake player: paused state and a failure the test sets.
@@ -687,9 +714,29 @@ pub(crate) mod fake {
                 players: RefCell::new(Vec::new()),
                 color_management: Cell::new(false),
                 pq_screens: RefCell::new(Vec::new()),
+                peaks: RefCell::new(HashMap::new()),
+                outputs_changed: Prop::new(0),
                 hold_probes: Cell::new(false),
                 player_error: RefCell::new(None),
+                usable: Prop::new(true),
             })
+        }
+
+        /// The output `screen` switches to HDR with `peak` (its description's maximum, `None`: unknown) or, with
+        /// `hdr` false, to SDR, as a colour description change from the compositor does (tracked).
+        pub(crate) fn set_output_hdr(&self, screen: &str, hdr: bool, peak: Option<f64>) {
+            let mut pq = self.pq_screens.borrow_mut();
+            pq.retain(|name| name != screen);
+            let mut peaks = self.peaks.borrow_mut();
+            peaks.remove(screen);
+            if hdr {
+                pq.push(screen.to_owned());
+                if let Some(peak) = peak {
+                    peaks.insert(screen.to_owned(), peak);
+                }
+            }
+            drop((pq, peaks));
+            self.outputs_changed.update(|n| *n += 1);
         }
 
         /// The answer to probes of `path`.
@@ -763,7 +810,17 @@ pub(crate) mod fake {
         }
 
         fn output_is_pq(&self, screen: &str) -> bool {
+            self.outputs_changed.get();
             self.pq_screens.borrow().iter().any(|name| name == screen)
+        }
+
+        fn output_peak(&self, screen: &str) -> Option<f64> {
+            self.outputs_changed.get();
+            self.peaks.borrow().get(screen).copied()
+        }
+
+        fn usable(&self) -> Option<Memo<bool>> {
+            Some(self.usable.read_only())
         }
     }
 }
@@ -1210,11 +1267,12 @@ mod tests {
             HdrSettings::default(),
             HdrSettings {
                 mode: HdrMode::Passthrough,
-                peak_nits: 1000,
+                peak_nits: PEAK_FROM_OUTPUT,
                 tone_mapping: ToneMapping::Auto,
                 peak_detection: true,
             }
         );
+        assert_eq!(PEAK_FROM_OUTPUT, 0);
     }
 
     #[test]

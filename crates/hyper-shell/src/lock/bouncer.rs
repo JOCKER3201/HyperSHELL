@@ -345,8 +345,10 @@ impl Bouncer {
                 .bind(move || profile.dp(48.0).max(row_height.get() + profile.dp(32.0)) as f32);
         }
         {
-            let height = action.height.clone();
-            action.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (action.height.clone(), profile.clone());
+            action
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let row_width = row_width.clone();

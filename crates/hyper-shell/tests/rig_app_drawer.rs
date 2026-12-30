@@ -1,30 +1,31 @@
 // hyper-shell, no QML counterpart: rig tests of all apps (Modules/AppDrawer) on the rig's first output: `ipc shell
 // drawer` maps all apps' window on the overlay layer and `appdrawer state` reaches open at progress 1; a search played
-// by IPC and Enter start the first result (a fixture application, seen in `hyprctl clients`) and close all apps; typing
-// through hypertk-keyboard filters the same way; with 40 fixture applications a wheel scroll of hypertk-pointer over
-// the grid moves it (the grid's pixels change and the line under the header appears); hypertk-pointer's mouse drag of
-// a cell onto the dock pins the app (docs/SHELL-P3.md, "Tests").
+// by IPC and Enter start the first result (a fixture application, seen in `hyperctl clients`) and close all apps;
+// typing through hypertk-keyboard filters the same way; with 40 fixture applications a wheel scroll of hypertk-pointer
+// over the grid moves it (the grid's pixels change and the line under the header appears); hypertk-pointer's mouse drag
+// of a cell onto the dock pins the app (docs/SHELL-P3.md, "Tests"). The open test also checks on every output that the
+// grid's metrics in `appdrawer state` follow the 16:9 rule: the grid stands in a box of min(available width,
+// screen height × 16 / 9) centred in all apps' area, and its columns are those a 16:9 screen of that height has.
 //
 // Expected geometry comes from hyper-shell-logic (`density`, `profile`, `all_apps_layout`: the verified port of the
-// QML's JS) with the output as `hyprctl monitors -j` reports it; the dock's rect and items from `home state`. The
+// QML's JS) with the output as `hyperctl monitors -j` reports it; the dock's rect and items from `home state`. The
 // fixture applications run `hypertk-toplevel` (`$HYPERTK_TOPLEVEL`, else HyperTK's target directory beside this
 // workspace) with their own app ids for 30 s; the test stops the ones still running by their PIDs. Programs:
-// `$HYPERTK_POINTER`, `$HYPERTK_KEYBOARD`, else HyperTK's target directory. `common::start_shell` gives the rig's
-// Hyprland HyperDE's layer rules (the ordering of the shell's overlay surfaces) first.
+// `$HYPERTK_POINTER`, `$HYPERTK_KEYBOARD`, else HyperTK's target directory. `common::start_shell` starts the shell as
+// the compositor of a rig of its own.
 //
 // The owner's newest changes (docs/NEXT-PORT.md section 6, the owner's notes, entries 19, 20 and 23), with a
-// touch-only shell and the output set by this test (`hyprctl eval` of the rig's own `hl.monitor` rule, restored after):
-// on a 10.1-inch 800 x 1280 portrait output with the dock at the bottom, `appdrawer drag` from the dock's lowest 18 px is
-// the navigation's pull and opens the overview while all apps stays closed, from 55 px up it is the dock's and opens
-// all apps; on a 13.3-inch 1366 x 768 landscape output with the dock on the right, a pull in from 3 px off the right
-// edge opens all apps; at home, all apps pulled in from the desktop settles open and the desktop stays over the windows.
+// touch-only shell and the first output of the test's rig set to the test's size: on a 10.1-inch 800 x 1280 portrait
+// output with the dock at the bottom, `appdrawer drag` from 55 px up is the dock's and opens all apps (the pull from
+// the lowest 18 px is HyperWM's navigation gesture, not the shell's); on a 13.3-inch 1366 x 768 landscape output with
+// the dock on the right, a pull in from 3 px off the right edge opens all apps; at home, all apps pulled in from the
+// desktop settles open and the desktop stays over the windows.
 //
 // Owner: p3-drawer-navigation; the owner's newest changes: next-p3 (docs/NEXT-PORT.md).
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -59,7 +60,21 @@ struct Screen {
 
 impl Screen {
     fn first() -> Screen {
-        let monitor = common::monitors().into_iter().next().expect("a monitor");
+        Screen::of(common::monitors().into_iter().next().expect("a monitor"))
+    }
+
+    /// The rig's output named `name`.
+    fn named(name: &str) -> Screen {
+        Screen::of(
+            common::monitors()
+                .into_iter()
+                .find(|monitor| monitor["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("no monitor {name}")),
+        )
+    }
+
+    /// An output as `hyperctl monitors -j` reports it.
+    fn of(monitor: Value) -> Screen {
         let number = |name: &str| monitor[name].as_f64().unwrap_or(0.0);
         let scale = number("scale").max(1.0);
         let (width, height) = (number("width") / scale, number("height") / scale);
@@ -88,14 +103,14 @@ impl Screen {
             height,
             &bands,
             edge,
-            layout.dock_thickness,
+            profile::dock_strip_thickness(layout.dock_thickness, frame),
             1.0,
             metrics.scale,
             None,
         )
         .drawer;
         let dp = |value: f64| profile::snap(value * metrics.px_per_dp, metrics.scale);
-        let all_apps = all_apps_layout::layout(&all_apps_layout::Input {
+        let all_apps = all_apps_layout::layout_for_screen(&all_apps_layout::Input {
             mode: all_apps_layout::mode(layout.large_screen, layout.touch_first),
             area_width: area.width,
             area_height: area.height,
@@ -263,19 +278,16 @@ fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// `hyprctl -j ARGS` in the rig, as JSON.
-fn hyprctl(args: &[&str]) -> Value {
-    let output = Command::new("hyprctl")
-        .arg("-j")
-        .args(args)
-        .output()
-        .expect("hyprctl in the rig");
-    serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
+/// `hyperctl -j ARGS` in the rig, as JSON.
+fn hyperctl(args: &[&str]) -> Value {
+    let mut full = vec!["-j"];
+    full.extend(args);
+    serde_json::from_str(&common::hyperctl(&full)).unwrap_or(Value::Null)
 }
 
-/// Hyprland's clients of a class: their PIDs.
+/// HyperWM's clients of a class: their PIDs.
 fn client_pids(class: &str) -> Vec<i64> {
-    hyprctl(&["clients"])
+    hyperctl(&["clients"])
         .as_array()
         .into_iter()
         .flatten()
@@ -310,6 +322,52 @@ fn screen_state(screen: &str) -> (String, f64) {
     )
 }
 
+/// The grid's metrics `appdrawer state` reports for an open all apps on `screen` follow the 16:9 rule
+/// (`all_apps_layout::grid_extent`): the grid's box is min(available width, screen height × 16 / 9) centred in the
+/// available width, the columns are those of the layout computed here and fit in the box, and the grid is centred.
+fn assert_grid_follows_the_screen(screen: &Screen) {
+    let state = drawer_state();
+    let grid = &state["screens"][screen.name.as_str()]["grid"];
+    let number = |name: &str| {
+        grid[name]
+            .as_f64()
+            .unwrap_or_else(|| panic!("no grid {name} for {} in {state}", screen.name))
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 0.5;
+    let (available_x, available_width) = (number("availableX"), number("availableWidth"));
+    let (area_x, area_width) = (number("areaX"), number("areaWidth"));
+    let (x, width, slot) = (number("x"), number("width"), number("slotWidth"));
+    let columns = number("columns");
+    let what = format!("{}: {grid}", screen.name);
+    assert!(
+        close(number("screenHeight"), screen.height),
+        "screen height {what}"
+    );
+    assert!(
+        close(available_width, screen.area.width),
+        "available width (all apps' area {:?}) {what}",
+        screen.area
+    );
+    let box_width = available_width.min(screen.height * 16.0 / 9.0);
+    assert!(close(area_width, box_width), "box width {what}");
+    assert!(
+        close(area_x, available_x + (available_width - box_width) / 2.0),
+        "box x {what}"
+    );
+    assert!(columns >= 1.0, "columns {what}");
+    assert!(columns <= (area_width / slot).floor(), "columns fit {what}");
+    assert_eq!(
+        columns as i32, screen.layout.columns,
+        "the layout's columns {what}"
+    );
+    assert!(close(width, columns * slot), "grid width {what}");
+    assert!(
+        close(x * 2.0 + width, area_x * 2.0 + area_width),
+        "grid centred in the box {what}"
+    );
+    assert!(close(x, screen.layout.grid_x), "grid x {what}");
+}
+
 /// Opens all apps on the first screen by IPC and waits until it is open.
 fn open_drawer(screen: &Screen) {
     let (code, _) = common::ipc(&["appdrawer", "toggle", &screen.name]);
@@ -326,7 +384,7 @@ fn open_drawer(screen: &Screen) {
 
 /// Runs hypertk-pointer on the screen with `steps`.
 fn pointer(screen: &Screen, steps: &[String]) {
-    let status = Command::new(hypertk_program("hypertk-pointer", "HYPERTK_POINTER"))
+    let status = crate::common::rig_command(hypertk_program("hypertk-pointer", "HYPERTK_POINTER"))
         .args(["--output", &screen.name, "--extent"])
         .args([
             screen.width.round().to_string(),
@@ -340,10 +398,11 @@ fn pointer(screen: &Screen, steps: &[String]) {
 
 /// Runs hypertk-keyboard with `steps`.
 fn keyboard(steps: &[&str]) {
-    let status = Command::new(hypertk_program("hypertk-keyboard", "HYPERTK_KEYBOARD"))
-        .args(steps)
-        .status()
-        .expect("hypertk-keyboard");
+    let status =
+        crate::common::rig_command(hypertk_program("hypertk-keyboard", "HYPERTK_KEYBOARD"))
+            .args(steps)
+            .status()
+            .expect("hypertk-keyboard");
     assert!(status.success(), "hypertk-keyboard: {status}");
 }
 
@@ -379,10 +438,10 @@ fn settled_shot(output: &str, timeout: Duration) -> (u32, u32, Vec<u8>) {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_drawer_opens_on_the_overlay_layer_to_progress_one() {
-    let screen = Screen::first();
     let shell = start_with("open", &rig_apps());
+    let screen = Screen::first();
     let (code, _) = common::ipc(&["shell", "drawer"]);
     assert_eq!(code, 0);
     let mut open = String::new();
@@ -403,6 +462,7 @@ fn the_drawer_opens_on_the_overlay_layer_to_progress_one() {
             && layer.level == 3),
         "no all apps window on the overlay layer of {open}: {layers:?}"
     );
+    assert_grid_follows_the_screen(&Screen::named(&open));
     // Closed again: the window goes once all apps settled closed.
     let (code, _) = common::ipc(&["appdrawer", "toggle", &open]);
     assert_eq!(code, 0);
@@ -411,14 +471,32 @@ fn the_drawer_opens_on_the_overlay_layer_to_progress_one() {
             .iter()
             .any(|layer| layer.namespace == "hyper-shell:appdrawer")
     }));
+    // The grid on every other output follows its own screen.
+    let others: Vec<String> = common::monitors()
+        .iter()
+        .filter_map(|monitor| monitor["name"].as_str().map(str::to_owned))
+        .filter(|name| *name != open)
+        .collect();
+    assert!(!others.is_empty(), "the rig has a second output");
+    for name in others {
+        let other = Screen::named(&name);
+        open_drawer(&other);
+        assert_grid_follows_the_screen(&other);
+        let (code, _) = common::ipc(&["appdrawer", "toggle", &name]);
+        assert_eq!(code, 0);
+        assert!(wait_for(Duration::from_secs(5), || matches!(
+            screen_state(&name).0.as_str(),
+            "closed"
+        )));
+    }
     let _ = screen;
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_search_and_enter_start_the_first_result_and_close_all_apps() {
-    let screen = Screen::first();
     let shell = start_with("search", &rig_apps());
+    let screen = Screen::first();
     open_drawer(&screen);
     let (code, _) = common::ipc(&["appdrawer", "search", "Rig F"]);
     assert_eq!(code, 0);
@@ -441,10 +519,10 @@ fn a_search_and_enter_start_the_first_result_and_close_all_apps() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn typing_filters_and_return_starts_the_match() {
-    let screen = Screen::first();
     let shell = start_with("typing", &rig_apps());
+    let screen = Screen::first();
     open_drawer(&screen);
     keyboard(&[
         "wait", "300", "type", "Rig C", "wait", "300", "key", "Return", "wait", "300",
@@ -462,9 +540,8 @@ fn typing_filters_and_return_starts_the_match() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_wheel_scroll_over_the_grid_moves_it_and_shows_the_header_line() {
-    let screen = Screen::first();
     let apps: Vec<(String, String)> = (0..40)
         .map(|i| {
             (
@@ -474,6 +551,7 @@ fn a_wheel_scroll_over_the_grid_moves_it_and_shows_the_header_line() {
         })
         .collect();
     let _shell = start_with("wheel", &apps);
+    let screen = Screen::first();
     open_drawer(&screen);
     let before = settled_shot(&screen.name, Duration::from_secs(3));
     let (x, y) = screen.slot_center(screen.layout.columns);
@@ -527,10 +605,10 @@ fn a_wheel_scroll_over_the_grid_moves_it_and_shows_the_header_line() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_mouse_drag_of_a_cell_onto_the_dock_pins_the_app() {
-    let screen = Screen::first();
     let shell = start_with("pin", &rig_apps());
+    let screen = Screen::first();
     let home = |field: &str| -> Value {
         let (code, text) = common::ipc(&["home", "state"]);
         assert_eq!(code, 0, "home state: {text}");
@@ -576,53 +654,10 @@ fn a_mouse_drag_of_a_cell_onto_the_dock_pins_the_app() {
 const TOUCH_INPUT: &str =
     r#"{"touch": true, "pointer": false, "keyboard": false, "tabletMode": false}"#;
 
-/// The first output set to a mode for the test (the rig's own `hl.monitor` rule through `hyprctl eval`), set back to
-/// the mode it had when dropped.
-struct OutputMode {
-    name: String,
-    original: (i64, i64, f64),
-}
-
-impl OutputMode {
-    fn set(width: i64, height: i64) -> OutputMode {
-        let monitor = common::monitors().into_iter().next().expect("a monitor");
-        let name = monitor["name"].as_str().unwrap_or_default().to_owned();
-        let original = (
-            monitor["width"].as_i64().unwrap_or(1920),
-            monitor["height"].as_i64().unwrap_or(1080),
-            monitor["scale"].as_f64().unwrap_or(1.0),
-        );
-        let mode = OutputMode { name, original };
-        mode.apply(width, height, 1.0);
-        mode
-    }
-
-    fn apply(&self, width: i64, height: i64, scale: f64) {
-        let rule = format!(
-            "hl.monitor({{ output = \"{}\", mode = \"{width}x{height}@60\", position = \"0x0\", scale = {scale} }})",
-            self.name
-        );
-        let reached = wait_for(Duration::from_secs(10), || {
-            let _ = Command::new("hyprctl").args(["eval", &rule]).output();
-            common::monitors().into_iter().any(|monitor| {
-                monitor["name"].as_str() == Some(self.name.as_str())
-                    && monitor["width"].as_i64() == Some(width)
-                    && monitor["height"].as_i64() == Some(height)
-            })
-        });
-        assert!(reached, "{} did not reach {width}x{height}", self.name);
-    }
-}
-
-impl Drop for OutputMode {
-    fn drop(&mut self) {
-        let (width, height, scale) = self.original;
-        self.apply(width, height, scale);
-    }
-}
-
-/// A touch-only shell (dev hooks on) whose first output has the given diagonal, with the fixture applications.
-fn start_touch(name: &str, output: &str, diagonal: f64) -> common::RunningShell {
+/// A touch-only shell (dev hooks on) in a rig whose first output (`HTK-1`) is `width` x `height` at scale 1 with the
+/// given diagonal (the second is the default one), with the fixture applications.
+fn start_touch(name: &str, (width, height): (u32, u32), diagonal: f64) -> common::RunningShell {
+    let output = hypertk_xtask::rig::output_name(0);
     let dir = scratch(name);
     let data = fixture_applications(&dir, &rig_apps());
     let config = dir.join("etc");
@@ -631,17 +666,28 @@ fn start_touch(name: &str, output: &str, diagonal: f64) -> common::RunningShell 
     let config = config.to_string_lossy().into_owned();
     let drivers = vulkan_drivers();
     let displays = format!(r#"{{"{output}": {{"diagonal": {diagonal}}}}}"#);
-    let shell = common::start_shell(
-        &[
-            ("HYPER_SHELL_INPUT", TOUCH_INPUT),
-            ("HYPER_SHELL_DISPLAYS", &displays),
-            ("HYPER_SHELL_DEV", "1"),
-            ("XDG_DATA_DIRS", &data),
-            ("XDG_CONFIG_DIRS", &config),
-            ("VK_DRIVER_FILES", &drivers),
-        ],
-        Duration::from_secs(30),
-    );
+    let mut outputs = common::default_outputs();
+    outputs[0] = common::RigOutput {
+        width,
+        height,
+        scale: 1.0,
+    };
+    let env = [
+        ("HYPER_SHELL_INPUT", TOUCH_INPUT),
+        ("HYPER_SHELL_DISPLAYS", displays.as_str()),
+        ("HYPER_SHELL_DEV", "1"),
+        ("XDG_DATA_DIRS", data.as_str()),
+        ("XDG_CONFIG_DIRS", config.as_str()),
+        ("VK_DRIVER_FILES", drivers.as_str()),
+    ];
+    let shell = common::start_shell_with(common::ShellStart {
+        env: env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        outputs,
+        ..common::ShellStart::default()
+    });
     // The windows map in the frames after the shell answered.
     sleep(Duration::from_millis(500));
     shell
@@ -681,19 +727,11 @@ fn dock_rect(output: &str) -> Option<Rect> {
     ))
 }
 
-/// Whether the overview's layer is mapped on the output.
-fn overview_shown(output: &str) -> bool {
-    common::layers()
-        .iter()
-        .any(|layer| layer.output == output && layer.namespace == "hyper-shell:recents")
-}
-
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
-fn a_pull_from_the_lowest_part_of_a_bottom_dock_is_the_navigation_and_from_higher_up_all_apps() {
-    let mode = OutputMode::set(800, 1280);
-    let output = mode.name.clone();
-    let shell = start_touch("bottom-dock", &output, 10.1);
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
+fn a_pull_from_higher_up_a_bottom_dock_opens_all_apps() {
+    let output = hypertk_xtask::rig::output_name(0);
+    let shell = start_touch("bottom-dock", (800, 1280), 10.1);
     // The dock stands at the bottom of a portrait screen and covers both points.
     assert_eq!(profile::dock_edge(800.0, 1280.0, None), Edge::Bottom);
     let dock = {
@@ -713,26 +751,8 @@ fn a_pull_from_the_lowest_part_of_a_bottom_dock_is_the_navigation_and_from_highe
         "{dock:?}"
     );
     let x = dock.x + dock.width / 2.0;
-    // 18 px above the edge, a slow pull up (300 px over a second): the navigation's, the overview opens.
-    assert_eq!(
-        played_drag(&output, (x, 1280.0 - 18.0), (0.0, -300.0), 1000),
-        "navigation"
-    );
-    assert!(
-        wait_for(Duration::from_secs(5), || {
-            let (code, state) = common::ipc(&["recents", "state"]);
-            code == 0 && !state.trim().is_empty() && state.trim() != "closed"
-        }) && overview_shown(&output),
-        "the overview did not open:\n{}",
-        shell.log_text()
-    );
-    sleep(Duration::from_millis(500));
-    assert_eq!(screen_state(&output).0, "closed", "all apps stays closed");
-    let _ = common::ipc(&["shell", "close"]);
-    assert!(wait_for(Duration::from_secs(5), || !overview_shown(
-        &output
-    )));
-    sleep(Duration::from_millis(500));
+    // The lowest 18 px of the dock were the shell's navigation pull, which is HyperWM's own gesture now (the shell's
+    // navigation module is gone and the rig has no touch device to drive HyperWM's): only the dock's half is checked.
     // 55 px above the edge: the dock's drag, all apps opens.
     assert_eq!(
         played_drag(&output, (x, 1280.0 - 55.0), (0.0, -600.0), 300),
@@ -747,15 +767,13 @@ fn a_pull_from_the_lowest_part_of_a_bottom_dock_is_the_navigation_and_from_highe
     );
     let _ = common::ipc(&["shell", "close"]);
     drop(shell);
-    drop(mode);
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_pull_in_from_the_side_edge_the_dock_stands_on_opens_all_apps() {
-    let mode = OutputMode::set(1366, 768);
-    let output = mode.name.clone();
-    let shell = start_touch("side-edge", &output, 13.3);
+    let output = hypertk_xtask::rig::output_name(0);
+    let shell = start_touch("side-edge", (1366, 768), 13.3);
     assert_eq!(profile::dock_edge(1366.0, 768.0, None), Edge::Right);
     assert!(
         wait_for(Duration::from_secs(5), || dock_rect(&output)
@@ -786,28 +804,27 @@ fn a_pull_in_from_the_side_edge_the_dock_stands_on_opens_all_apps() {
     sleep(Duration::from_millis(1500));
     assert_eq!(screen_state(&output).0, "closed");
     drop(shell);
-    drop(mode);
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn at_home_all_apps_pulled_in_from_the_desktop_comes_in_and_stays() {
-    let mode = OutputMode::set(1366, 768);
-    let output = mode.name.clone();
-    let shell = start_touch("home-pull", &output, 13.3);
-    let raised = || {
+    let output = hypertk_xtask::rig::output_name(0);
+    let shell = start_touch("home-pull", (1366, 768), 13.3);
+    let background = || {
         common::layers().iter().any(|layer| {
-            layer.output == output && layer.namespace == "hyper-shell:wallpaper" && layer.level == 3
+            layer.output == output && layer.namespace == "hyper-shell:wallpaper" && layer.level == 0
         })
     };
-    let (code, _) = common::ipc(&["shell", "home"]);
-    assert_eq!(code, 0);
+    // Home raises nothing (docs/SHELL.md section 36): the desktop stays in the background layer.
+    let (code, answer) = common::ipc(&["shell", "home", "show"]);
+    assert_eq!((code, answer.trim()), (0, ""));
+    sleep(Duration::from_millis(500));
     assert!(
-        wait_for(Duration::from_secs(5), raised),
-        "home did not raise the desktop:\n{}",
+        background(),
+        "the desktop left the background layer at home:\n{}",
         shell.log_text()
     );
-    sleep(Duration::from_millis(500));
     // From the middle of the desktop towards the left (the dock stands on the right): the desktop's pull.
     assert_eq!(
         played_drag(&output, (500.0, 384.0), (-400.0, 0.0), 300),
@@ -826,8 +843,7 @@ fn at_home_all_apps_pulled_in_from_the_desktop_comes_in_and_stays() {
         ("open".to_owned(), 1.0),
         "it stays open"
     );
-    assert!(raised(), "the desktop stays over the windows");
+    assert!(background(), "the desktop stays in the background layer");
     let _ = common::ipc(&["shell", "close"]);
     drop(shell);
-    drop(mode);
 }

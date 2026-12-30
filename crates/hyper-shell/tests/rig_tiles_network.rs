@@ -1,11 +1,11 @@
 // hyper-shell, no QML counterpart: rig tests of the network tiles (Internet, Wi-Fi, Bluetooth, Airplane mode, Hotspot,
 // VPN, Tailscale) and their details (docs/SHELL.md, "P2: tests").
 //
-// The shell runs in the rig with a fake NetworkManager and a fake bluetoothd on the rig's bus (its system bus;
+// The shell runs in the rig with a fake NetworkManager and a fake bluetoothd on the shell's private system bus (
 // tests/tiles_network_support/fake_service.rs) and stand-ins named by HYPER_SHELL_NMCLI, HYPER_SHELL_RFKILL and
 // HYPER_SHELL_TAILSCALE (written by the test into its directory). Quick settings show one tile at a time (the
-// `quick-settings` layout written through dconf), so its place on screen is the grid's first; each tile's state is
-// read from `ipc shade qsTiles` and checked by pixels: the tile found as the pixels that change when its backend's
+// `quick_settings` layout written into the state file), so its place on screen is the grid's first; each tile's state
+// is read from `ipc shade qsTiles` and checked by pixels: the tile found as the pixels that change when its backend's
 // state changes, its colours those QsTile.qml gives it with the default theme (baseline.js, dark: an active
 // single-target tile filled with `primary`, a two-part tile's icon target `primary` while active and `surfaceBright`
 // while not), then a click with `hypertk-pointer` toggles it and the stand-in's log or the fake's calls show what the
@@ -159,17 +159,10 @@ impl Rig {
         .px_per_dp;
     }
 
-    /// Quick settings with only `key`, as a large tile (the `quick-settings` key: tile_catalog's layout).
+    /// Quick settings with only `key`, as a large tile (the state key `quick_settings`: tile_catalog's layout).
     fn show_only(&self, key: &str) {
-        let client = common::dconf_client(&self.dir);
         let layout = format!(r#"{{"version": 1, "tiles": [{{"key": "{key}", "size": "large"}}]}}"#);
-        client
-            .write(
-                "/org/hyperde/shell/quick-settings",
-                Some(layout.to_variant()),
-            )
-            .expect("the layout written");
-        let _ = client.sync();
+        common::set_shell_setting(&self.dir, "quick_settings", layout.to_variant());
         assert!(
             wait_for(Duration::from_secs(10), || {
                 tiles()
@@ -320,7 +313,7 @@ fn body(found: Box2) -> (f64, f64) {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn network_tiles_states_toggles_and_details() {
     let rig = Rig::start();
     let primary = baseline_dark("primary");

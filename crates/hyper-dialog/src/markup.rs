@@ -1,5 +1,5 @@
-// hyper-shell, no QML counterpart: Hyprland's dialog texts (src/i18n/Engine.cpp: `<b>`, `<i>`, `<br/>` and `\n`) as
-// HyperTK's styled text (`b`, `i`, `u`, `a`, entities; line breaks as `\n`).
+// hyper-shell, no QML counterpart: HyperWM's dialog texts (crates/compositor/src/i18n/engine.rs: `<b>`, `<i>`, `<br/>`
+// and `\n`) as HyperTK's styled text (`b`, `i`, `u`, `a`, entities; line breaks as `\n`).
 //
 // Owner: app-dialog.
 
@@ -55,8 +55,8 @@ mod tests {
 
     #[test]
     fn every_spelling_of_the_break_becomes_a_newline() {
-        // Hyprland writes `<br/>` (src/managers/permissions/DynamicPermissionManager.cpp); HTML's other spellings
-        // are accepted too.
+        // HyperWM writes `<br/>` (managers/permissions/dynamic_permission_manager.rs); HTML's other spellings are
+        // accepted too.
         for tag in [
             "<br/>",
             "<br>",
@@ -81,11 +81,11 @@ mod tests {
     }
 
     #[test]
-    fn the_permission_text_of_hyprland_gets_its_breaks() {
-        // The text of TXT_KEY_PERMISSION_REQUEST_SCREENCOPY in en_US (src/i18n/Engine.cpp) and the hint
-        // askForPermission appends (`<br/><br/><i>{hint}</i>`).
+    fn the_permission_text_of_hyperwm_gets_its_breaks() {
+        // The text of `PermissionRequestScreencopy` in en_US (i18n/engine.rs) and the hint `ask_for_permission`
+        // appends (`<br/><br/><i>{hint}</i>`, managers/permissions/dynamic_permission_manager.rs).
         let description = "An application <b>x</b> is trying to capture your screen.\n\nDo you want to allow it to?";
-        let hint = "Hint: you can set persistent rules for these in the Hyprland config file.";
+        let hint = "Hint: you can set persistent rules for these in the HyperWM config file.";
         let text = format!("{description}<br/><br/><i>{hint}</i>");
         assert_eq!(to_styled(&text), format!("{description}\n\n<i>{hint}</i>"));
     }

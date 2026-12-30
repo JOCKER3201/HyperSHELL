@@ -8,7 +8,7 @@ comments) are as binding as this text. Where something cannot work as written,
 implement the closest working form, keep the other owners' files compiling, and
 report it under `contract_issues`.
 
-The reference is the QML shell's working tree as it is now (`../hyper-shell`,
+The reference is the QML original's working tree as it is now (`../hyper-shell`,
 uncommitted changes included). The change set is the owner's 53 files since the
 previous fleet's reference, with the owner's notes on each change (25 entries:
 the request, the behaviour, how it was checked, what the Rust port needs); both
@@ -34,7 +34,7 @@ them), `README.md` (prose; `docs/` here say what they need) and
 | Core | `Core/ShellState.qml` | `src/core/shell_state.rs` | next-core |
 | | `Core/ScreenProfile.qml` | `src/core/screen_profile.rs` | next-core |
 | | `Core/Settings.qml` | `src/core/settings.rs` | next-core |
-| | `Core/HyprlandDecoration.qml` | `src/core/hyprland_decoration.rs` | next-core |
+| | `Core/HyprlandDecoration.qml` | `src/core/window_decoration.rs` | next-core |
 | | `Core/js/raise.js` (new) | `hyper-shell-logic/src/core/raise.rs` (new) | next-core |
 | | `Core/js/profile.js` | `hyper-shell-logic/src/core/profile.rs` | next-core |
 | | `Core/js/drawer.js` | `hyper-shell-logic/src/core/drawer.rs` | next-p3 |
@@ -61,7 +61,7 @@ them), `README.md` (prose; `docs/` here say what they need) and
 Not this fleet's (HyperDE's, in the owner's notes): layers over fullscreen
 windows (`layers:allow_new_top_layers_over_existing_fullscreen`), the lone
 Super key bound to `shell toggleHome`, the developer options, the runtime's
-virtual keyboard patches, Hyprland's long-press patches. Only the rig follows
+virtual keyboard patches, the compositor's long-press patches. Only the rig follows
 HyperDE's configuration for a fair comparison (section 8).
 
 ## 2. Ownership and conventions
@@ -71,11 +71,11 @@ name `hyper-shell-logic`):
 
 | owner | files |
 |---|---|
-| `next-core` | `src/core/shell_state.rs`, `src/core/screen_profile.rs`, `src/core/settings.rs` (with `settings/testing.rs`), `src/core/hyprland_decoration.rs`; `hyper-shell-logic/src/core/raise.rs`, `hyper-shell-logic/src/core/profile.rs`; `tests/rig_raise.rs` (new) |
+| `next-core` | `src/core/shell_state.rs`, `src/core/screen_profile.rs`, `src/core/settings.rs` (with `settings/testing.rs`), `src/core/window_decoration.rs`; `hyper-shell-logic/src/core/raise.rs`, `hyper-shell-logic/src/core/profile.rs`; `tests/rig_raise.rs` (new) |
 | `next-frame-dock` | `src/frame/{mod,frame_window,edge_pull,small_screen_layout}.rs`, `src/dock/{dock,dock_button}.rs`, `src/wallpaper/wallpaper.rs`, `src/widgets/{mod,touch_drag_handler,keep_touch}.rs`, `src/panel/panel.rs`; `tests/rig_frame_panel.rs`, `tests/rig_wallpaper_dock.rs` |
 | `next-shade-notifications` | `src/shade/{shade_screen,shade_control,qs_pager}.rs`, `hyper-shell-logic/src/shade/shade_layout.rs`, `src/notifications/{swipe_row,notification_card,heads_up_screen,notifications}.rs`; `tests/rig_notifications.rs` |
 | `next-p3` | `src/app_drawer/{app_drawer,drawer_window,drawer_drag_zone,drawer_content}.rs` (with `app_drawer/tests.rs`, `drawer_content/tests.rs`), `hyper-shell-logic/src/core/drawer.rs`, `src/recents/recents_window.rs` (with `recents_window/tests.rs`), `src/navigation/{mod,navigation,navigation_window,navigation_pull}.rs`, `hyper-shell-logic/src/navigation/gesture.rs`, `src/home/home.rs`; `tests/rig_app_drawer.rs`, `tests/rig_navigation.rs`, `tests/rig_home.rs`, `tests/rig_recents.rs` |
-| `shell-core` | the shared files: `src/{main,context,shell,screen_shell,ipc}.rs`, `src/core/mod.rs`, `src/services/`, the manifests, `Cargo.lock`, `hyper-shell-logic`'s module lists (`lib.rs`, `*/mod.rs`), `data/org.hyperde.shell.gschema.xml` |
+| `shell-core` | the shared files: `src/{main,context,shell,screen_shell,ipc}.rs`, `src/core/mod.rs`, `src/services/`, the manifests, `Cargo.lock`, `hyper-shell-logic`'s module lists (`lib.rs`, `*/mod.rs`), its `catalogue/` (the shell's settings keys) |
 
 Nobody edits another owner's file; a builder may add private submodules inside
 its own files. The fixes agent's files (its task names them: `tests/common/`,
@@ -89,7 +89,8 @@ test helpers beyond `tests/common` under `tests/<slug>_support/`.
 - complete, kept and tested by their owner: `raise.rs` (every item, from
   raise.js line by line; next-core ports its tests), the new items of
   `profile.rs` (`NAVIGATION_BAR_DP`, `phone_sized`, `cutout_corner_radius`,
-  `bottom_band`, `phone_workspace_rule`, `bottom_inset`,
+  `bottom_band`, `phone_workspace_rule` (since removed: HyperWM has no runtime
+  workspace rule, section 3), `bottom_inset`,
   `Profile::navigation_bar_height`), `drawer::holds_keyboard`,
   `gesture::{GESTURE_HEIGHT_DP, TOUCH_SLOP_DP, OVERVIEW_CLOSE_FRACTION,
   shows_overview}`, `shade_layout::tray_alpha`, `ShadeControl::{expansion,
@@ -159,16 +160,16 @@ the reference's comments.
   `end_reveal_if_idle`).
 - `overlay_has_keyboard` reads `drawer_holds_keyboard(screen)` instead of
   "all apps not closed".
-- Hyprland's events (the raw-event handler): `activewindowv2` with a window and
+- HyperWM's events (the raw-event handler): `activewindowv2` with a window and
   `workspacev2` leave home on the monitor focused as of the event (as now);
   `Event::OpenWindow { workspace, .. }` leaves home on every screen of
   `raise::screens_showing(monitors, workspace, focused)` with `monitors` from
-  `HyprlandState::monitor_places` names and the new
+  `HyperwmState::monitor_places` names and the new
   `active_workspace_names` (R2), `focused` =
   `event_focused_monitor().unwrap_or_else(focused_screen)`. QML's
   `Hyprland.refreshToplevels()` on `fullscreen`, `openwindow`, `closewindow`,
   `movewindowv2`, `workspacev2`, `focusedmonv2`, `changefloatingmode` has no
-  counterpart: hypertk-svc-hyprland re-fetches clients and workspaces on the
+  counterpart: hypertk-svc-hyperwm re-fetches clients and workspaces on the
   window events and workspaces and monitors on the workspace and focus events
   by itself (`dirty_for`); a `PORT:` note says so.
 
@@ -191,9 +192,9 @@ with `hold_overlay`; Navigation calls `toggle_home`.
 
 `covered_by_fullscreen(screen)` (tracked) = `raise::covered(windows,
 active_workspace_id)`: the screen's active workspace id from
-`HyprlandState::monitor_places`, `windows` from `HyprlandState::clients`
-(`ClientInfo::workspace`) with each window's Hyprland internal fullscreen mode
-(`j/clients` `fullscreen`): R2's `HyprlandState::fullscreen_modes` (address →
+`HyperwmState::monitor_places`, `windows` from `HyperwmState::clients`
+(`ClientInfo::workspace`) with each window's HyperWM internal fullscreen mode
+(`j/clients` `fullscreen`): R2's `HyperwmState::fullscreen_modes` (address →
 mode; a missing entry is 0). SHELL-P5.md's R3 (`client_states`) carries the
 same mode for P5's rule; next-core reads `fullscreen_modes` only. QML's
 `activeWorkspace.hasFullscreen` test before it is only a shortcut: both models
@@ -204,7 +205,7 @@ R2 has landed.
 ### 3.3 TouchDragHandler (next-frame-dock; used by everyone)
 
 Rust API (stub, first implementation in place):
-`TouchDragHandler::new(item: &Item, hyprland: &Rc<HyprlandState>) ->
+`TouchDragHandler::new(item: &Item, hyperwm: &Rc<HyperwmState>) ->
 Rc<TouchDragHandler>`; `pub drag: DragHandler` (HyperTK's, target none, devices
 `DeviceSet::TOUCH`; users set `enabled`, `x_axis`, `y_axis`, `drag_threshold`
 on it and read `active`, `centroid`, `active_translation`, `translation`,
@@ -246,7 +247,7 @@ takes px per ms.
 
 ### 3.4 KeepTouch (next-frame-dock)
 
-`KeepTouch::new(parent: &Item, hyprland: &Rc<HyprlandState>) -> KeepTouch`
+`KeepTouch::new(parent: &Item, hyperwm: &Rc<HyperwmState>) -> KeepTouch`
 (complete): a child filling `parent`, made last, with a passive `PointHandler`
 (fingers and pens) whose `pressed` dispatches `CANCEL_LONG_PRESS_DISPATCH`. In
 the frame's content (FrameWindow), the shade window's content (ShadeScreen,
@@ -323,11 +324,16 @@ dp(drag_motion::TOUCH_SLOP_DP)` sets `pulled` and calls
 
 `SmallScreenLayout::new(shell, profile) -> Rc<SmallScreenLayout>`, `apply()`,
 `pub phone_sized: Memo<bool>`: `apply()` returns without a phone-sized screen
-or a name; while a request runs it sets `again`; else it sends
-`hyprland.request("eval " + profile::phone_workspace_rule(name))` and, on the
-answer (any), sends once more if `again`. Applied at construction, on every
-change of `phone_sized`, and on `Event::ConfigReloaded`. Native IPC instead of
-the `hyprctl` process (PORT-MAP section 3; `screen_effects.rs` does the same).
+or a name. The phone layout was a runtime workspace rule (`m[NAME]`, monocle,
+no gaps), sent at construction, on every change of `phone_sized` and on
+`Event::ConfigReloaded`. The shell has no embed call for a runtime workspace rule
+(the rules come from the `workspace_rules` list of `hyperwm.lua`, which only the settings write), so inside HyperWM the layout is a set of output
+overrides: `apply()` calls contract 1.6's `Host::set_output_overrides` with
+`OutputOverrides { layout: monocle, gaps_in: 0, gaps_out: 0 }` on a phone-sized
+output and clears them (`None`) when the output stops being phone-sized or the
+screen goes (docs/SHELL-P7.md section 6). This contract's first build sent
+nothing and logged once per screen that the layout was not applied, because
+contract 1.5 had no such call; that wording and its constant are gone.
 
 ## 4. Files
 
@@ -356,14 +362,14 @@ ports the tests (section 5).
 decoration.rounding, layout.frame_radius, metrics.scale)`; `bottom_band`
 becomes `profile::bottom_band(frame_thickness, touch_first,
 layout.navigation_bar_height)` (`bands.bottom` follows); doc comments as the
-QML's. Tests: `frame_scale_and_hyprland_corners_shape_the_frame` (concentric
+QML's. Tests: `frame_scale_and_hyperwm_corners_shape_the_frame` (concentric
 with rounding > 0, the frame's own radius with rounding 0, no gaps on a
 phone-sized screen), a new test for the handle's band on a touch-first
 frameless screen and none with a pointer, `bottom_inset` with the keyboard;
 `the_keyboard_inset_moves_the_work_area_and_a_bottom_dock_gives_way` follows
 the keyboard lying over the band.
 
-**`src/core/hyprland_decoration.rs`** (HyprlandDecoration.qml): the
+**`src/core/window_decoration.rs`** (HyprlandDecoration.qml): the
 `cutout_radius` memo goes (ScreenProfile computes it per screen); its tests
 assert the three values instead; the doc comment as the QML's ("with the
 screen's own gaps: none on a phone-sized screen").
@@ -372,10 +378,11 @@ screen's own gaps: none on a phone-sized screen").
 contract together with R3: `pub keyboard_modes: Prop<BTreeMap<String, String>>`
 (key `keyboard-modes`, `a{ss}`, default `{}`; per output "docked" or
 "floating", docked when absent; only the Keyboard and Lock modules write it),
-in `build` after `keyboard-positions`, in the migration (`keyboardModes`: an
-object; members whose value is a string are kept, others dropped), in
-`schema_tests::KEYS`, the `variants` map and the migration test. next-core
-keeps it, checks it against Settings.qml and runs its tests.
+in `build` after `keyboard-positions`. (The contract also touched the
+settings.json migration, `schema_tests::KEYS`, the `variants` map and the
+migration test; all of them are gone: there is no migration, and the key lives
+in the shell's catalogue, docs/SHELL.md section 11.) next-core keeps it, checks
+it against Settings.qml and runs its tests.
 
 **`src/core/shell_state.rs`** (ShellState.qml): section 3.1 and 3.2. Fields
 (stub): `reveal_screens: Prop<BTreeSet<String>>`, `pending_overlays:
@@ -384,7 +391,7 @@ Prop<BTreeMap<String, PendingOverlay>>`, `overlay_holds`, `raise_progress`,
 also "navigation" and "edge". Tests to update:
 `all_apps_opens_and_closes_by_launcher3s_motions_on_a_phone` (all apps no
 longer raises), `home_raise_and_keyboard_holds` (`hold_overlay`, no raise by
-holds), `hyprland_events_end_home` (plus `openwindow` on the screen showing its
+holds), `hyperwm_events_end_home` (plus `openwindow` on the screen showing its
 workspace, and on the focused one when none does),
 `the_shell_target_answers_every_function` (`toggleHome(): void` third). New
 tests (expected values from ShellState.qml and raise.js): the way up and down
@@ -441,9 +448,9 @@ then true after the timer); the home button reaches `toggle_home`; a played
 **`src/frame/edge_pull.rs`**, **`src/frame/small_screen_layout.rs`**: section
 3.6. Tests: `shown` from its four inputs; a played or synthetic finger press,
 move past the slop → `open_shade` once, a mouse press does nothing; the rule's
-request text (`take_requests` of the headless adapter: `eval hl.workspace_rule(
-{ workspace = "m[NAME]", ... })`), sent again on `ConfigReloaded`, once more
-when asked while running, nothing on a larger screen.
+headless adapter's requests (`take_requests`) stay empty on a phone-sized
+screen and on a larger one (the layout is set through the host's output overrides,
+not a request).
 
 **`src/dock/dock.rs`** (Dock.qml): `buttons` 3 (0 in tablet mode); a third
 header button `home` (`DockAction::Home`, slot 2: `x = vertical ? padding : 2 ×
@@ -705,13 +712,13 @@ constant). hyper-shell-logic passed 646 before this phase.
 
 `#[ignore]`, run in each owner's own rig instance (SHELL-P3 section 15's
 command with `--instance <slug>`). Expected values from the reference, its
-notes and Hyprland's own answers (`hyprctl layers`, `hyprctl workspacerules`,
-`hyprctl clients`):
+notes and HyperWM's own answers (`hyperctl layers`, `hyperctl workspacerules`,
+`hyperctl clients`):
 - next-core, `tests/rig_raise.rs` (new): `shell toggleHome` puts the desktop
   and the frame in the overlay layer and back; the way takes about 300 ms
   (screenshots before, during, after); a window that opens ends home; a
-  fullscreen window (Hyprland's fullscreen dispatcher, internal mode 2; see
-  Hyprland-0.57.2's Lua dispatchers) puts the frame in the Bottom layer, `shell
+  fullscreen window (HyperWM's classic `fullscreen` dispatcher, internal mode
+  2) puts the frame in the Bottom layer, `shell
   drawer` over it raises the shell first and all apps after, and closing it
   brings the frame back to the Bottom layer; a maximized window (mode 1) leaves
   the frame in the Top layer.
@@ -719,8 +726,8 @@ notes and Hyprland's own answers (`hyprctl layers`, `hyprctl workspacerules`,
   the dock's third button (a `hypertk-pointer` click toggles home); the edge
   strip present only over a fullscreen window on a touch screen
   (`HYPER_SHELL_INPUT` touch); on a phone-sized output
-  (`HYPER_SHELL_DISPLAYS` diagonal 6.5) `hyprctl workspacerules` shows
-  `m[NAME]` with monocle and gaps 0, again after `hyprctl reload`.
+  (`HYPER_SHELL_DISPLAYS` diagonal 6.5) the shell sets the monocle output
+  overrides on HyperWM through `Host::set_output_overrides` (section 3.6).
 - next-shade-notifications, `tests/rig_notifications.rs`: what touch-free
   checks the rig allows (the heads-up held while hovered by `hypertk-pointer`).
 - next-p3, `tests/rig_navigation.rs`: a recorded quick swipe
@@ -730,10 +737,11 @@ notes and Hyprland's own answers (`hyprctl layers`, `hyprctl workspacerules`,
   apps (the owner's notes, entry 19), from the side band opens all apps (entry
   20); `tests/rig_home.rs`: `home addToDesktop`.
   As built: the quick swipe's recording is made by the test from gesture.js's
-  thresholds (3 dp per ms, never a machine's recording) and `hyprctl layers` is
+  thresholds (3 dp per ms, never a machine's recording) and `hyperctl layers` is
   sampled through both swipes; the slow swipe test also waits for the overview's
   layer before the lift; `rig_app_drawer` sets the rig's first output with the
-  rig's own `hl.monitor` rule through `hyprctl eval` (800 x 1280 with
+  rig's own `monitors` entry of `hyperwm.lua`, written into the rig's private configuration directory
+  (800 x 1280 with
   `HYPER_SHELL_DISPLAYS` diagonal 10.1 for entry 19, 1366 x 768 with 13.3 for
   entry 20 and for all apps pulled in at home, entry 23) and sets it back after;
   `rig_home` runs `addToDesktop` with the dev hooks off.
@@ -747,14 +755,14 @@ R2 unblock three builders).
 between `pub mod profile;` and `pub mod recording;`. (The stub
 `core/raise.rs` exists and compiles.)
 
-**R2. `crates/hyper-shell/src/services/hyprland.rs`**: two props on
-`HyprlandState` (new props, not struct fields: the recents tests build
+**R2. `crates/hyper-shell/src/services/hyperwm.rs`**: two props on
+`HyperwmState` (new props, not struct fields: the recents tests build
 `ClientInfo` and `MonitorPlace` without `..Default::default()`), empty without
 a backend, set by tests. Both are added unconditionally (the review of the
 contracts turned SHELL-P5.md's R3 into props of its own, `client_states` and
 `monitor_states`, so no `ClientInfo` field exists to choose instead):
 ```rust
-/// Per window address (`ClientInfo::address`), Hyprland's internal fullscreen mode (`j/clients` `fullscreen`:
+/// Per window address (`ClientInfo::address`), HyperWM's internal fullscreen mode (`j/clients` `fullscreen`:
 /// 0 none, 1 maximized, 2 fullscreen, 3 both), Quickshell's `lastIpcObject.fullscreen`.
 pub fullscreen_modes: Prop<BTreeMap<String, u8>>,
 /// Per monitor name, the name of its active workspace (`j/monitors` `activeWorkspace.name`).
@@ -767,9 +775,10 @@ and `FocusedMonitor` → `active_workspace_names` from
 `monitor.active_workspace.name`), initialised `Prop::new(BTreeMap::new())` in
 `connect` and `without_backend`.
 
-**R3. `data/org.hyperde.shell.gschema.xml`**: the key `keyboard-modes`
-(`a{ss}`, default `{}`, after `keyboard-positions`). Applied in the contract
-phase by the P4 contract, with `Settings::keyboard_modes`; nothing left to do.
+**R3. The catalogue key `keyboard_modes`** (it was `keyboard-modes` in the shell's former GSettings schema file, which is
+removed): a map from output name to string, default `{}`, after `keyboard_positions`, a state key in hyper-shell-logic's
+`catalogue/shell.rs`. Applied in the contract phase by the P4 contract, with `Settings::keyboard_modes`; nothing left to
+do.
 
 **R4. `crates/hyper-shell/src/screen_shell.rs`** (ScreenShell.qml):
 - after the frame: `let edge_pull = EdgePull::new(shell, profile.clone())`
@@ -811,23 +820,18 @@ contract).
 
 ## 8. Requests to others
 
-- **The integration (the rig and `cargo xtask compare`), `xtask/src/shells.rs`**:
-  configure the nested Hyprland as HyperDE's hyper-shell sessions will be: with
-  the layer rules (`HYPERDE_LAYER_RULES`, the keyboard's `order = -1` already
-  there) also `hl.config({ layers = { allow_new_top_layers_over_existing_fullscreen
-  = false } })` (the owner's notes, entry 3: a Top-layer surface that maps or
-  moves into the Top layer over a fullscreen window stays over it otherwise),
-  applied with `hyprctl eval` before either shell starts; scenes that bind keys
-  bind a lone Super to `hyper-shell ipc shell toggleHome` and Super+Space to
-  `shell drawer` (entry 5). The compare's all-apps scenes no longer show the
-  desktop raised behind all apps (entry 1), in both shells.
-  As done (fleet 3's integration): the layer setting is in
-  `HYPERDE_LAYER_RULES`; every shell the xtask starts gets HyperDE's keys
-  (`shells::key_binds`: the lone Super on its release to `shell toggleHome`,
-  Super+Space to `shell drawer`, through the shell's own IPC command line);
-  the scenes `home-button`, `tray-fade`, `navigation-quick` and `phone-band`
-  compare the owner's changes (docs/SHELL.md section 19); in both shells all
-  apps opens with the desktop left in the Background layer.
+- **The integration (the rig), `xtask/src/shells.rs`**: this request was for the
+  nested HyperWM and the QML comparison, both gone in this form. The shell now
+  runs only inside HyperWM, and each rig test starts its own rig around the
+  `hyper-shell` binary (docs/SHELL.md section 17, docs/SHELL-P7.md section 10).
+  HyperDE's layer rules and the layer setting `new-top-layers-over-fullscreen`
+  no longer apply to the embedded shell (its windows are scene layers, not
+  layer-shell surfaces) and are not written into the rig. `shell start` still binds a
+  lone Super to `hyper-shell ipc shell toggleHome` and Super+Space to `shell
+  drawer` through `shells::key_binds` (entry 5); the scenes are removed with the
+  comparison. Removed with the comparison: the scenes `home-button`,
+  `tray-fade`, `navigation-quick` and `phone-band` and the all-apps scenes'
+  check against the QML original (docs/SHELL.md section 19).
 - **architect-p4-shell (Keyboard, Lock)**: the items its files use from here:
   `NavigationPull::new(shell, host, screen)` with `zone` = the gesture band
   under the docked keyboard's keys (host = the keyboard window's content item),

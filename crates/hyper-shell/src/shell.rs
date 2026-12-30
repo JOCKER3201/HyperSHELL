@@ -7,7 +7,9 @@
 // The live reload of Quickshell (`watchFiles`) has no counterpart. The dialogs of the shell's agents (no QML
 // counterpart, docs/SHELL.md section 30) are made after the modules whatever `HYPER_SHELL_MODULES` says, and closed
 // first. `ALL_MODULES` adds the Rust shell's own modules after the QML's `allModules`: the idle policy and the
-// screensaver (docs/SHELL-P5.md), which the QML shell left to outside daemons.
+// screensaver (docs/SHELL-P5.md), which the QML shell left to outside daemons, and HyperDE's settings
+// (docs/SETTINGS.md section 3.3). The QML's Recents and Navigation have no module: the shell runs inside HyperWM, whose
+// own overview and gesture navigation replace them (docs/SHELL-P7.md section 3).
 //
 // Owner: shell-core (p2-core in P2 and P3; docs/SHELL-P4.md for fleet 3).
 
@@ -24,32 +26,30 @@ use crate::home::home::Home;
 use crate::idle::IdleModule;
 use crate::keyboard::keyboard::Keyboard;
 use crate::lock::lock::Lock;
-use crate::navigation::navigation::Navigation;
 use crate::notifications::notifications::Notifications;
 use crate::osd::osd::Osd;
 use crate::power_menu::power_menu::PowerMenu;
-use crate::recents::recents::Recents;
 use crate::screen_shell::ScreenShell;
 use crate::screensaver::ScreensaverModule;
+use crate::settings_app::SettingsModule;
 use crate::shade::shade::Shade;
 use crate::wallpaper::wallpaper::Wallpaper;
 
-/// `allModules`, in the QML's order: the QML's, then the Rust shell's own: the idle policy and the screensaver
-/// (docs/SHELL-P5.md).
-pub const ALL_MODULES: [&str; 13] = [
+/// `allModules`, in the QML's order without Recents and Navigation (HyperWM's own): the QML's, then the Rust shell's
+/// own: the idle policy and the screensaver (docs/SHELL-P5.md), and HyperDE's settings (docs/SETTINGS.md section 3.3).
+pub const ALL_MODULES: [&str; 12] = [
     "Wallpaper",
     "Notifications",
     "Shade",
     "AppDrawer",
     "Home",
-    "Recents",
-    "Navigation",
     "Osd",
     "PowerMenu",
     "Lock",
     "Keyboard",
     "Idle",
     "Screensaver",
+    "Settings",
 ];
 
 /// A loaded module (Modules/<Name>/<Name>.qml): it makes its own windows on the screens it needs.
@@ -70,9 +70,10 @@ pub fn module_names(value: Option<&str>) -> Vec<String> {
 }
 
 /// The module of a name: `None` when this build has no such module. P1's "Wallpaper"; P2's "Notifications", "Shade",
-/// "Osd", "PowerMenu" (docs/SHELL.md section 26); P3's "AppDrawer", "Home", "Recents" and "Navigation" (docs/SHELL-P3.md
-/// section 12, R1); P4's "Lock" and "Keyboard" (docs/SHELL-P4.md); P5's "Idle" and "Screensaver" (the Rust shell's own:
-/// the idle policy and the screensaver, docs/SHELL-P5.md).
+/// "Osd", "PowerMenu" (docs/SHELL.md section 26); P3's "AppDrawer" and "Home" (docs/SHELL-P3.md section 12, R1; P3's
+/// "Recents" and "Navigation" are HyperWM's own overview and gesture navigation, docs/SHELL-P7.md section 3); P4's
+/// "Lock" and "Keyboard" (docs/SHELL-P4.md); P5's "Idle" and "Screensaver" (the Rust shell's own: the idle policy and
+/// the screensaver, docs/SHELL-P5.md); "Settings" (HyperDE's settings, docs/SETTINGS.md).
 pub fn load_module(shell: &Shell, name: &str) -> Option<Result<Rc<dyn Module>, hypertk::Error>> {
     match name {
         "Wallpaper" => Some(Wallpaper::new(shell).map(|module| module as Rc<dyn Module>)),
@@ -82,16 +83,11 @@ pub fn load_module(shell: &Shell, name: &str) -> Option<Result<Rc<dyn Module>, h
         "PowerMenu" => Some(PowerMenu::new(shell).map(|module| module as Rc<dyn Module>)),
         "AppDrawer" => Some(AppDrawer::new(shell).map(|module| module as Rc<dyn Module>)),
         "Home" => Some(Home::new(shell).map(|module| module as Rc<dyn Module>)),
-        "Recents" => Some(
-            Recents::new(shell, &shell.overview_gesture).map(|module| module as Rc<dyn Module>),
-        ),
-        "Navigation" => Some(
-            Navigation::new(shell, &shell.overview_gesture).map(|module| module as Rc<dyn Module>),
-        ),
         "Lock" => Some(Lock::new(shell).map(|module| module as Rc<dyn Module>)),
         "Keyboard" => Some(Keyboard::new(shell).map(|module| module as Rc<dyn Module>)),
         "Idle" => Some(IdleModule::new(shell).map(|module| module as Rc<dyn Module>)),
         "Screensaver" => Some(ScreensaverModule::new(shell).map(|module| module as Rc<dyn Module>)),
+        "Settings" => Some(SettingsModule::new(shell).map(|module| module as Rc<dyn Module>)),
         _ => None,
     }
 }
@@ -141,12 +137,31 @@ pub struct ShellRoot {
     dialogs: RefCell<Option<Rc<Dialogs>>>,
 }
 
+/// How long building a screen's windows or a module may take before it is logged: inside HyperWM it runs on the
+/// compositor's thread, which answers nothing meanwhile (its IPC included).
+const SLOW_START_STEP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Runs one building step and logs it ("building the module Screensaver took 900 ms") when it took
+/// [`SLOW_START_STEP`] or longer.
+pub(crate) fn timed<T>(what: &str, step: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let value = step();
+    let took = started.elapsed();
+    if took >= SLOW_START_STEP {
+        log::info!("building {what} took {} ms", took.as_millis());
+    }
+    value
+}
+
 impl ShellRoot {
     pub fn new(shell: &Shell) -> Result<Rc<ShellRoot>, hypertk::Error> {
         let screens = {
             let context = shell.clone();
             hypertk::per_screen(shell.app(), move |screen| {
-                ScreenSlot(match ScreenShell::new(&context, screen) {
+                let made = timed(&format!("the screen {}", screen.name()), || {
+                    ScreenShell::new(&context, screen)
+                });
+                ScreenSlot(match made {
                     Ok(screen_shell) => Some(screen_shell),
                     Err(error) => {
                         log::error!("{}: {error}", screen.name());
@@ -158,7 +173,7 @@ impl ShellRoot {
         let dock_defaults = DockDefaults::new(shell);
         let mut modules: Vec<Rc<dyn Module>> = Vec::new();
         for name in wanted_modules(shell) {
-            match load_module(shell, &name) {
+            match timed(&format!("the module {name}"), || load_module(shell, &name)) {
                 None => log::warn!("no module {name}"),
                 Some(Err(error)) => log::error!("{name}: {error}"),
                 Some(Ok(module)) => modules.push(module),
@@ -216,17 +231,16 @@ mod tests {
         for name in ["", "Nope"] {
             assert!(load_module(&shell, name).is_none(), "{name}");
         }
-        // P3's, P4's and P5's modules make no windows on a headless context (docs/SHELL-P3.md section 3,
-        // docs/SHELL-P4.md, docs/SHELL-P5.md).
+        // P3's, P4's and P5's modules and the settings make no windows on a headless context (docs/SHELL-P3.md
+        // section 3, docs/SHELL-P4.md, docs/SHELL-P5.md, docs/SETTINGS.md).
         for name in [
             "AppDrawer",
             "Home",
-            "Recents",
-            "Navigation",
             "Lock",
             "Keyboard",
             "Idle",
             "Screensaver",
+            "Settings",
         ] {
             let module = load_module(&shell, name).unwrap_or_else(|| panic!("{name} is wired"));
             let module = module.unwrap_or_else(|error| panic!("{name}: {error}"));

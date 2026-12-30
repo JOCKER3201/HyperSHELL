@@ -111,9 +111,13 @@ impl AppMenu {
         if let Some(entry) = entry {
             for action in &entry.entry().actions {
                 let run = {
-                    let (home_items, entry, id) =
-                        (home_items.clone(), entry.clone(), action.id.clone());
-                    Rc::new(move || home_items.launch(&entry, Some(&id))) as Rc<dyn Fn()>
+                    let (home_items, entry, id, screen) = (
+                        home_items.clone(),
+                        entry.clone(),
+                        action.id.clone(),
+                        self.profile.screen.name.clone(),
+                    );
+                    Rc::new(move || home_items.launch(&entry, Some(&id), &screen)) as Rc<dyn Fn()>
                 };
                 rows.push(MenuAction {
                     label: action.name.clone(),

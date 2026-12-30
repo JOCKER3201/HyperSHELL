@@ -67,7 +67,7 @@ impl IdleSystem {
         this
     }
 
-    /// [`IdleSystem::connect`] on `Bus::system()`, once it answers (the policy's client backend; without a system
+    /// [`IdleSystem::connect`] on `Bus::system()`, once it answers (the policy's D-Bus backend; without a system
     /// bus, logged, it stays on AC with nothing blocked).
     pub(crate) fn connect_system(session: Option<&str>) -> Rc<IdleSystem> {
         let this = IdleSystem::unbound(session);

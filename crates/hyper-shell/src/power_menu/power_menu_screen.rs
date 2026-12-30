@@ -604,7 +604,8 @@ impl MenuContent {
         card.anchors().fill(Some(&effect.item));
         {
             let profile = profile.clone();
-            card.radius.bind(move || profile.dp(28.0) as f32);
+            card.radius
+                .bind(move || profile.surface_radius(28.0) as f32);
         }
         {
             let theme = theme.clone();

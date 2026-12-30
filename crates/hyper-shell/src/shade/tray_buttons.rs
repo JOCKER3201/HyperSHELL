@@ -5,7 +5,7 @@
 // The system tray in the toolbar of quick settings, beside the edit button and the power menu: the StatusNotifierItem
 // icons of the apps that keep one, after DankMaterialShell's SystemTrayBar. A click or a tap runs the app's main action
 // (an item that is only a menu opens it); the right button, the menu key, or a finger resting on it (which HyperDE's
-// Hyprland turns into a right click) opens its menu in the shade's item menu, which takes no grab; the middle button
+// HyperWM turns into a right click) opens its menu in the shade's item menu, which takes no grab; the middle button
 // runs its secondary action, the wheel scrolls it, hovering shows its tooltip. What does not fit in `max_width` waits
 // behind a "more" button, whose list runs an item's main action on a click and opens its menu on a right click.
 //
@@ -1006,7 +1006,7 @@ impl Tooltip {
         let bubble = Rectangle::new();
         bubble.visible.set(false);
         bubble.z.set(1000.0);
-        cloned!(profile => bubble.radius.bind(move || profile.dp(4.0) as f32));
+        cloned!(profile => bubble.radius.bind(move || profile.surface_radius(4.0) as f32));
         cloned!(theme => bubble.color.bind(move || theme.inverse_surface.get()));
         let label = icon::text(shell);
         bubble.add_child(&label);

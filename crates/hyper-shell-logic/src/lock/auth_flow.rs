@@ -10,8 +10,6 @@
 // maps it); `String(text ?? "").replace(/:\s*$/, "").trim()` is `prompt_question`. Nothing about the password is ever
 // logged.
 
-use serde_json::Value;
-
 use crate::js::{is_space, trim};
 
 // The password check's states and what moves between them, kept free of QML so that it can be tested on its own
@@ -200,29 +198,6 @@ pub fn caps_lock_from_key(text: &str, shift: bool) -> Option<bool> {
     }
     let is_upper = text == upper;
     Some(if shift { !is_upper } else { is_upper })
-}
-
-// Caps Lock from Hyprland's device list (hyprctl -j devices): the main keyboard's, else any keyboard's; null when
-// unknown.
-pub fn caps_lock_from_devices(text: &str) -> Option<bool> {
-    let devices: Value = serde_json::from_str(text).ok()?;
-    let empty = Vec::new();
-    let keyboards = devices
-        .get("keyboards")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
-    let caps = |keyboard: &Value| keyboard.get("capsLock").and_then(Value::as_bool);
-    if let Some(main) = keyboards.iter().find(|keyboard| {
-        keyboard.get("main").and_then(Value::as_bool) == Some(true) && caps(keyboard).is_some()
-    }) {
-        return caps(main);
-    }
-    let known: Vec<bool> = keyboards.iter().filter_map(caps).collect();
-    if known.is_empty() {
-        None
-    } else {
-        Some(known.contains(&true))
-    }
 }
 
 /// The authenticator (PamAuthenticator.qml): `start` begins a conversation and says whether it did, `respond`
@@ -532,7 +507,6 @@ impl<A: Authenticator> AuthController<A> {
 mod tests {
     use super as auth_flow;
     use super::{AuthController, AuthEvent, Authenticator};
-    use serde_json::json;
 
     // Plays PAM's part: records what it is asked and answers when the test says so.
     #[derive(Default)]
@@ -885,18 +859,6 @@ mod tests {
         assert_eq!(auth_flow::caps_lock_from_key("1", false), None);
         assert_eq!(auth_flow::caps_lock_from_key("", false), None);
         assert_eq!(auth_flow::caps_lock_from_key("Ä", false), Some(true));
-        let devices = json!({ "keyboards": [{ "name": "a", "capsLock": false, "main": false }, { "name": "b", "capsLock": true, "main": true }] });
-        assert_eq!(
-            auth_flow::caps_lock_from_devices(&devices.to_string()),
-            Some(true)
-        );
-        let any = json!({ "keyboards": [{ "capsLock": false }, { "capsLock": true }] });
-        assert_eq!(
-            auth_flow::caps_lock_from_devices(&any.to_string()),
-            Some(true)
-        );
-        assert_eq!(auth_flow::caps_lock_from_devices("{}"), None);
-        assert_eq!(auth_flow::caps_lock_from_devices("not json"), None);
     }
 
     // `String(text).replace(/:\s*$/, "").trim()`

@@ -10,9 +10,17 @@ implement the closest working form, keep the other owners' files compiling, and
 report it under `contract_issues`. `docs/SHELL.md` (sections 3 to 19: the
 conventions, the context, the adapters, windows, IPC, dev hooks, logging, tests)
 applies to P3 unchanged, with HyperTK's `docs/API.md` section 2 and
-`docs/api/hypertk.md` section 10. The reference is the QML shell's working tree as
+`docs/api/hypertk.md` section 10. The reference is the QML original's working tree as
 it is now (`../hyper-shell`, uncommitted changes included: Navigation's "home"
 outcome, RecentsWindow's homing, HomeOverlayWindow's keyboard hold).
+
+**Fleet 5 (the shell runs only inside HyperWM).** Recents and navigation are HyperWM's now: its overview and its
+navigation gesture replace the shell's `Recents` and `Navigation` modules, which are removed (docs/SHELL-P7.md
+sections 3 and 5). This contract is kept for the parts that stay (all apps, the home overlay and desktop, drag and
+drop, sections 4 to 8 and 11 to 13 for those modules) and, for sections 9 and 10, as the record of the QML original's
+behaviour; their files, rig tests (`tests/rig_recents.rs`, `tests/rig_navigation.rs`) and windows no longer exist.
+Home is HyperWM's own home (docs/SHELL.md section 36), not the shell's driver described where this text mentions
+the special workspace. The comparison with the QML original is removed (docs/SHELL.md section 19).
 
 Contents: 1 Scope, 2 Ownership, 3 Conventions, 4 Windows, 5 IPC, 6 Dev hooks,
 7 Presses, gestures and thresholds, 8 Drag and drop, 9 The overview and its
@@ -75,10 +83,10 @@ The shared files (`main.rs`, `context.rs`, `shell.rs`, `screen_shell.rs`,
 `crates/hyper-shell/Cargo.toml`) are `p2-core`'s; what P3 needs there is
 section 12. `docs/SHELL.md` is final in the build phase (R6 is applied).
 The files of P1's finished fixes agent (`core/home_items.rs`,
-`widgets/icon.rs`, `tests/rig_compare.rs`, `tests/common/`, `xtask/`) are
+`widgets/icon.rs`, `tests/common/`, `xtask/`) are
 final and not touched by P3 (`services/battery.rs` is p2-core's). P3
 builders put their fixtures under `tests/fixtures/<slug>/` (the navigation
-recordings: `tests/fixtures/p3-drawer-navigation/navigation/`) and test
+recordings: `tests/fixtures/p3-drawer-navigation/navigation/`, removed in fleet 5 with the navigation) and test
 helpers beyond `tests/common` in their own `tests/<slug>_support/`.
 
 **Sequencing with p2-core.** The crate is one binary: a line that names an item
@@ -126,7 +134,7 @@ handlers, enums, headers). In addition:
   `PointHandler`s (+ `HoverHandler` for `cursorShape`, `TapHandler` for
   `clicked`). HyperTK's handler tells a cancel from a release, so the QML's
   `pointerLifted`/`settleLift` (DrawerContent) is not needed: PORT line.
-  `services::hyprland::CANCEL_LONG_PRESS_DISPATCH` is dispatched where the QML
+  `services::hyperwm::CANCEL_LONG_PRESS_DISPATCH` is dispatched where the QML
   dispatches it: a finger's press on all apps, every press of the home
   overlay's pointer area and every touch on it, a finger's press on a window in
   the overview.
@@ -143,7 +151,7 @@ handlers, enums, headers). In addition:
   `PauseAnimation`/`FrameAnimation` HyperTK's; `Behavior` `Prop::behavior`.
 - **JSON answers** are written with `ipc::js_json` (JSON.stringify's member order
   and numbers); objects keep the QML's member order.
-- **Qt's drag distance**: the QML shell runs on dux-qt-runtime, which sets
+- **Qt's drag distance**: the QML original runs on dux-qt-runtime, which sets
   `QStyleHints::startDragDistance` to 8 (Android's TOUCH_SLOP; its
   `launch.cpp`). Where the QML reads `Qt.styleHints.startDragDistance`
   (RecentsWindow), it is 8.
@@ -158,8 +166,8 @@ transparent, exclusive zone -1 (`ExclusionMode.Ignore`).
 |---|---|---|---|---|---|---|---|
 | DrawerWindow | app_drawer/drawer_window.rs | Overlay | all | Exclusive while all apps holds the keyboard (`holds_keyboard` = `ShellState::drawer_holds_keyboard`: taken once it is opening or open, given up once it is closing or closed, kept as it was while a finger drags it, so a drag from closed does not take it; docs/NEXT-PORT.md 4.4); else None | `profile::pixels_inside(cutout)` (cutout = `drawerGeometry(progress).drawer`) | `hyper-shell:appdrawer` | `drawerState != Closed \|\| progress > 0 \|\| dragSource` (an icon lifted from all apps here is dragged or flies) |
 | HomeOverlayWindow | home/home_overlay_window.rs | Overlay | all | Exclusive while `takesKeyboard` = `(folderHere \|\| dialogHere \|\| (menuHere && menuFromKeyboard && !dragHere)) && !drawerOpen`; else None | `inputRect` minus `keyboardRect` (x, y floored, width, height ceiled): the whole window for the dialog, a feeding drag, or a menu outside a drag; nothing during a drag or without a folder; else the union of the work area and the folder panel | `hyper-shell:home` | `dragHere \|\| desktopShown \|\| folderHere \|\| dialogHere \|\| menuHere \|\| toast.shown \|\| dragView.visible` |
-| RecentsWindow | recents/recents_window.rs | Overlay | all, margins top `round(area.y)`, left `round(area.x)`, right `round(screen width - area.x - area.width)`, bottom `round(screen height - area.y - area.height)` (area = work area) | Exclusive while open and not launching or closing; OnDemand while `handBackOnDemand`; else None | whole window | `hyper-shell:recents` | `open \|\| phase != Closed` |
-| NavigationWindow | navigation/navigation_window.rs | Overlay | left, right, bottom; height `ceil(showsCard ? min(screen height, cardRoom + band) : band)` | None | empty (never takes input) | `hyper-shell:navigation` | `showsHandle \|\| showsCard` |
+| RecentsWindow | recents/recents_window.rs | Overlay | all, margins top `round(area.y)`, left `round(area.x)`, right `round(screen width - area.x - area.width)`, bottom `round(screen height - area.y - area.height)` (area = work area) | Exclusive while open and not launching or closing; OnDemand while `handBackOnDemand`; else None | whole window | `hyper-shell:recents` (removed in fleet 5) | `open \|\| phase != Closed` |
+| NavigationWindow | navigation/navigation_window.rs | Overlay | left, right, bottom; height `ceil(showsCard ? min(screen height, cardRoom + band) : band)` | None | empty (never takes input) | `hyper-shell:navigation` (removed in fleet 5) | `showsHandle \|\| showsCard` |
 
 One layer's surfaces stack by mapping order: the home overlay is mapped anew for
 each drag so that it stands above all apps' window (QML comment kept). The
@@ -181,11 +189,11 @@ exactly. "dev" = answers `HYPER_SHELL_DEV is not set` without
 |---|---|
 | `toggle(output: string): void` | `toggleAppDrawer(output)` |
 | `search(text: string): void` | `requestedQuery = text`; opens all apps where it is open and not closing, else on the focused screen; `queryRequested` (the open content applies it) |
-| `state(): string` | `{"open": appDrawerScreen, "screens": {NAME: {"state": NAME_OF_STATE, "progress": round(p * 1000) / 1000}}}` for every window |
+| `state(): string` | `{"open": appDrawerScreen, "screens": {NAME: {"state": NAME_OF_STATE, "progress": round(p * 1000) / 1000}}}` for every window; a screen whose content exists also has `grid`: `{x, width, columns, areaX, areaWidth, availableX, availableWidth, slotWidth, screenHeight}` in logical pixels (not in the QML) |
 | `drag(output: string, x: real, y: real, dx: real, dy: real, ms: int): string` | dev; `no screen OUTPUT`; the surface by `drag_surface(drawerGeometry(progress), frame, x, y)` (navigation: the frame's pull to the navigation, the lowest `max(bottom band, gesture height)` where it lies over the bottom band or the dock; dock, drawer, desktop; edge: the frame's band beyond a dock on a side edge, between the top and the bottom bands; else `that is the frame's band`); a running player is released first; press, then moves every 16 ms over `max(1, round(ms / 16))` steps and a release; no movement: press and release at once; answers the surface |
 | `hold(output: string, progress: real): string` | dev; `no screen OUTPUT`; not dragging: `beginDrawerDrag` (false: `locked`) and the progress it started from; `dragDrawer((progress - start) * drawerTravel)`; answers `STATE P` (`toFixed(3)`) |
 | `letgo(output: string, velocity: real): string` | dev; `no screen OUTPUT`; `not held` unless dragging; `endDrawerDrag(velocity * pxPerDp)`; answers the state's name |
-| `key(name: string): string` | dev; `all apps is not open` without an open window with content; `unknown key NAME` (names: `escape enter up down left right tab menu`); `DrawerContent::handle_key`; `ok` |
+| `key(name: string): string` | dev; `all apps is not open` without an open window with content; `unknown key NAME` (names: `escape enter up down left right tab menu`); `DrawerContent::handle_key`; `ok`. On a window without a `wl_surface` (the embedded shell) the key goes to `DrawerContent::handle_played_keysym`; while a folder or a menu is open it goes to `handle_key` with the surface of the window's last keyboard enter, and without one the answer is `NAME needs the window's surface or its keyboard focus while a folder or a menu is open` |
 
 **`home`** (Home.qml; finger surfaces by `home_desktop::surface_at` with the
 overlay's `inputRect` while it is mapped and not empty; a finger landing in the
@@ -194,7 +202,7 @@ press, keyboard tap)`)
 
 | function | answer |
 |---|---|
-| `state(): string` | not dev-gated: `{"drag": {screen, phase, item, source, x: round, y: round, target, desktopVisible, desktopScreen, acceptingItem, reorderPreview, lastResult}, "desktop": {NAME: {grid: {columns, rows, originX, originY, cellWidth, cellHeight, iconSize}, outline, items: [{id, kind, app, name, col, row, rect}]}}, "dock": {NAME: {items: [{id, kind, app, rect}], rect, room}}, "dockItems", "folders": {ID: {name, items, container}}, "allAppsFolders", "openFolder": {screen, folderId, host, panelRect, cells: [{itemId, rect}]} or null, "dropBar": {screen, buttons: [{name, rect}], selected} or null, "menu": {screen, title, actions, rect} or null, "dialog": {screen, item, kind, name} or null, "toast": {screen, text} or null, "uninstall": lastOutcome}`; rects through `plain_rect` (tenths); the JS objects as JSON.stringify writes them (Target's members as dragTargets.js builds them; `DropOutcome` as `{action, itemId, animation, to, duration, target}`) |
+| `state(): string` | not dev-gated: `{"drag": {screen, phase, item, source, x: round, y: round, target, desktopVisible, desktopScreen, acceptingItem, reorderPreview, lastResult}, "desktop": {NAME: {grid: {columns, rows, originX, originY, cellWidth, cellHeight, iconSize}, outline, items: [{id, kind, app, name, col, row, rect}]}}, "dock": {NAME: {items: [{id, kind, app, rect}], rect, room}}, "dockItems", "folders": {ID: {name, items, container}}, "allAppsFolders", "openFolder": {screen, folderId, host, panelRect, cells: [{itemId, rect}]} or null, "dropBar": {screen, buttons: [{name, rect}], selected} or null, "menu": {screen, title, actions, rect} or null, "dialog": {screen, item, kind, name} or null, "toast": {screen, text} or null, "uninstall": lastOutcome, "keyboard": {NAME: {takes, windowActive, nameFieldFocus, nameFieldActiveFocus}}}` (the keyboard per home overlay, not in the QML); rects through `plain_rect` (tenths); the JS objects as JSON.stringify writes them (Target's members as dragTargets.js builds them; `DropOutcome` as `{action, itemId, animation, to, duration, target}`) |
 | `press(output, x, y)`, `longpress(output, x, y)` | dev; `no screen OUTPUT`, `that is the frame's band`; the surface |
 | `move(x, y, ms)` | dev; `the finger is not down`; a running mover jumps to its end first; `moving` |
 | `release()` | dev; `the finger is not down`; the last result as JSON if the release produced one, else `released in place: the popup stays` (it was a pre-drag) or `released` |
@@ -207,7 +215,7 @@ press, keyboard tap)`)
 | `folder(output, itemId)` | dev; `no screen OUTPUT`; `not a placed folder`; opens it with its icon rect (desktop grid, dock zone item, all apps zone cell); the host or `not a folder` |
 | `closeFolder()` | dev; `ok` |
 | `confirm(answer)` | dev; `no dialog`; `confirm_uninstall(answer == "yes")`; `ok` |
-| `key(name)` | dev; `unknown key NAME` (`escape enter up down left right tab`); `the home overlay does not take the keyboard`; Enter in the folder's name field commits the name; else `HomeOverlay::handle_key`; `ok` |
+| `key(name)` | dev; `unknown key NAME` (`escape enter up down left right tab`); `the home overlay does not take the keyboard`; Enter in the folder's name field commits the name; else `HomeOverlay::handle_key` with a key event that names the window's `wl_surface` or, inside the compositor, the surface of the window's last keyboard enter (`HomeOverlayWindow::key_surface`), and `the home overlay's window has no surface to name in a key event yet` with neither; `ok` |
 | `type(text)` | dev; `no name field has the keyboard`; inserts at the cursor; `ok` |
 | `clear()` | dev; commits `home_items::empty()`: `ok` or `the settings are not read yet` |
 
@@ -235,8 +243,8 @@ without an open window)
 |---|---|---|
 | `HYPER_SHELL_DEV=1` (`DevHooks::dev`) | the four modules | their dev functions (section 5) |
 | `HYPER_SHELL_FLATPAK` | home/uninstaller.rs (read in `new`) | the flatpak program (default `flatpak`) |
-| `HYPER_SHELL_HYPRCTL` (`DevHooks::hyprctl`) | core/workspace_rules.rs | a stand-in run as `PROGRAM -j workspacerules` (`services::hyprland::run_stand_in`); unset: the IPC request `j/workspacerules` |
-| `HYPRLAND_INSTANCE_SIGNATURE` (`DevHooks::in_hyprland`) | core/workspace_rules.rs | outside Hyprland nothing is read |
+| `HYPER_SHELL_HYPERCTL` (`DevHooks::hyperctl`; removed in fleet 5, the shell runs inside HyperWM) | core/workspace_rules.rs | a stand-in run as `PROGRAM -j workspacerules` (`services::hyperwm::run_stand_in`); unset: the IPC request `j/workspacerules` |
+| `HYPERWM_INSTANCE_SIGNATURE` (`DevHooks::in_hyperwm`) | core/workspace_rules.rs | outside HyperWM nothing is read |
 | `XDG_DATA_HOME`, `HOME` | home/uninstaller.rs | the AppImage entries' directory (`uninstall::app_image_desktop_dir`) |
 
 ## 7. Presses, gestures and thresholds
@@ -279,6 +287,23 @@ search field, hover disarmed. On a large screen (`mode != Phone`) a tap beside
 the columns (`min(headerX, gridX)`..`max(headerX + headerWidth, gridX +
 gridWidth)`) closes all apps, only for a tap that began while all apps was open
 and no drag was on (`armed`).
+
+**All apps' grid width** (a departure from the QML original, SHELL.md section
+19): `all_apps_layout::layout_for_screen` takes the grid's box as `min(available
+width, output height x 16 / 9)` and centres it (`(available width - box width) /
+2` plus the content inset). When the box is the whole available width (a screen
+of 16:9 or narrower) the layout is `layout`'s, the QML original's rule and the
+phone's. On a wider screen the grid is laid out as `layout` lays it out for an
+area of the box's width on a screen of the box's width, so that the columns,
+cells and icons are those a 16:9 screen of that height has (a tablet's cells
+fill the box, a desktop's keep their 88 dp and the columns the box holds); the
+grid and the header are centred in the box, the header's width is the box's less
+16 dp on each side (the search field's gap to the left and right edges equals its
+gap to the top edge, `headerY`, in every mode), and `content` and
+`sheet` stay the whole area. `gridX` and `gridWidth` above, and so the tap beside
+the columns and the drag zones beside the list, are the centred grid's. The rule
+is pure and unit tested in hyper-shell-logic; the shell's `DrawerContent`
+metrics only bind to it.
 
 **All apps' drag zones** (DrawerDragZone, four: header `[0, gridY)`, start
 `[0, gridX)` beside the list, end beyond the list, list over the grid): a
@@ -342,7 +367,7 @@ another desk it lights that desk (`dropIndex`); near the row's ends (`dp(72)`)
 the row scrolls every 16 ms by `dp(14) * max(0.2, depth)`; let go:
 `motion::carry_outcome` (a mouse: Move over a desk, else Back): Move, Throw
 (flies 250 ms OutCubic to the next desk that way, `nearest_toward`), Close (flies
-up and fades 250 ms InCubic, then Hyprland's close request), Back. The wheel:
+up and fades 250 ms InCubic, then HyperWM's close request), Back. The wheel:
 `recents_layout::wheel_step` with a 150 ms guard, the larger of the two
 `angleDelta` axes, `switch_desk`. Springs (`Spring`, `motion::*`): REFLOW for the
 tiles' places, SCROLL for the scroller, DISMISS, NEW_DESK (a new desk springs in
@@ -445,16 +470,20 @@ Enter/Uninstall yes, Left/Backtab → Cancel, Right/Tab → Uninstall).
 
 ## 9. The overview and its thumbnails
 
+*Fleet 5: not part of the shell any more. HyperWM's overview is the overview; the dock's overview button and the IPC
+call `shell recents` hand over to HyperWM's `overview toggle OUTPUT` dispatcher (docs/SHELL-P7.md section 5). What follows is
+the contract as it was built, kept as the record of the QML original's overview.*
+
 **Desks.** The store (`Recents`) holds the pending desks (`add_desk` keys
 `new:<token>`, tokens from 1) and resolves them over every monitor
 (`recents_layout::resolve_pending(workspaceList, entries sorted by token,
 range_of = WorkspaceRules::range)`). A window's `desks` = `recents_layout::desks(
 workspaceList, windows, screen, activeWorkspaceId, pending, dismissedDesks)`,
-joined with `WindowEntry`s by address. The inputs are the Hyprland adapter's
+joined with `WindowEntry`s by address. The inputs are the HyperWM adapter's
 new items (section 12): `workspaces` → `Workspace { id, name: Some(name),
 monitor: Some(monitor) }`; `clients` placed in the area (`at - monitor place -
 area origin`, `size`); `monitor_places` for the screen's origin and active
-workspace. `refresh()` is `HyprlandState::refresh_monitors()` (the service
+workspace. `refresh()` is `HyperwmState::refresh_monitors()` (the service
 re-fetches every model). An `openwindow` event while open fades the overview
 out.
 
@@ -470,14 +499,13 @@ The settle easing: emphasized → `PathInterpolator::from_qml_bezier_curve(
 EMPHASIZED)`, accelerateDecelerate → InOutSine, overshoot → OutBack 1.2,
 launch → OutCubic (336 ms), decelerate → OutQuad. Chrome fades in 150 ms;
 fade-out 200 ms InCubic; the add-desk content 33 ms pause, 50 ms out, create,
-33 ms, 50 ms in. While the overview holds the keyboard Hyprland focuses no
+33 ms, 50 ms in. While the overview holds the keyboard HyperWM focuses no
 window: launching another desk or leaving after a switch hands the keyboard back
 on demand and focuses a window 120 ms after it went (`focusTimer`: the launch
-window or `recent_window_on`). Dispatches (Lua form, `recents_window::*_dispatch`,
-`lua_string`): `hl.dsp.focus({ workspace = N })`, `hl.dsp.focus({ monitor =
-"NAME" })`, `hl.dsp.focus({ window = "address:0xA" })`,
-`hl.dsp.window.close({ window = "address:0xA" })`, `hl.dsp.window.move({
-workspace = N, window = "address:0xA", follow = false })`. While a swipe drives
+window or `recent_window_on`). Dispatches (HyperWM's classic form,
+`recents_window::*_dispatch`): `workspace N`, `focusmonitor NAME`,
+`focuswindow address:0xA`, `closewindow address:0xA`,
+`movetoworkspacesilent N,address:0xA`. While a swipe drives
 the overview, `OverviewGesture.length` is bound to `dragLength` (the QML
 `Binding { when: phase === "gesture" }`: when it ends the previous value is
 restored).
@@ -488,7 +516,7 @@ pictures arrived (`anchorPictured`), or a desk without windows after the first
 
 **Thumbnails** (`thumbnails.rs`, new): one `hypertk_svc_wayland::Capture` per
 Recents module on the app's connection; `Thumbnails::window(address, live)` is
-`Capture::live(CaptureSource::HyprlandWindow(u64::from_str_radix(address, 16)),
+`Capture::live(CaptureSource::HyperwmWindow(u64::from_str_radix(address, 16)),
 LiveOptions { paint_cursor: false, live })` wrapped in a `Thumbnail` (texture
 and `stopped`). DeskTile's miniature shows it in a `hypertk::CaptureView`
 (`source`, width `min(miniature width, height * aspect)`, aspect from
@@ -502,7 +530,7 @@ the same address while held. Nothing is made up: a window that gave no picture
 shows its icon.
 
 **Tiles** (DeskTile): radius `min(dp(28), short side / 6)`, blended from the
-frame radius with progress; window radius `HyprlandDecoration.rounding` when
+frame radius with progress; window radius `WindowDecoration.rounding` when
 known else 16 dp; decorations `clamp(progress * 2 - 1, 0, 1)`; carousel scale
 `1 - (1 - curveScale(...)) * progress` on small screens; header 30 dp with an
 18 dp icon (roomy from 96 dp: title 12 dp and, for a pointer hovering the
@@ -513,9 +541,15 @@ pointer; scrim 0.45 under a carried window; "No recent items" with no desks.
 
 ## 10. Navigation
 
-Navigation follows `HyprlandState::raw_event`'s `Event::Unknown { name:
-"bottomswipe", data }` (HyperDE's patched Hyprland reports a finger's swipe from
-a touchscreen's bottom edge; nothing else produces it) and plays `navigation
+*Fleet 5: not part of the shell any more. HyperWM's navigation gesture (the bottom-edge swipes, with its home and
+overview outcomes) does this work, and the shell follows its `Navigation`, `Overview` and `Home` events
+(docs/SHELL-P7.md section 5). What follows is the contract as it was built, kept as the record of the QML original's
+navigation.*
+
+Navigation follows `HyperwmState::raw_event`'s `Event::Unknown { name:
+"bottomswipe", data }` (HyperWM reports a finger's swipe from a touchscreen's
+bottom edge as its own socket2 event, crates/compositor/src/ipc/s2/s2.rs;
+nothing else produces it) and plays `navigation
 swipe`/`replay` data the same way (`handle`). Locked: nothing. `begin`: a new
 gesture, the screen's profile (its `pxPerDp`, height; without a profile the
 screen's height from `shell.screens`, else 0), `overviewOpen`, `liveTile =
@@ -615,7 +649,7 @@ controller:
   OverviewGesture::new();`; `into_context` moves it;
 - `ShellContext::new` passes `Some(screens.clone())`, `headless` passes `None`.
 
-**R3. `src/services/hyprland.rs`** — what the overview reads of
+**R3. `src/services/hyperwm.rs`** — what the overview reads of
 `Hyprland.workspaces`, `Hyprland.toplevels` and the monitors:
 
 ```rust
@@ -659,7 +693,7 @@ pub struct MonitorPlace {
 }
 ```
 
-`HyprlandState` gets `pub workspaces: Prop<Vec<WorkspaceInfo>>`, `pub clients:
+`HyperwmState` gets `pub workspaces: Prop<Vec<WorkspaceInfo>>`, `pub clients:
 Prop<Vec<ClientInfo>>`, `pub monitor_places: Prop<Vec<MonitorPlace>>` (empty
 without a backend; tests set them), filled in `apply_change` from the service's
 `workspaces()`, `clients()` (in the service's order) and `monitors()`: all three
@@ -673,8 +707,8 @@ window"): a private `close: Rc<dyn Fn()>` in `ToplevelData`;
 `pub fn new_with_close(id, app_id, title, activated, screens, activate, close)
 -> Toplevel` beside `new` (which keeps its signature, its close doing nothing);
 `pub fn close(&self)`; the foreign-toplevel backend's close calls
-`hypertk_svc_wayland::Toplevel::close`, the Hyprland-clients fallback dispatches
-`hl.dsp.window.close({ window = "address:0x<hex>" })`.
+`hypertk_svc_wayland::Toplevel::close`, the HyperWM-clients fallback dispatches
+`closewindow address:0x<hex>`.
 
 **R5. Manifests** — nothing left: `rustix` (`process`, for the uninstaller's
 effective user) is what P3 needed, and P2's contract has added it (root
@@ -798,7 +832,7 @@ shells.
   handler as Return, Left/Right/Home/End.
 - `navigation`: every `tst_navigation_gesture` case is P0's; here: `handle` of
   begin/move/end sequences gives `target` and the actions (OpenOverview toggles
-  recents, Home without live tile goes home, Switch dispatches the Lua strings
+  recents, Home without live tile goes home, Switch dispatches the classic strings
   through the headless adapter's `dispatched()`, after 260 ms with an overlay
   open); the stall timer pauses at 300 ms; `KeyboardState::request_hide("back")`
   only for outcomes other than None on the keyboard's screen; locked ignores
@@ -809,7 +843,7 @@ shells.
 - `tests/rig_app_drawer.rs`: `ipc shell drawer` maps `hyper-shell:appdrawer`
   on the overlay layer and `appdrawer state` reaches open with progress 1;
   `appdrawer search "Rig F"` then `appdrawer key enter` starts `Rig Files`
-  (`hyprctl clients -j` shows `org.example.RigFiles`) and closes all apps; typing
+  (`hyperctl clients -j` shows `org.example.RigFiles`) and closes all apps; typing
   with `hypertk-keyboard` filters the same way; with 40 fixture applications a
   `hypertk-pointer` wheel scroll over the grid moves it (the screenshot's cells
   shift up, the header's line appears); a
@@ -821,9 +855,9 @@ shells.
   `gesture`'s thresholds, never recordings of this machine): a slow swipe up
   with a rest opens the overview (`hyper-shell:recents` maps, `recents state`
   open), a fast one goes home (the wallpaper in the overlay layer), along the
-  edge switches windows between two fixture clients (`hyprctl activewindow`);
+  edge switches windows between two fixture clients (`hyperctl activewindow`);
   `navigation replay` with a fixture recording under
-  `tests/fixtures/p3-drawer-navigation/navigation/`. (`hypertk-pointer` cannot drive navigation:
+  `tests/fixtures/p3-drawer-navigation/navigation/` (removed in fleet 5 with the navigation). (`hypertk-pointer` cannot drive navigation:
   only a touchscreen produces `bottomswipe`; this is the closest working form.)
 
 **p3-home**
@@ -893,11 +927,12 @@ shells.
 - `spring`: steps equal `motion::step` with `min(64, dt)` frame by frame (first
   frame 16.67 ms); settles at the threshold and emits once; `jump`, `animate`
   with velocity, `offset`, `animated` off.
-- `workspace_rules`: replies of `j/workspacerules` through the headless
-  adapter's requests (and a fixture stand-in program for `HYPER_SHELL_HYPRCTL`)
+- `workspace_rules`: the rules (`j/workspacerules` replies through the headless
+  adapter's requests in this contract, and a fixture stand-in program for `HYPER_SHELL_HYPERCTL`, removed in fleet 5;
+  now the embedded host's `Host::workspace_rules`, contract 1.6, docs/SHELL-P7.md section 6)
   give `workspace_rules::ranges`; re-read on `configreloaded`,
   `monitoradded(v2)`, `monitorremoved(v2)`; a read asked during a read runs once
-  more; nothing outside Hyprland.
+  more; nothing outside HyperWM.
 - `recents`: `add_desk` keys and tokens, `remove_desk`, `keep_desk_number`,
   `clear_desks`, `resolved_desks` equal `resolve_pending` with the rules' ranges;
   `state_json` text; the IPC refusals; the played drag's steps and the hold's
@@ -926,11 +961,11 @@ shells.
 - `tests/rig_recents.rs`: two `hypertk-toplevel --animate --color` fixture
   clients; `ipc shell recents` maps `hyper-shell:recents`, `recents state` lists
   the desk with both windows, and the screenshot shows each window's colour
-  inside its miniature (positions from `recents state` tiles and `hyprctl
+  inside its miniature (positions from `recents state` tiles and `hyperctl
   clients` geometry scaled by the tile's scale) and changes between two shots
-  (live); `recents drag` up on the tile closes both windows (`hyprctl clients`
+  (live); `recents drag` up on the tile closes both windows (`hyperctl clients`
   no longer lists them); `recents add right` then a `hypertk-pointer` click on
-  the new desk switches to its workspace (`hyprctl activeworkspace`); Escape
+  the new desk switches to its workspace (`hyperctl activeworkspace`); Escape
   (`recents key escape`) returns to the desk.
 
 ## 16. Done
@@ -940,9 +975,8 @@ and every stub `allow` removed; `cargo build --offline -p hyper-shell` and
 `cargo test --offline -p hyper-shell` pass (its tests and everything that passed
 before); its files are clean under clippy `-D warnings` and the glibc check
 (rustup's musl toolchain); `cargo check --offline --workspace --all-targets`
-passes; its rig tests pass in the rig (`HYPERTK_RIG_HYPRLAND=<the Hyprland
-binary> cargo xtask rig run --instance <slug> -- cargo test --offline -p
-hyper-shell -- --ignored --test-threads=1`, the Hyprland path on the command line
-only); `cargo xtask license-check` and `check-glibc` pass. The result lists what
+passes; its rig tests pass in the rig (`cargo build -p hyper-shell -p hyper-settings`, then
+`cargo test --offline --locked -p hyper-shell -- --ignored --test-threads=1`: each test
+starts its own rig around the shell binary, docs/SHELL.md section 17); `cargo xtask license-check` and `check-glibc` pass. The result lists what
 passes with numbers and every contract issue, including any section-12 item that
 had not landed.

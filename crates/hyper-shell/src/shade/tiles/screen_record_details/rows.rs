@@ -255,12 +255,12 @@ impl OptionRow {
             });
         }
         let top = {
-            let (first, dp) = (first.clone(), dp.clone());
-            Memo::new(move || dp(if first.get() { 20.0 } else { 4.0 }) as f32)
+            let (first, profile) = (first.clone(), profile.clone());
+            Memo::new(move || profile.group_radius(first.get()) as f32)
         };
         let bottom = {
-            let (last, dp) = (last.clone(), dp.clone());
-            Memo::new(move || dp(if last.get() { 20.0 } else { 4.0 }) as f32)
+            let (last, profile) = (last.clone(), profile.clone());
+            Memo::new(move || profile.group_radius(last.get()) as f32)
         };
         round_group(&background, &top, &bottom);
         {
@@ -523,12 +523,12 @@ impl DetailsRow {
             item.height.bind(move || row_height.get() as f32);
         }
         let top = {
-            let (first, dp) = (first.clone(), dp.clone());
-            Memo::new(move || dp(if first.get() { 20.0 } else { 4.0 }) as f32)
+            let (first, profile) = (first.clone(), profile.clone());
+            Memo::new(move || profile.group_radius(first.get()) as f32)
         };
         let bottom = {
-            let (last, dp) = (last.clone(), dp.clone());
-            Memo::new(move || dp(if last.get() { 20.0 } else { 4.0 }) as f32)
+            let (last, profile) = (last.clone(), profile.clone());
+            Memo::new(move || profile.group_radius(last.get()) as f32)
         };
         round_group(&background, &top, &bottom);
         {
@@ -728,8 +728,10 @@ impl PillButton {
             });
         }
         {
-            let height = item.height.clone();
-            background.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (item.height.clone(), profile.clone());
+            background
+                .radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let (theme, filled) = (theme.clone(), filled.clone());

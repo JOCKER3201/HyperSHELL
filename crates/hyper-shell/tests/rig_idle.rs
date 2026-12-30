@@ -1,14 +1,14 @@
 // hyper-shell, no QML counterpart: rig tests of the shell's idle policy (docs/SHELL-P5.md sections 10 and 16): with
-// short timeouts the policy dims (the `hyper-shell:idle-fade` overlays), turns the displays off through Hyprland's
-// `dpms` dispatcher and wakes on input from `hypertk-pointer`; Keep awake and an org.freedesktop.ScreenSaver inhibitor
-// hold everything; the suspend stage reaches a fake logind on the rig's bus (the shell's system bus); the lock stage
+// short timeouts the policy dims (the `hyper-shell:idle-fade` overlays), turns the displays off through the compositor
+// (Host::set_output_power) and wakes on input from `hypertk-pointer`; Keep awake and an org.freedesktop.ScreenSaver
+// inhibitor hold everything; the suspend stage reaches a fake logind on the shell's private system bus; the lock stage
 // asks the lock screen (no Lock module here: only the log says so, the rig's session is never locked); the dim's
-// overlays follow screens that come and go (headless outputs made with `hyprctl output create headless`).
+// overlays follow screens that come and go (headless outputs made with `hyperctl output create headless`).
 //
-// Run in the rig (its own instance): HYPERTK_RIG_HYPRLAND=<Hyprland> cargo xtask rig run --instance idle-policy --
-// cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1, with the helper program as
-// `HYPERTK_POINTER`. The settings are written through `common::dconf_client` right after the start (the test's dconf
-// writer runs with the shell): every change applies at once and re-arms the stages.
+// Run: cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1, with HYPERTK_RIG_HYPERCTL
+// set (every shell start is a rig of its own, tests/common); the helper program as `HYPERTK_POINTER`. The settings
+// are written into the test's hyper-shell.lua (`common::set_shell_settings`) before the start, and later ones while the
+// shell runs: every change applies at once and re-arms the stages.
 //
 // Owner: idle-policy.
 
@@ -37,22 +37,22 @@ fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// The shell with only the `Idle` module (and an empty gamepad tree), its idle settings written after the start.
+/// The shell with `modules` (and an empty gamepad tree), its idle settings `keys` written into the test's files before
+/// the start.
 fn start(modules: &str, keys: &[(&str, KeyValue)]) -> common::RunningShell {
     let dir = common::test_dir("rig-idle");
+    write_in(&dir, keys);
     let gamepads = dir.join("gamepads");
     std::fs::create_dir_all(&gamepads).expect("the empty gamepad tree");
     let gamepads = gamepads.display().to_string();
-    let shell = common::start_shell_in(
+    common::start_shell_in(
         &dir,
         &[
             ("HYPER_SHELL_MODULES", modules),
             ("HYPER_SHELL_GAMEPAD_ROOT", &gamepads),
         ],
         Duration::from_secs(30),
-    );
-    write(&shell, keys);
-    shell
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -61,19 +61,30 @@ enum KeyValue {
     B(bool),
 }
 
-/// Writes keys (`idle/<key>` or a key of org.hyperde.shell) of the shell's database.
+/// Writes keys (the former dconf paths `idle/<key>` or a key of org.hyperde.shell, under /org/hyperde/shell/) into the
+/// test's hyper-shell.lua (or the state file, for a state key).
 fn write(shell: &common::RunningShell, keys: &[(&str, KeyValue)]) {
-    let client = common::dconf_client(&shell.dir);
-    for (key, value) in keys {
-        let variant = match value {
-            KeyValue::U(value) => value.to_variant(),
-            KeyValue::B(value) => value.to_variant(),
-        };
-        client
-            .write(&format!("/org/hyperde/shell/{key}"), Some(variant))
-            .unwrap_or_else(|error| panic!("writing {key}: {error}"));
-    }
-    client.sync().expect("the writes reach the database");
+    write_in(&shell.dir, keys);
+}
+
+/// [`write`] into the settings files of the test's directory (also before its shell starts).
+fn write_in(dir: &std::path::Path, keys: &[(&str, KeyValue)]) {
+    let ids: Vec<String> = keys
+        .iter()
+        .map(|(key, _)| format!("/org/hyperde/shell/{key}"))
+        .collect();
+    let keys: Vec<(&str, hypertk::gvariant::Variant)> = ids
+        .iter()
+        .zip(keys)
+        .map(|(id, (_, value))| {
+            let variant = match value {
+                KeyValue::U(value) => value.to_variant(),
+                KeyValue::B(value) => value.to_variant(),
+            };
+            (id.as_str(), variant)
+        })
+        .collect();
+    common::set_shell_settings(dir, &keys);
 }
 
 /// Every stage off but those given: no fade, no screensaver timeout, nothing else.
@@ -117,7 +128,7 @@ fn pointer_moves(moves: usize) -> Child {
     let scale = monitor["scale"].as_f64().unwrap_or(1.0);
     let logical = |key: &str| (monitor[key].as_f64().unwrap_or(0.0) / scale).round();
     let (width, height) = (logical("width"), logical("height"));
-    let mut command = Command::new(common::hypertk_program(
+    let mut command = crate::common::rig_command(common::hypertk_program(
         "hypertk-pointer",
         "HYPERTK_POINTER",
     ));
@@ -134,7 +145,7 @@ fn pointer_moves(moves: usize) -> Child {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance idle-policy -- cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn dim_then_displays_off_then_input_wakes() {
     let shell = start(
         "Idle",
@@ -150,7 +161,7 @@ fn dim_then_displays_off_then_input_wakes() {
         shell.log_text()
     );
     assert_eq!(status()["dimmed"], true);
-    // The displays go off: Hyprland's dpmsStatus, or, where the nested backend keeps it true, the log.
+    // The displays go off: HyperWM's dpmsStatus, or, where the nested backend keeps it true, the log.
     let mut by = "";
     let off = wait_for(Duration::from_secs(6), || {
         if common::monitors()
@@ -203,7 +214,7 @@ fn dim_then_displays_off_then_input_wakes() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance idle-policy -- cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn keep_awake_holds_everything() {
     let shell = start(
         "Idle",
@@ -272,10 +283,10 @@ fn inhibit(connection: &zbus::blocking::Connection) -> u32 {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance idle-policy -- cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn a_dbus_inhibitor_holds_everything() {
     let shell = start("Idle", &quiet(&[]));
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus");
+    let address = crate::common::rig_bus();
     let connection = zbus::blocking::connection::Builder::address(address.as_str())
         .expect("the rig's bus address")
         .build()
@@ -341,14 +352,16 @@ impl FakeManager {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance idle-policy -- cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn suspend_goes_to_logind() {
-    // The shell's system bus is the rig's bus (tests/common gives DBUS_SYSTEM_BUS_ADDRESS): the fake owns logind's name
-    // there for the length of the test.
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("the rig's bus");
+    // The shell's system bus is a private bus of the test (tests/common's system_bus, which the start gives as
+    // DBUS_SYSTEM_BUS_ADDRESS): the fake owns logind's name there before the start, and the test holds the bus for its
+    // whole length.
+    let bus = crate::common::system_bus();
+    let address = bus.address().to_owned();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let logind = zbus::blocking::connection::Builder::address(address.as_str())
-        .expect("the rig's bus address")
+        .expect("the system bus's address")
         .serve_at(
             "/org/freedesktop/login1",
             FakeManager {
@@ -384,7 +397,7 @@ fn suspend_goes_to_logind() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance idle-policy -- cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_lock_is_requested_after_its_timeout() {
     let shell = start("Idle", &quiet(&[("idle/lock-ac", KeyValue::U(1))]));
     assert!(
@@ -402,25 +415,23 @@ fn the_lock_is_requested_after_its_timeout() {
     );
 }
 
-/// `hyprctl ARGS` in the rig (its program from `HYPERTK_RIG_HYPRCTL`, else `PATH`), with only the rig's variables.
-fn hyprctl(args: &[&str]) -> String {
-    let program = std::env::var_os("HYPERTK_RIG_HYPRCTL")
+/// `hyperctl ARGS` in the rig (its program from `HYPERTK_RIG_HYPERCTL`, else `PATH`), with only the rig's variables.
+fn hyperctl(args: &[&str]) -> String {
+    let program = std::env::var_os("HYPERTK_RIG_HYPERCTL")
         .filter(|program| !program.is_empty())
-        .map_or_else(|| PathBuf::from("hyprctl"), PathBuf::from);
+        .map_or_else(|| PathBuf::from("hyperctl"), PathBuf::from);
     let output = Command::new(program)
         .args(args)
         .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| {
+        .envs(crate::common::passed_env().into_iter().filter(|(name, _)| {
             matches!(
                 name.to_str(),
-                Some(
-                    "PATH" | "XDG_RUNTIME_DIR" | "HYPRLAND_INSTANCE_SIGNATURE" | "WAYLAND_DISPLAY"
-                )
+                Some("PATH" | "XDG_RUNTIME_DIR" | "HYPERWM_INSTANCE_SIGNATURE" | "WAYLAND_DISPLAY")
             )
         }))
         .stdin(Stdio::null())
         .output()
-        .expect("hyprctl runs");
+        .expect("hyperctl runs");
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
@@ -445,20 +456,20 @@ fn overlay_outputs() -> Vec<String> {
     outputs
 }
 
-/// A headless output of the rig's Hyprland for the length of a test (removed when dropped, also when the test fails).
+/// A headless output of the rig's HyperWM for the length of a test (removed when dropped, also when the test fails).
 struct ExtraOutput {
     name: &'static str,
 }
 
 impl ExtraOutput {
     fn create(name: &'static str) -> ExtraOutput {
-        let answer = hyprctl(&["output", "create", "headless", name]);
+        let answer = hyperctl(&["output", "create", "headless", name]);
         let output = ExtraOutput { name };
         assert!(
             wait_for(Duration::from_secs(5), || monitor_names()
                 .iter()
                 .any(|monitor| monitor == name)),
-            "hyprctl output create headless {name}: {answer}"
+            "hyperctl output create headless {name}: {answer}"
         );
         output
     }
@@ -466,7 +477,11 @@ impl ExtraOutput {
 
 impl Drop for ExtraOutput {
     fn drop(&mut self) {
-        hyprctl(&["output", "remove", self.name]);
+        // A stopped shell's rig is gone with its outputs.
+        if !common::shell_runs() {
+            return;
+        }
+        hyperctl(&["output", "remove", self.name]);
         let name = self.name;
         wait_for(Duration::from_secs(5), || {
             !monitor_names().iter().any(|monitor| monitor == name)
@@ -478,7 +493,7 @@ impl Drop for ExtraOutput {
 /// appears during the dim gets one, a screen that goes loses its window (made anew when a screen of the same name
 /// comes back).
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run --instance idle-policy -- cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell --test rig_idle -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn the_dim_overlays_follow_screens_that_come_and_go() {
     const EXTRA: &str = "HTK-IDLE-EXTRA";
     let shell = start("Idle", &quiet(&[("idle/dim-ac", KeyValue::U(1))]));

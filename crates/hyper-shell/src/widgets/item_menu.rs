@@ -47,7 +47,7 @@ pub struct MenuAction {
     /// It starts something: `launched` follows.
     pub launches: bool,
     pub run: Option<Rc<dyn Fn()>>,
-    /// A right click on the row (or a finger resting on it, which HyperDE's Hyprland turns into a right click) runs it
+    /// A right click on the row (or a finger resting on it, which HyperWM turns into a right click) runs it
     /// instead of `run`.
     pub context_run: Option<Rc<dyn Fn()>>,
     /// False: shown dimmed, does nothing.
@@ -366,7 +366,8 @@ impl ItemMenu {
         }
         {
             let profile = profile.clone();
-            card.radius.bind(move || profile.dp(16.0) as f32);
+            card.radius
+                .bind(move || profile.surface_radius(16.0) as f32);
         }
         {
             let theme = theme.clone();

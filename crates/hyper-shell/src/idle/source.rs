@@ -1,23 +1,24 @@
 // hyper-shell, no QML counterpart: what the idle policy and the screensaver need from the compositor, behind interfaces
 // without Wayland types (docs/SHELL-P5.md, "Seams"; PORT-MAP P7: the embedded backend implements them in process):
-// idle watches (ext-idle-notify-v1 on the client backend, through hypertk-svc-wayland's `IdleNotifier`) and display
-// power (Hyprland 0.57.2's `hl.dsp.dpms` dispatcher on the client backend, the dispatch DankMaterialShell's
-// HyprlandService sends; MIT, LICENSES/MIT-DankMaterialShell.txt).
+// idle watches and display power. The shell runs inside HyperWM (docs/SHELL-P7.md section 7.6), and the seams run on
+// hypertk-svc-embed's `Compositor`: one idle timeout per watch (`add_idle_timeout`, its `IdleTimeout` events), the
+// compositor's inhibitors from `idle_state()`, display power through `set_output_power` and activity through
+// `notify_activity`.
 //
-// Owner: idle-policy.
+// Owner: idle-policy; the compositor's source and display power: shell-lock.
 
 use std::any::Any;
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use hypertk::{App, Memo, Prop, Subscription};
+use hypertk::embedded::contract::idle::{IdleState, IdleTimeoutOptions, InhibitorKind};
+use hypertk::embedded::contract::{Event, HostError, IdleTimeoutId};
+use hypertk::embedded::services::{Change, Compositor};
+use hypertk::{Memo, Prop, Subscription};
 
-use crate::services::hyprland::HyprlandState;
-
-/// Hyprland 0.57.2's Lua dispatch that turns every output off (`hlDpms`: `action` "disable", no `monitor`).
-pub const DPMS_OFF_DISPATCH: &str = r#"hl.dsp.dpms({ action = "disable" })"#;
-/// The same, turning every output on.
-pub const DPMS_ON_DISPATCH: &str = r#"hl.dsp.dpms({ action = "enable" })"#;
+use super::InhibitorInfo;
 
 /// An idle watch: idle once its timeout passed without input, active again on input. Dropping it destroys it.
 pub struct IdleWatch {
@@ -58,12 +59,22 @@ impl IdleWatch {
 
 /// The compositor's idle source.
 pub trait IdleSource {
-    /// Whether watches that ignore idle inhibitors exist (ext-idle-notify version 2).
+    /// Whether watches that ignore idle inhibitors exist.
     fn supports_input_only(&self) -> bool;
 
     /// A watch that turns idle after `timeout` without input; `honor_inhibitors` false counts input only (an error
     /// when [`IdleSource::supports_input_only`] is false). The error is a sentence for the log.
     fn watch(&self, timeout: Duration, honor_inhibitors: bool) -> Result<IdleWatch, String>;
+
+    /// Counts as user activity (org.freedesktop.ScreenSaver's `SimulateUserActivity`): the compositor starts its idle
+    /// timers over. A source without a way to say so to the compositor does nothing.
+    fn notify_activity(&self) {}
+
+    /// The compositor's own idle inhibitors (clients' idle-inhibit surfaces and rules), when the backend lists them;
+    /// the compositor honours them itself, so they are for `idle status` only.
+    fn inhibitors(&self) -> Option<Memo<Vec<InhibitorInfo>>> {
+        None
+    }
 }
 
 /// The compositor's display power.
@@ -75,71 +86,180 @@ pub trait DisplayPower {
     fn available(&self) -> bool;
 }
 
-/// The client backend's idle source: ext-idle-notify-v1 through hypertk-svc-wayland's `IdleNotifier` on the app's seat.
-pub struct WaylandIdleSource {
-    notifier: hypertk_svc_wayland::IdleNotifier,
-}
+/// Display power without a compositor (a headless context): not available, nothing happens.
+pub struct NoDisplayPower;
 
-impl WaylandIdleSource {
-    /// Binds the notifier on the app's connection and seat; the error (no `ext_idle_notifier_v1`, no seat) is logged
-    /// by the caller, which then runs without idle detection.
-    pub fn connect(app: &App) -> Result<Rc<WaylandIdleSource>, String> {
-        let seat = app
-            .seat()
-            .wl_seat()
-            .ok_or_else(|| "the compositor gave no seat".to_owned())?;
-        let notifier =
-            hypertk_svc_wayland::IdleNotifier::new(&app.connection(), &app.globals(), &seat)
-                .map_err(|error| format!("ext_idle_notifier_v1: {error}"))?;
-        Ok(Rc::new(WaylandIdleSource { notifier }))
+impl DisplayPower for NoDisplayPower {
+    fn set_on(&self, on: bool) {
+        log::debug!("idle: no compositor to turn the displays {}", on_off(on));
+    }
+
+    fn available(&self) -> bool {
+        false
     }
 }
 
-impl IdleSource for WaylandIdleSource {
-    fn supports_input_only(&self) -> bool {
-        self.notifier.supports_input_idle()
-    }
-
-    fn watch(&self, timeout: Duration, honor_inhibitors: bool) -> Result<IdleWatch, String> {
-        let watch = self
-            .notifier
-            .watch(timeout, honor_inhibitors)
-            .map_err(|error| format!("an idle watch of {} ms: {error}", timeout.as_millis()))?;
-        let idle = Prop::new(watch.is_idle());
-        let subscription = {
-            let idle = idle.clone();
-            watch.subscribe(move |state| idle.set(*state))
-        };
-        Ok(IdleWatch::new(idle, Box::new((watch, subscription))))
-    }
+/// The embedded idle source (docs/SHELL-P7.md section 7.6): an idle timeout of the compositor per watch.
+pub struct EmbeddedIdleSource {
+    compositor: Compositor,
+    /// The state of every registered timeout, set by the compositor's `IdleTimeout` events.
+    states: Rc<RefCell<HashMap<IdleTimeoutId, Prop<bool>>>>,
+    /// The compositor's inhibitors that are not the shell's own, as `idle status` lists them.
+    listed: Prop<Vec<InhibitorInfo>>,
+    _subscription: hypertk::core::Subscription,
 }
 
-/// The client backend's display power: Hyprland's `dpms` dispatcher ([`DPMS_OFF_DISPATCH`], [`DPMS_ON_DISPATCH`])
-/// through the shell's Hyprland adapter; outside Hyprland it is not available (logged once, nothing happens).
-pub struct HyprlandDisplayPower {
-    hyprland: Rc<HyprlandState>,
-}
-
-impl HyprlandDisplayPower {
-    pub fn new(hyprland: &Rc<HyprlandState>) -> Rc<HyprlandDisplayPower> {
-        Rc::new(HyprlandDisplayPower {
-            hyprland: hyprland.clone(),
+impl EmbeddedIdleSource {
+    /// An idle source over `compositor`, following its `IdleTimeout` and `IdleChanged` events.
+    pub fn new(compositor: Compositor) -> Rc<EmbeddedIdleSource> {
+        Rc::new_cyclic(|this: &Weak<EmbeddedIdleSource>| {
+            let states: Rc<RefCell<HashMap<IdleTimeoutId, Prop<bool>>>> = Rc::default();
+            let listed = Prop::new(listed_inhibitors(&compositor.idle_state()));
+            let subscription = {
+                let (states, listed, this) = (states.clone(), listed.clone(), this.clone());
+                compositor.subscribe(move |change| match change {
+                    Change::Event(Event::IdleTimeout(state)) => {
+                        let prop = states.borrow().get(&state.id).cloned();
+                        if let Some(prop) = prop {
+                            prop.set(state.idle);
+                        }
+                    }
+                    Change::Event(Event::IdleChanged(state)) => {
+                        listed.set(listed_inhibitors(state));
+                    }
+                    Change::Reset => {
+                        if let Some(source) = this.upgrade() {
+                            listed.set(listed_inhibitors(&source.compositor.idle_state()));
+                        }
+                    }
+                    _ => {}
+                })
+            };
+            EmbeddedIdleSource {
+                compositor,
+                states,
+                listed,
+                _subscription: subscription,
+            }
         })
     }
 }
 
-impl DisplayPower for HyprlandDisplayPower {
+/// The compositor's active inhibitors for the status list: clients' surfaces and `idle_inhibit` rules; the shell's own
+/// (Keep awake) are listed by the policy itself.
+fn listed_inhibitors(state: &IdleState) -> Vec<InhibitorInfo> {
+    state
+        .inhibitors
+        .iter()
+        .filter(|inhibitor| inhibitor.active)
+        .filter_map(|inhibitor| match &inhibitor.kind {
+            InhibitorKind::Client { pid, visible, .. } if *visible => Some(InhibitorInfo {
+                source: "compositor",
+                app: if *pid > 0 {
+                    format!("pid {pid}")
+                } else {
+                    String::new()
+                },
+                reason: "an idle inhibitor of a client".to_owned(),
+            }),
+            InhibitorKind::Client { .. } | InhibitorKind::Shell { .. } => None,
+            InhibitorKind::Rule { mode, .. } => Some(InhibitorInfo {
+                source: "compositor",
+                app: String::new(),
+                reason: format!("the idle_inhibit window rule ({mode})"),
+            }),
+            _ => Some(InhibitorInfo {
+                source: "compositor",
+                app: String::new(),
+                reason: "an idle inhibitor".to_owned(),
+            }),
+        })
+        .collect()
+}
+
+/// Removes a timeout from the compositor when its watch goes.
+struct EmbeddedWatch {
+    compositor: Compositor,
+    states: Rc<RefCell<HashMap<IdleTimeoutId, Prop<bool>>>>,
+    id: IdleTimeoutId,
+}
+
+impl Drop for EmbeddedWatch {
+    fn drop(&mut self) {
+        self.states.borrow_mut().remove(&self.id);
+        if let Err(error) = self.compositor.remove_idle_timeout(self.id) {
+            log::debug!("idle: removing a timeout: {error}");
+        }
+    }
+}
+
+impl IdleSource for EmbeddedIdleSource {
+    fn supports_input_only(&self) -> bool {
+        true
+    }
+
+    fn watch(&self, timeout: Duration, honor_inhibitors: bool) -> Result<IdleWatch, String> {
+        let mut options = IdleTimeoutOptions::new(timeout);
+        options.respect_inhibitors = honor_inhibitors;
+        let id = self
+            .compositor
+            .add_idle_timeout(options)
+            .map_err(|error| match error {
+                HostError::NotSupported(_) => "the compositor offers no idle timeouts".to_owned(),
+                error => format!("an idle timeout of {} ms: {error}", timeout.as_millis()),
+            })?;
+        let idle = Prop::new(false);
+        self.states.borrow_mut().insert(id, idle.clone());
+        let guard = EmbeddedWatch {
+            compositor: self.compositor.clone(),
+            states: self.states.clone(),
+            id,
+        };
+        Ok(IdleWatch::new(idle, Box::new(guard)))
+    }
+
+    fn notify_activity(&self) {
+        if let Err(error) = self.compositor.notify_activity() {
+            log::debug!("idle: notifying activity: {error}");
+        }
+    }
+
+    fn inhibitors(&self) -> Option<Memo<Vec<InhibitorInfo>>> {
+        Some(self.listed.read_only())
+    }
+}
+
+/// The embedded display power: every output's DPMS through `set_output_power` (docs/SHELL-P7.md section 7.6).
+pub struct EmbeddedDisplayPower {
+    compositor: Compositor,
+}
+
+impl EmbeddedDisplayPower {
+    pub fn new(compositor: Compositor) -> Rc<EmbeddedDisplayPower> {
+        Rc::new(EmbeddedDisplayPower { compositor })
+    }
+}
+
+impl DisplayPower for EmbeddedDisplayPower {
     fn set_on(&self, on: bool) {
-        self.hyprland.dispatch(if on {
-            DPMS_ON_DISPATCH
-        } else {
-            DPMS_OFF_DISPATCH
-        });
+        for output in self.compositor.outputs() {
+            if !output.enabled {
+                continue;
+            }
+            if let Err(error) = self.compositor.set_output_power(output.id, on) {
+                log::debug!("idle: powering {} {}: {error}", output.name, on_off(on));
+            }
+        }
     }
 
     fn available(&self) -> bool {
-        self.hyprland.connected.get_untracked()
+        self.compositor.host().is_some()
+            && self.compositor.not_supported_count("set_output_power") == 0
     }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 /// Fakes for the unit tests of the idle policy and the screensaver.
@@ -157,7 +277,7 @@ pub(crate) mod fake {
     /// A compositor's idle notifier on the test's event loop: each watch turns idle when its timeout has passed since
     /// the last [`FakeIdleSource::input`] (or since it was made) on real timers of the loop; `input` resumes every
     /// idle watch and restarts every timer; while [`FakeIdleSource::set_inhibited`] holds, watches that honour
-    /// inhibitors do not turn idle (their timers restart when it is released, as Hyprland counts again).
+    /// inhibitors do not turn idle (their timers restart when it is released, as HyperWM counts again).
     pub(crate) struct FakeIdleSource {
         pub(crate) input_only: bool,
         state: RefCell<FakeState>,
@@ -316,22 +436,6 @@ mod tests {
     use crate::core::nm_connections::test_support::{event_loop, run_for, run_until};
 
     #[test]
-    fn hyprland_display_power_dispatches_dpms() {
-        let hyprland = HyprlandState::headless();
-        let power = HyprlandDisplayPower::new(&hyprland);
-        // Not connected to Hyprland: not available (the policy logs it once), the dispatch still goes out.
-        assert!(!power.available());
-        power.set_on(false);
-        power.set_on(true);
-        assert_eq!(hyprland.dispatched(), [DPMS_OFF_DISPATCH, DPMS_ON_DISPATCH]);
-        // Hyprland 0.57.2's `hl.dsp.dpms` with `action` "disable" / "enable" and no monitor (every output).
-        assert_eq!(DPMS_OFF_DISPATCH, r#"hl.dsp.dpms({ action = "disable" })"#);
-        assert_eq!(DPMS_ON_DISPATCH, r#"hl.dsp.dpms({ action = "enable" })"#);
-        hyprland.connected.set(true);
-        assert!(power.available());
-    }
-
-    #[test]
     fn recording_display_power_records() {
         let power = RecordingDisplayPower::default();
         power.set_on(false);
@@ -387,5 +491,108 @@ mod tests {
         assert!(!source.supports_input_only());
         assert!(source.watch(Duration::from_secs(1), false).is_err());
         assert!(source.watch(Duration::from_secs(1), true).is_ok());
+    }
+
+    #[test]
+    fn the_embedded_source_registers_one_timeout_per_watch() {
+        use crate::idle::recording_host::{Call, RecordingHost};
+        use hypertk::embedded::contract::idle::IdleTimeoutState;
+
+        let host = RecordingHost::new();
+        let compositor = host.compositor();
+        let source = EmbeddedIdleSource::new(compositor.clone());
+        assert!(source.supports_input_only());
+        let honouring = source.watch(Duration::from_secs(30), true).unwrap();
+        let input_only = source.watch(Duration::from_secs(5), false).unwrap();
+        let calls = host.calls();
+        assert_eq!(calls.len(), 2);
+        let Call::AddIdleTimeout(first) = &calls[0] else {
+            panic!("an idle timeout was expected, got {:?}", calls[0]);
+        };
+        assert_eq!(first.timeout, Duration::from_secs(30));
+        assert!(first.respect_inhibitors);
+        let Call::AddIdleTimeout(second) = &calls[1] else {
+            panic!("an idle timeout was expected, got {:?}", calls[1]);
+        };
+        assert_eq!(second.timeout, Duration::from_secs(5));
+        assert!(!second.respect_inhibitors);
+        // The events set the watches' states, each by its timeout's id.
+        let ids = host.timeouts();
+        let changes = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = {
+            let changes = changes.clone();
+            honouring.on_change(move |&idle| changes.borrow_mut().push(idle))
+        };
+        compositor.handle_event(&Event::IdleTimeout(IdleTimeoutState::new(ids[1], true)));
+        assert!(input_only.is_idle() && !honouring.is_idle());
+        compositor.handle_event(&Event::IdleTimeout(IdleTimeoutState::new(ids[0], true)));
+        compositor.handle_event(&Event::IdleTimeout(IdleTimeoutState::new(ids[0], false)));
+        assert_eq!(*changes.borrow(), [true, false]);
+        // A dropped watch gives its timeout back, and its late events change nothing.
+        host.clear_calls();
+        drop(input_only);
+        assert_eq!(host.calls(), [Call::RemoveIdleTimeout(ids[1])]);
+        compositor.handle_event(&Event::IdleTimeout(IdleTimeoutState::new(ids[1], false)));
+        assert_eq!(host.timeouts(), [ids[0]]);
+        source.notify_activity();
+        assert_eq!(host.calls().last(), Some(&Call::NotifyActivity));
+    }
+
+    #[test]
+    fn the_embedded_source_reports_a_host_without_idle_timeouts() {
+        use crate::idle::recording_host::RecordingHost;
+
+        let host = RecordingHost::new();
+        host.make_unsupported("add_idle_timeout");
+        let source = EmbeddedIdleSource::new(host.compositor());
+        let error = source.watch(Duration::from_secs(1), true).err().unwrap();
+        assert_eq!(error, "the compositor offers no idle timeouts");
+    }
+
+    #[test]
+    fn the_embedded_source_lists_the_compositors_inhibitors() {
+        use crate::idle::recording_host::RecordingHost;
+
+        let host = RecordingHost::new();
+        let compositor = host.compositor();
+        let source = EmbeddedIdleSource::new(compositor.clone());
+        let listed = source.inhibitors().expect("the embedded source lists them");
+        assert!(listed.get().is_empty());
+        host.add_client_inhibitor(4242);
+        // The shell's own inhibitor is Keep awake, which the policy lists itself.
+        let _own = compositor.inhibit_idle("Keep awake").unwrap();
+        compositor.handle_event(&Event::IdleChanged(host.idle()));
+        let now = listed.get();
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].source, "compositor");
+        assert_eq!(now[0].app, "pid 4242");
+    }
+
+    #[test]
+    fn the_embedded_display_power_powers_every_enabled_output() {
+        use crate::idle::recording_host::{Call, RecordingHost};
+        use hypertk::embedded::contract::OutputId;
+
+        let host = RecordingHost::with_outputs(&[(0, "DP-1", 0, false), (1, "HDMI-A-1", 0, false)]);
+        let power = EmbeddedDisplayPower::new(host.compositor());
+        assert!(power.available());
+        power.set_on(false);
+        power.set_on(true);
+        assert_eq!(
+            host.calls(),
+            [
+                Call::SetOutputPower(OutputId(0), false),
+                Call::SetOutputPower(OutputId(1), false),
+                Call::SetOutputPower(OutputId(0), true),
+                Call::SetOutputPower(OutputId(1), true),
+            ]
+        );
+        // A host that cannot do it: not available from the first answer on, nothing else happens.
+        let host = RecordingHost::with_outputs(&[(0, "DP-1", 0, false)]);
+        host.make_unsupported("set_output_power");
+        let power = EmbeddedDisplayPower::new(host.compositor());
+        power.set_on(false);
+        assert!(!power.available());
+        assert!(host.calls().is_empty());
     }
 }

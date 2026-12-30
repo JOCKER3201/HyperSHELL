@@ -1,9 +1,11 @@
-// hyper-shell, no QML counterpart: hyper-dialog in the rig, started as Hyprland starts `hyprland-dialog`
+// hyper-shell, no QML counterpart: hyper-dialog in the rig, started as HyperWM starts `hyperwm-dialog`
 // (`--title`, `--text`, `--buttons "A;B;C"`, stdout on a pipe, the answer read from it), answered by a click and by
 // keys, and closed the way the compositor closes a window.
 //
-// The program runs in the nested Hyprland of the rig with a private HOME and XDG_CONFIG_HOME under
-// `CARGO_TARGET_TMPDIR` (no settings: the shell's defaults), `HYPER_SHELL_DATA_DIR` = the source tree's data
+// The program runs in the nested HyperWM of the rig with a private HOME and XDG_CONFIG_HOME under
+// `CARGO_TARGET_TMPDIR` and settings directories of its own there (`HYPERDE_CONFIG_DIR`, `HYPERDE_STATE_DIR` and an
+// empty `HYPERDE_DEFAULTS_DIR`: no settings file, so the shell's built-in values apply, and never a settings file of
+// the machine), `HYPER_SHELL_DATA_DIR` = the source tree's data
 // directory (the font) and `HYPER_DIALOG_REPORT_LAYOUT=1`, whose stderr line names the buttons' rectangles. Input
 // goes through `hypertk-pointer` (`$HYPERTK_POINTER`) and `hypertk-keyboard` (`$HYPERTK_KEYBOARD`), which are built
 // next to the program when the tests are built with HyperTK's demo binaries (`cargo build -p hypertk-demo --bins` in
@@ -16,11 +18,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use hypertk::core::EventLoop;
-use hypertk_svc_hyprland::{Client, Ipc, Monitor, SocketPaths};
+use hypertk_svc_hyperwm::{Client, Ipc, Monitor, SocketPaths};
 use hypertk_xtask::rig::find_program;
 
-/// The window class Hyprland's rules and tests know the dialog by.
-const CLASS: &str = "hyprland-dialog";
+/// The window class the dialog is known by (the program name HyperWM runs, helpers/async_dialog_box.rs).
+const CLASS: &str = "hyperwm-dialog";
 /// How long a window may take to show (Vulkan, the compositor's round trips).
 const SHOWS: Duration = Duration::from_secs(60);
 /// How long a dialog may take to end after the answer.
@@ -46,7 +48,7 @@ fn rig_env() -> Vec<(OsString, OsString)> {
         "PATH",
         "WAYLAND_DISPLAY",
         "XDG_RUNTIME_DIR",
-        "HYPRLAND_INSTANCE_SIGNATURE",
+        "HYPERWM_INSTANCE_SIGNATURE",
         "DBUS_SESSION_BUS_ADDRESS",
         "XDG_DATA_DIRS",
         "LD_LIBRARY_PATH",
@@ -63,6 +65,20 @@ fn rig_env() -> Vec<(OsString, OsString)> {
                 || (name.starts_with("HYPERTK_") && !name.starts_with("HYPERTK_RIG_"))
         })
         .collect()
+}
+
+/// The test's own settings directories under `dir` (made in the test's fresh directory, so they are empty):
+/// `HYPERDE_CONFIG_DIR`, `HYPERDE_STATE_DIR` and `HYPERDE_DEFAULTS_DIR`.
+fn settings_env(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let env = vec![
+        ("HYPERDE_CONFIG_DIR", dir.join("settings/config")),
+        ("HYPERDE_STATE_DIR", dir.join("settings/state")),
+        ("HYPERDE_DEFAULTS_DIR", dir.join("settings/defaults")),
+    ];
+    for (_, path) in &env {
+        std::fs::create_dir_all(path).expect("a settings directory");
+    }
+    env
 }
 
 /// A tool of the rig: `$<variable>`, else in `PATH`, else beside the program under test (HyperTK's demo binaries
@@ -85,7 +101,7 @@ fn tool(name: &str, variable: &str) -> PathBuf {
     })
 }
 
-/// Hyprland's IPC from the test (the rig's instance).
+/// HyperWM's IPC from the test (the rig's instance).
 struct Compositor {
     event_loop: EventLoop,
     ipc: Ipc,
@@ -93,7 +109,7 @@ struct Compositor {
 
 impl Compositor {
     fn new() -> Compositor {
-        let paths = SocketPaths::from_env().expect("the rig's Hyprland instance");
+        let paths = SocketPaths::from_env().expect("the rig's HyperWM instance");
         Compositor {
             event_loop: EventLoop::new().expect("an event loop"),
             ipc: Ipc::new(paths),
@@ -112,6 +128,11 @@ impl Compositor {
             .block_on(self.ipc.monitors(false))
             .expect("the loop runs")
             .expect("j/monitors")
+    }
+
+    /// Closes the window of `pid` as the compositor closes a window (`closewindow pid:PID`: xdg_toplevel.close).
+    fn close(&self, pid: u32) {
+        self.dispatch(&format!("closewindow pid:{pid}"));
     }
 
     fn dispatch(&self, args: &str) {
@@ -150,7 +171,7 @@ struct Ended {
 }
 
 impl Dialog {
-    /// Starts `program` with `args` as Hyprland starts `hyprland-dialog`: stdout on a pipe, the exec rule's
+    /// Starts `program` with `args` as HyperWM starts `hyperwm-dialog`: stdout on a pipe, the exec rule's
     /// variable in the environment when `exec_rule` is given.
     fn start(program: &Path, args: &[&str], name: &str, exec_rule: Option<&str>) -> Dialog {
         let dir = test_dir(name);
@@ -162,14 +183,14 @@ impl Dialog {
             .envs(rig_env())
             .env("HOME", dir.join("home"))
             .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("QT_QPA_PLATFORM", "wayland")
+            .envs(settings_env(&dir))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(
                 std::fs::File::create(&stderr).expect("a log file"),
             ));
         if let Some(token) = exec_rule {
-            command.env("HL_EXEC_RULE_TOKEN", token);
+            command.env("HYPERWM_EXEC_RULE_TOKEN", token);
         }
         if program == Path::new(env!("CARGO_BIN_EXE_hyper-dialog")) {
             command
@@ -183,7 +204,7 @@ impl Dialog {
         Dialog { child, stderr }
     }
 
-    /// `hyper-dialog` as Hyprland runs it: the three buttons of the tests.
+    /// `hyper-dialog` as HyperWM runs it: the three buttons of the tests.
     fn hyper(name: &str) -> Dialog {
         Dialog::start(
             Path::new(env!("CARGO_BIN_EXE_hyper-dialog")),
@@ -208,7 +229,7 @@ impl Dialog {
         std::fs::read_to_string(&self.stderr).unwrap_or_default()
     }
 
-    /// The window of the dialog in Hyprland's clients, once it shows.
+    /// The window of the dialog in HyperWM's clients, once it shows.
     fn window(&mut self, compositor: &Compositor) -> Client {
         let deadline = Instant::now() + SHOWS;
         loop {
@@ -457,11 +478,8 @@ fn the_compositors_close_ends_without_an_answer() {
     let compositor = Compositor::new();
     let mut dialog = Dialog::hyper("close");
     dialog.window(&compositor);
-    // Hyprland's kill-active binding sends xdg_toplevel.close to the window.
-    compositor.dispatch(&format!(
-        "hl.dsp.window.close({{ window = \"pid:{}\" }})",
-        dialog.pid()
-    ));
+    // HyperWM's `closewindow` (like its kill-active binding) sends xdg_toplevel.close to the window.
+    compositor.close(dialog.pid());
     let ended = dialog.end();
     assert_eq!(ended.stdout, "");
     assert_eq!(ended.code, Some(0));
@@ -470,8 +488,11 @@ fn the_compositors_close_ends_without_an_answer() {
 #[test]
 #[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-dialog -- --ignored --test-threads=1"]
 fn the_environment_of_the_exec_rule_stays_in_the_process() {
-    // Hyprland places the dialog by a window rule whose token it puts in the process's environment and reads from
-    // there (`HL_EXEC_RULE_TOKEN`): the program must neither clear nor change its environment.
+    // HyperWM places a dialog by an exec rule only for its ANR dialog (managers/anr_manager.rs: `workspace N silent`):
+    // it puts the rule's token in the child's environment (`HYPERWM_EXEC_RULE_TOKEN`, helpers/async_dialog_box.rs) and
+    // matches the window by reading it back from the process (desktop/rule/window_rule/window_rule.rs), so the program
+    // must neither clear nor change its environment. Its other dialogs have no window rule: the fixed size alone
+    // floats them (desktop/view/window/window.rs, min size = max size).
     let compositor = Compositor::new();
     let mut dialog = Dialog::start(
         Path::new(env!("CARGO_BIN_EXE_hyper-dialog")),
@@ -486,81 +507,15 @@ fn the_environment_of_the_exec_rule_stays_in_the_process() {
     assert!(
         environ
             .split('\0')
-            .any(|entry| entry == "HL_EXEC_RULE_TOKEN=rig-token-1"),
+            .any(|entry| entry == "HYPERWM_EXEC_RULE_TOKEN=rig-token-1"),
         "the token is gone from the environment"
     );
-    compositor.dispatch(&format!(
-        "hl.dsp.window.close({{ window = \"pid:{}\" }})",
-        dialog.pid()
-    ));
+    compositor.close(dialog.pid());
     let ended = dialog.end();
     assert_eq!((ended.stdout.as_str(), ended.code), ("", Some(0)));
 }
 
-#[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-dialog -- --ignored --test-threads=1"]
-fn the_installed_hyprland_dialog_ends_the_same_way_on_close() {
-    // docs/DIALOG.md section 6: hyprland-qtutils' program leaves its loop with status 0 when its window closes; the
-    // same close on hyper-dialog gives the same stdout and status. Skipped when no `hyprland-dialog` is installed
-    // (the test then prints why).
-    let Some(installed) = find_program("hyprland-dialog", "HYPERTK_RIG_HYPRLAND_DIALOG") else {
-        eprintln!("skipped: no hyprland-dialog in PATH");
-        return;
-    };
-    let compositor = Compositor::new();
-    let mut theirs = Dialog::start(
-        &installed,
-        &[
-            "--title",
-            "Question",
-            "--text",
-            "Which one?",
-            "--buttons",
-            "One;Two;Three",
-        ],
-        "installed",
-        None,
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let shown = loop {
-        if let Some(client) = compositor
-            .client_of(theirs.pid())
-            .filter(|client| client.mapped)
-        {
-            break Some(client);
-        }
-        if matches!(theirs.child.try_wait(), Ok(Some(_))) || Instant::now() >= deadline {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let Some(client) = shown else {
-        eprintln!(
-            "skipped: the installed hyprland-dialog showed no window in the rig:\n{}",
-            theirs.log()
-        );
-        return;
-    };
-    eprintln!(
-        "the installed hyprland-dialog's window: class {:?}, floating {}",
-        client.class, client.floating
-    );
-    compositor.dispatch(&format!(
-        "hl.dsp.window.close({{ window = \"pid:{}\" }})",
-        theirs.pid()
-    ));
-    let them = theirs.end();
-
-    let mut ours = Dialog::hyper("installed-ours");
-    ours.window(&compositor);
-    compositor.dispatch(&format!(
-        "hl.dsp.window.close({{ window = \"pid:{}\" }})",
-        ours.pid()
-    ));
-    let us = ours.end();
-    assert_eq!(
-        (us.stdout.as_str(), us.code),
-        (them.stdout.as_str(), them.code),
-        "hyper-dialog and the installed hyprland-dialog end differently on the compositor's close"
-    );
-}
+// The comparison with an installed reference dialog on the compositor's close is removed: HyperWM ships no
+// `hyperwm-dialog` of its own (its only stand-in is its test program `hyperwm-test-dialog`), so there is nothing to
+// compare hyper-dialog against. `the_compositors_close_ends_without_an_answer` keeps the contract (docs/DIALOG.md
+// section 6: empty stdout, status 0).

@@ -1,5 +1,5 @@
 // hyper-shell, no QML counterpart: rig tests of the agents' dialogs (docs/SHELL.md sections 30 and 34): fake polkit
-// Authority, NetworkManager and BlueZ on the rig's bus, which the shell uses as its system bus; p2-core's fake polkit
+// Authority, NetworkManager and BlueZ on the shell's private system bus (made before the start); p2-core's fake polkit
 // helper (`HYPER_SHELL_POLKIT_HELPER`) and a session id in the shell's environment (the rig has no logind). Each
 // request opens `hyper-shell:dialog` over the whole focused output; it is answered with `hypertk-keyboard` and
 // `hypertk-pointer` (at the button rectangles the dev IPC's `dialogs state` gives), and each cancel path is taken.
@@ -106,7 +106,7 @@ fn wait_reply(receiver: &std::sync::mpsc::Receiver<fake_services::Reply>) -> fak
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn polkit_asks_for_the_password() {
     let polkit = fake_services::polkit();
     let shell = start_shell();
@@ -212,7 +212,7 @@ fn polkit_asks_for_the_password() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn network_manager_asks_for_a_wifi_password() {
     let nm = fake_services::network_manager();
     let shell = start_shell();
@@ -274,7 +274,7 @@ fn network_manager_asks_for_a_wifi_password() {
 }
 
 #[test]
-#[ignore = "needs the rig: cargo xtask rig run -- cargo test --offline -p hyper-shell -- --ignored --test-threads=1"]
+#[ignore = "needs the rig programs: cargo test --offline -p hyper-shell -- --ignored --test-threads=1 with HYPERTK_RIG_HYPERCTL set"]
 fn bluez_asks_to_confirm_a_passkey() {
     let bluez: Fake = fake_services::bluez();
     let shell = start_shell();

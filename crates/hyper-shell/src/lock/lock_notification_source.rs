@@ -19,16 +19,30 @@ use crate::lock::lock_notifications::LockNotification;
 /// store, in the store's order (newest first).
 pub fn lock_notifications(shell: &Shell) -> Memo<Vec<LockNotification>> {
     let store = shell.notification_store();
+    let gnome = shell.gnome_settings();
     Memo::new(move || {
         store.notifications.with(|entries| {
             entries
                 .iter()
-                .map(|entry| LockNotification {
-                    app_name: entry.label.get(),
-                    app_icon: entry.icon_source.get(),
-                    summary: entry.summary.get(),
-                    body: entry.body.get(),
-                    seen: entry.seen.get(),
+                .filter_map(|entry| {
+                    // GNOME's lock screen switches (the global one and the application's), and its message content
+                    // switch: without it the card has the application's name and no text.
+                    let policy = entry.policy(&gnome);
+                    if !gnome.lock_screen_allowed(&policy) {
+                        return None;
+                    }
+                    let (summary, body) = if policy.details_in_lock_screen {
+                        (entry.summary.get(), entry.body.get())
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    Some(LockNotification {
+                        app_name: entry.label.get(),
+                        app_icon: entry.icon_source.get(),
+                        summary,
+                        body,
+                        seen: entry.seen.get(),
+                    })
                 })
                 .collect()
         })
@@ -47,11 +61,33 @@ mod tests {
         let notifications = lock_notifications(&shell);
         assert!(notifications.get().is_empty());
         let store = shell.notification_store();
+        // `details_in_lock_screen` is off by default (GNOME's default): the lock screen lists the cards without their
+        // text, so the applications of this test have it on.
+        for app in ["org-example-mail", "org-example-chat"] {
+            shell.gnome_settings().set_in_memory(
+                &format!("notifications.apps.{app}.details_in_lock_screen"),
+                hypertk_luaconf::value::Value::Bool(true),
+            );
+        }
         store.add(NotificationSource::headless(
-            1, "Mail", "", "", "First", "One", 1, false,
+            1,
+            "Mail",
+            "",
+            "org.example.Mail",
+            "First",
+            "One",
+            1,
+            false,
         ));
         store.add(NotificationSource::headless(
-            2, "Chat", "", "", "Second", "Two", 1, false,
+            2,
+            "Chat",
+            "",
+            "org.example.Chat",
+            "Second",
+            "Two",
+            1,
+            false,
         ));
         let list = notifications.get();
         let entries = store.notifications.get();

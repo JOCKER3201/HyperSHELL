@@ -1,6 +1,6 @@
-// hyper-shell, no QML counterpart: what tests/rig_tiles_network.rs needs besides tests/common: the fake
-// NetworkManager and the fake BlueZ on the rig's bus (which the shell uses as its system bus), the stand-in programs
-// for HYPER_SHELL_NMCLI, HYPER_SHELL_RFKILL and HYPER_SHELL_TAILSCALE, the pointer, and the pixel checks.
+// hyper-shell, no QML counterpart: what tests/rig_tiles_network.rs needs besides tests/common: the fake NetworkManager
+// and the fake BlueZ on the shell's private system bus (tests/common's `system_bus_address`), the stand-in programs for
+// HYPER_SHELL_NMCLI, HYPER_SHELL_RFKILL and HYPER_SHELL_TAILSCALE, the pointer, and the pixel checks.
 //
 // Owner: p2-tiles-network.
 
@@ -9,7 +9,6 @@
 pub mod fake_service;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The fixtures of the network tiles.
 pub fn fixtures() -> PathBuf {
@@ -24,8 +23,8 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
-/// A stand-in program `name` in `dir` (a few lines of POSIX sh written by the test, as the QML shell's README describes
-/// its mocks): it appends its arguments to `<dir>/<name>.log` and runs `body` with `$DIR` set.
+/// A stand-in program `name` in `dir` (a few lines of POSIX sh written by the test): it appends its arguments to
+/// `<dir>/<name>.log` and runs `body` with `$DIR` set.
 pub fn fixture_program(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
@@ -123,7 +122,8 @@ exit 0"#,
     )
 }
 
-/// `hypertk-pointer`: `$HYPERTK_POINTER`, else the test's own or HyperTK's target directory (`common::hypertk_program`).
+/// `hypertk-pointer`: `$HYPERTK_POINTER`, else the test's own or HyperTK's target directory
+/// (`common::hypertk_program`).
 pub fn pointer_program() -> PathBuf {
     super::common::hypertk_program("hypertk-pointer", "HYPERTK_POINTER")
 }
@@ -134,7 +134,7 @@ pub fn click(output: &str, extent: (f64, f64), (x, y): (f64, f64)) {
     // would make no motion, and the surface would get no enter for the press.
     let (x, y) = (x.round(), y.round());
     let near = ((x - 4.0).max(0.0), (y - 4.0).max(0.0));
-    let status = Command::new(pointer_program())
+    let status = crate::common::rig_command(pointer_program())
         .args(["--output", output, "--extent"])
         .args([extent.0.round().to_string(), extent.1.round().to_string()])
         // The virtual pointer needs a moment to join the seat; it stays a while after the click.

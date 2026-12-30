@@ -50,16 +50,18 @@ use hypertk::a11y::Role;
 use hypertk::anim::{Easing, Interpolator, PathInterpolator};
 use hypertk::core::geom::{Insets, Point, Size, Transform};
 use hypertk::focus::is_press;
-use hypertk::input::{Buttons, CursorShape, DeviceClass, DeviceSet, KeyEvent, Keysym};
+use hypertk::input::{Buttons, CursorShape, DeviceClass, DeviceSet, InputEvent, KeyEvent, Keysym};
+use hypertk::wayland_client::Proxy;
 use hypertk::{
     Anchors, Anim, Animation, BoundsBehavior, Column, Dispose, Flickable, HoverHandler, Item,
     KeyboardInteractivity, Layer, LayerWindow, LayerWindowOptions, LazyLoader, Memo, MultiEffect,
-    ParallelAnimation, PointHandler, Prop, PropertyAnimation, Rectangle, Scope, Screen, TapHandler,
+    ParallelAnimation, PointHandler, Prop, PropertyAnimation, Rectangle, Scope, Screen,
+    Subscription, TapHandler,
 };
 
 use crate::context::Shell;
 use crate::core::screen_profile::{ScreenInfo, ScreenProfile};
-use crate::services::hyprland::CANCEL_LONG_PRESS_DISPATCH;
+use crate::services::hyperwm::CANCEL_LONG_PRESS_DISPATCH;
 use crate::shade::notifications_area::NotificationsArea;
 use crate::shade::qs_edit_panel::QsEditPanel;
 use crate::shade::qs_edit_state::{EditHit, EditHost, HitKind};
@@ -259,7 +261,7 @@ impl ShadeScreen {
         let shown = cloned!(open, dragging, expansion => Memo::new(move || {
             open.get() || dragging.get() || expansion.get() > 0.0
         }));
-        // A fullscreen window covers this screen and the shell is not over it: Hyprland draws the window over the
+        // A fullscreen window covers this screen and the shell is not over it: HyperWM draws the window over the
         // frame (a Top layer), and with the frame the shade's surface, which the shade then draws itself. The shade
         // opens over a fullscreen window only once the shell is up (ShellState.openShade), so this is for its way back.
         let frame_hidden = cloned!(state, name => Memo::new(move || {
@@ -517,6 +519,14 @@ impl ShadeScreen {
         self.window.get().map(|surface| surface.content().clone())
     }
 
+    /// The surface of the shade window's last keyboard enter, while the window is shown (inside the compositor its
+    /// played keys name it).
+    pub(crate) fn keyboard_surface(&self) -> Option<Proxy> {
+        self.window
+            .get()
+            .and_then(|surface| surface.keyboard_surface())
+    }
+
     /// The headless window of a test's shade, while it is shown.
     #[cfg(test)]
     pub(crate) fn headless_window(&self) -> Option<Surface> {
@@ -612,6 +622,10 @@ struct SurfaceParts {
     #[cfg(test)]
     headless: Option<hypertk::testing::HeadlessWindow>,
     content: Rc<WindowContent>,
+    /// The surface of the window's last keyboard enter: inside the compositor the window has no `wl_surface`, and a
+    /// played key names this one ([`played_key`]).
+    keyboard_surface: Rc<RefCell<Option<Proxy>>>,
+    _keyboard_enter: Option<Subscription>,
 }
 
 impl PartialEq for Surface {
@@ -639,6 +653,8 @@ impl Surface {
                 #[cfg(test)]
                 headless: None,
                 content: WindowContent::new(shell, screen.clone(), &Item::new()),
+                keyboard_surface: Rc::new(RefCell::new(None)),
+                _keyboard_enter: None,
             }));
         };
         match host {
@@ -666,11 +682,27 @@ impl Surface {
                         window.props().keyboard.bind(move || keyboard.get());
                         let content =
                             WindowContent::new(shell, screen.clone(), &window.content_item());
+                        let keyboard_surface: Rc<RefCell<Option<Proxy>>> =
+                            Rc::new(RefCell::new(None));
+                        let keyboard_enter = {
+                            let keyboard_surface = keyboard_surface.clone();
+                            window.window().on_input(move |_, event| match event {
+                                InputEvent::KeyboardEnter { surface, .. } => {
+                                    *keyboard_surface.borrow_mut() = Some(surface.clone());
+                                }
+                                InputEvent::KeyboardLeave { .. } => {
+                                    keyboard_surface.borrow_mut().take();
+                                }
+                                _ => {}
+                            })
+                        };
                         Surface(Rc::new(SurfaceParts {
                             window: Some(window),
                             #[cfg(test)]
                             headless: None,
                             content,
+                            keyboard_surface,
+                            _keyboard_enter: Some(keyboard_enter),
                         }))
                     }
                     Err(error) => {
@@ -680,6 +712,8 @@ impl Surface {
                             #[cfg(test)]
                             headless: None,
                             content: WindowContent::new(shell, screen.clone(), &Item::new()),
+                            keyboard_surface: Rc::new(RefCell::new(None)),
+                            _keyboard_enter: None,
                         }))
                     }
                 }
@@ -700,9 +734,16 @@ impl Surface {
                     window: None,
                     headless: Some(headless),
                     content,
+                    keyboard_surface: Rc::new(RefCell::new(None)),
+                    _keyboard_enter: None,
                 }))
             }
         }
+    }
+
+    /// The surface of the window's last keyboard enter (inside the compositor), none without one.
+    pub(crate) fn keyboard_surface(&self) -> Option<Proxy> {
+        self.0.keyboard_surface.borrow().clone()
     }
 
     /// The window's content.
@@ -862,7 +903,7 @@ impl WindowContent {
         surface_rect.anchors().fill(Some(&content));
         cloned!(theme => surface_rect.color.bind(move || theme.surface.get()));
 
-        let sheet = TouchDragHandler::new(&content, &shell.services.hyprland);
+        let sheet = TouchDragHandler::new(&content, &shell.services.hyperwm);
         sheet.drag.x_axis.update(|axis| axis.enabled = false);
 
         let loader = Item::new();
@@ -888,7 +929,7 @@ impl WindowContent {
 
         // A finger resting before it drags or holds a slider keeps its touch (KeepTouch): the compositor's long press
         // would cancel it.
-        let keep_touch = KeepTouch::new(&content, &shell.services.hyprland);
+        let keep_touch = KeepTouch::new(&content, &shell.services.hyperwm);
 
         let window_content = Rc::new(WindowContent {
             screen,
@@ -1093,15 +1134,15 @@ impl WindowContent {
         {
             let editing = root.editing.clone();
             self.edit_pointer.enabled.bind(move || editing.get());
-            let (edit, hyprland) = (edit_state.clone(), self.shell.services.hyprland.clone());
+            let (edit, hyperwm) = (edit_state.clone(), self.shell.services.hyperwm.clone());
             let subscription = self.edit_pointer.pressed.connect(move |point| {
                 let at = point.window_position;
                 let touch = matches!(point.device, DeviceClass::TouchScreen | DeviceClass::Stylus);
-                // HyperDE's Hyprland turns a finger resting half a second into a right click, cancelling the touch
-                // first: the long press that lifts a tile and the drag after it would end there.
-                // hl.dsp.cancel_long_press keeps the touch; a Hyprland without it gets no_op.
+                // HyperWM turns a finger resting half a second into a right click, cancelling the touch first: the
+                // long press that lifts a tile and the drag after it would end there. Its `cancellongpress`
+                // dispatcher keeps the touch.
                 if touch {
-                    hyprland.dispatch(CANCEL_LONG_PRESS_DISPATCH);
+                    hyperwm.dispatch(CANCEL_LONG_PRESS_DISPATCH);
                 }
                 let right = point.buttons.contains(hypertk::input::Button::Secondary);
                 edit.pointer_press(f64::from(at.x), f64::from(at.y), touch, right);
@@ -2105,8 +2146,9 @@ impl Handle {
         bar.width.behavior(Anim::duration_ms(150));
         cloned!(profile => bar.height.bind(move || profile.dp(4.0) as f32));
         {
-            let height = bar.height.clone();
-            bar.radius.bind(move || height.get() / 2.0);
+            let (height, profile) = (bar.height.clone(), profile.clone());
+            bar.radius
+                .bind(move || profile.pill(f64::from(height.get())) as f32);
         }
         {
             let focus = item.active_focus();
@@ -2467,13 +2509,18 @@ impl SingleShade {
     }
 }
 
-/// A key event played on the shade's window (the dev IPC's keys), or `None` without a surface to name.
+/// A key event played on the shade's window (the dev IPC's keys): it names the window's `wl_surface`, or inside the
+/// compositor `keyboard_surface` (the surface of the window's last keyboard enter); `None` with neither.
 pub(crate) fn played_key(
     window: &hypertk::Window,
+    keyboard_surface: Option<Proxy>,
     keysym: Keysym,
     shift: bool,
 ) -> Option<KeyEvent> {
-    let surface = window.surface()?.proxy()?;
+    let surface = window
+        .surface()
+        .and_then(|surface| surface.proxy())
+        .or(keyboard_surface)?;
     Some(KeyEvent {
         time: Duration::from_millis(crate::core::now_ms() as u64),
         keycode: 0,
@@ -2507,7 +2554,7 @@ pub(crate) mod tests {
     use crate::context::{HeadlessOptions, Shell, ShellContext};
     use crate::core::screen_profile::{ScreenInfo, ScreenProfile};
     use crate::core::shell_state::{MenuItem, MenuSource};
-    use crate::services::hyprland::{CANCEL_LONG_PRESS_DISPATCH, ClientInfo, MonitorPlace};
+    use crate::services::hyperwm::{CANCEL_LONG_PRESS_DISPATCH, ClientInfo, MonitorPlace};
     use crate::shade::qs_edit_state::{EditHost, HitKind};
     use crate::shade::quick_settings_model::QuickSettingsModel;
     use crate::widgets::item_menu::MenuAction;
@@ -2959,8 +3006,8 @@ pub(crate) mod tests {
     #[test]
     fn a_fullscreen_window_hides_the_frame_and_the_shade_draws_its_surface() {
         let f = fixture();
-        let hyprland = &f.shell.services.hyprland;
-        hyprland.monitor_places.set(vec![MonitorPlace {
+        let hyperwm = &f.shell.services.hyperwm;
+        hyperwm.monitor_places.set(vec![MonitorPlace {
             name: SCREEN.to_owned(),
             active_workspace: 3,
             ..MonitorPlace::default()
@@ -2972,13 +3019,13 @@ pub(crate) mod tests {
             fullscreen: true,
             ..ClientInfo::default()
         };
-        hyprland.clients.set(vec![window("a1", 3)]);
-        // Hyprland's internal fullscreen modes: 1 maximized leaves the frame over the window, 2 fullscreen covers it.
-        hyprland
+        hyperwm.clients.set(vec![window("a1", 3)]);
+        // HyperWM's internal fullscreen modes: 1 maximized leaves the frame over the window, 2 fullscreen covers it.
+        hyperwm
             .fullscreen_modes
             .set([("a1".to_owned(), 1)].into_iter().collect());
         assert!(!f.screen.frame_hidden.get(), "a maximized window");
-        hyprland
+        hyperwm
             .fullscreen_modes
             .set([("a1".to_owned(), 2)].into_iter().collect());
         assert!(f.screen.frame_hidden.get());
@@ -2992,7 +3039,7 @@ pub(crate) mod tests {
         let content = f.screen.window_content().expect("the window");
         assert!(content.surface_rect.visible.get());
         assert_eq!(content.surface_rect.opacity.get(), 1.0);
-        hyprland.clients.set(vec![window("a1", 2)]);
+        hyperwm.clients.set(vec![window("a1", 2)]);
         assert!(!f.screen.frame_hidden.get(), "on another workspace");
         assert!(!content.surface_rect.visible.get());
     }
@@ -3176,8 +3223,8 @@ pub(crate) mod tests {
         let f = fixture_with(TABLET, 720.0, 1280.0);
         f.shell.shell_state.open_shade(SCREEN, "notifications");
         f.run(600);
-        let hyprland = &f.shell.services.hyprland;
-        let before = hyprland.dispatched().len();
+        let hyperwm = &f.shell.services.hyperwm;
+        let before = hyperwm.dispatched().len();
         let surface = f.screen.headless_window().expect("the window");
         surface.headless().motion(
             MotionAction::Down,
@@ -3185,7 +3232,7 @@ pub(crate) mod tests {
             Point::new(300.0, 600.0),
             Duration::from_millis(f.now.get()),
         );
-        let dispatched = hyprland.dispatched();
+        let dispatched = hyperwm.dispatched();
         assert!(
             dispatched[before..]
                 .iter()

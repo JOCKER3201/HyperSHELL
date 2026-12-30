@@ -10,12 +10,18 @@
 // PORT: the raise records (`raiseRecords`, a JS object in creation order) are a private list stepped by their own
 // `FrameAnimation` on ShellState's clock, as the drawer's are; the pending overlays are a `PendingOverlay`.
 //
-// PORT: coveredByFullscreen asks raise.js's covered with the windows of `HyprlandState::clients` and their modes from
-// `HyprlandState::fullscreen_modes`; the QML's `activeWorkspace.hasFullscreen` test before it is only a shortcut (both
+// PORT: coveredByFullscreen asks raise.js's covered with the windows of `HyperwmState::clients` and their modes from
+// `HyperwmState::fullscreen_modes`; the QML's `activeWorkspace.hasFullscreen` test before it is only a shortcut (both
 // models come from the same re-fetch, so `covered` alone gives the same answer). The QML's
 // `Hyprland.refreshToplevels()` on fullscreen, openwindow, closewindow, movewindowv2, workspacev2, focusedmonv2 and
-// changefloatingmode has no counterpart: hypertk-svc-hyprland re-fetches the clients and workspaces on the window
+// changefloatingmode has no counterpart: hypertk-svc-hyperwm re-fetches the clients and workspaces on the window
 // events, and the workspaces and monitors on the workspace and focus events, by itself.
+//
+// PORT: home no longer raises the shell (docs/SHELL.md, "Home"): home is HyperWM's own (HyperWM's docs/HOME.md; its
+// `home` dispatcher): the windows of the output stay in place, hidden (`visible: false`, `acceptsInput: false`), and
+// the desktop stays on its own layer below them. `homeScreens` follows the compositor's home state. `raised` is only
+// the reveal over a fullscreen window now; the QML's rawEvent handler that ended home on `activewindowv2`,
+// `workspacev2` and `openwindow` is HyperWM's.
 //
 // PORT: endRevealIfIdle also counts the shade as out while it is open on the screen (`shadeScreen`). In the QML,
 // ShadeScreen's `shown` follows `shadeScreen` synchronously, so raiseSettled's `openShade` has put the shade's hold in
@@ -24,7 +30,11 @@
 // reveal would end under the shade it was for and the shell would go back while the shade opens. The shade's hold
 // still keeps the reveal up while the shade goes back after it closed.
 //
-// Owner: next-core (docs/NEXT-PORT.md).
+// PORT: the shell runs inside HyperWM (docs/SHELL-P7.md section 3): `go_home` and `leave_home` ask the compositor
+// (`Host::dispatch("home", ...)` through `Compositor::dispatch`), and `home_screens` and `home_entered` are written by
+// the embedded events' handler from `Event::Home` and `OutputInfo::home` (contract 1.4).
+//
+// Owner: next-core (docs/NEXT-PORT.md); the compositor's home and events: shell-state (P7).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,17 +43,18 @@ use std::rc::Rc;
 use hyper_shell_logic::app_drawer::all_apps_layout::Mode;
 use hyper_shell_logic::core::drawer::{self, ReleaseMotion};
 use hyper_shell_logic::core::profile::Edge;
-use hyper_shell_logic::core::raise::{self, CoverWindow, MonitorWorkspace};
+use hyper_shell_logic::core::raise::{self, CoverWindow};
+use hyper_shell_logic::core::transient_bar::{self, PullAction, TransientBars};
 use hyper_shell_logic::geometry::Rect;
 use hypertk::{
     FrameAnimation, IpcHandler, IpcServer, IpcType, IpcValue, Memo, Prop, Signal, Subscription,
+    Timer,
 };
-use hypertk_svc_hyprland::Event;
 
 use crate::core::version::VERSION;
 
 use crate::core::settings::Settings;
-use crate::services::hyprland::HyprlandState;
+use crate::services::hyperwm::HyperwmState;
 use crate::services::toplevels::WindowSnapshot;
 use crate::widgets::folder_icon::PreviewItem;
 use crate::widgets::item_menu::MenuAction;
@@ -207,17 +218,23 @@ pub struct ShellState {
     pub power_menu_screen: Prop<String>,
     /// `locked`: set by the lock screen module (P4) while the session is locked; locking closes everything.
     pub locked: Prop<bool>,
-    /// `homeScreens`: per output, the shell over the windows, in the overlay layer (the wallpaper and the frame:
-    /// `raised`): the desktop and the frame with the panel and the dock come in together, growing from the screen's
-    /// middle as they become opaque (`raise`), and go back the same way. Home is the shell raised by the dock's home
-    /// button or a quick swipe up from the bottom edge, as Android's home screen comes over the apps: no window is
-    /// minimized, they stay where they are, covered, until a window takes the focus, a window opens or the screen shows
-    /// another workspace. All apps and the shade do not raise it: the frame draws their surfaces over the windows. Only
-    /// a window in Hyprland's fullscreen mode covers the frame, and over one the shell comes up first and all apps or
-    /// the shade open once it is up, and it goes back once they have closed (`reveal_screens`, `pending_overlays`).
+    /// `homeScreens`: the outputs that are home in HyperWM (`Event::Home`, `OutputInfo::home`): their windows stay in
+    /// place, hidden. Home comes with the dock's home button, HyperWM's own gestures, and `shell toggleHome` (a lone
+    /// Super press in HyperDE); the desktop is never raised over the windows. When the windows come back is HyperWM's
+    /// (home again, a window activated or opened there). All apps and the shade do not raise the shell
+    /// either: the frame draws their surfaces over the windows. Only a window in HyperWM's fullscreen mode covers the
+    /// frame, and over one the shell comes up first and all apps or the shade open once it is up, and it goes back once
+    /// they have closed (`reveal_screens`, `pending_overlays`).
     pub home_screens: Prop<BTreeSet<String>>,
+    /// The outputs of `home_screens` whose windows HyperWM has hidden: the desktop takes the keyboard only then, as a
+    /// surface holding it exclusively would keep HyperWM from taking the focus off the windows.
+    pub home_entered: Prop<BTreeSet<String>>,
     /// `revealScreens`: the outputs where the shell is up over a fullscreen window for all apps or the shade.
     pub reveal_screens: Prop<BTreeSet<String>>,
+    /// `transientBars`: the outputs that show the top bar alone over a fullscreen window (Android's immersive mode:
+    /// the first pull from the top edge shows it, it hides after `transient_bar::HIDE_MS` without a touch or the pointer
+    /// on it, and a second pull or a tap on it opens the shade).
+    pub transient_bars: Prop<BTreeSet<String>>,
     /// `pendingOverlays`: output → what opens once the shell is up over a fullscreen window there.
     pub pending_overlays: Prop<BTreeMap<String, PendingOverlay>>,
     /// `overlayHolds`: output → the keys of overlays besides all apps showing there, which keep a reveal up (the shade
@@ -238,8 +255,8 @@ pub struct ShellState {
     pub drawer_progress: Prop<BTreeMap<String, f64>>,
     /// `drawerStates`.
     pub drawer_states: Prop<BTreeMap<String, DrawerState>>,
-    /// `drawerKeyboard`: output → all apps holds the keyboard there, for its search (`drawer::holds_keyboard`): from its
-    /// coming in or being open until it goes, but not while a finger pulls it in from closed, so that no window's
+    /// `drawerKeyboard`: output → all apps holds the keyboard there, for its search (`drawer::holds_keyboard`): from
+    /// its coming in or being open until it goes, but not while a finger pulls it in from closed, so that no window's
     /// keyboard changes under that finger.
     pub drawer_keyboard: Prop<BTreeMap<String, bool>>,
     /// `drawerMetrics`.
@@ -264,10 +281,14 @@ pub struct ShellState {
     raise_records: RefCell<Vec<(String, RaiseRecord)>>,
     /// `raiseFrames`: steps the shell's ways up and down on every frame while any of them goes on.
     raise_frames: FrameAnimation,
-    hyprland: Rc<HyprlandState>,
+    hyperwm: Rc<HyperwmState>,
     screen_names: Memo<Vec<String>>,
     /// `Date.now()` (tests set their own clock).
     now: RefCell<Rc<dyn Fn() -> f64>>,
+    /// Which bars show and when they hide ([`ShellState::transient_bars`] is its published list).
+    bars: RefCell<TransientBars>,
+    /// Checks the bars' time while any shows.
+    bar_timer: Timer,
     _subscriptions: RefCell<Vec<Subscription>>,
 }
 
@@ -318,15 +339,15 @@ struct DrawerMotion {
     reason = "part of Core/ShellState.qml's interface, used by later phases' modules (docs/SHELL.md section 14)"
 )]
 impl ShellState {
-    /// Nothing open. Follows Hyprland's raw events (home ends on `activewindowv2` with a window and on `workspacev2`
-    /// on the focused screen, and on `openwindow` on the screens showing the window's workspace) and `locked` (locking
-    /// closes everything).
+    /// Nothing open; home follows HyperWM's (written by the embedded events' handler); locking closes everything.
     pub fn new(
         settings: &Rc<Settings>,
-        hyprland: &Rc<HyprlandState>,
+        hyperwm: &Rc<HyperwmState>,
         screen_names: Memo<Vec<String>>,
     ) -> Rc<ShellState> {
         let _ = settings;
+        let home_screens = Prop::new(BTreeSet::new());
+        let home_entered = Prop::new(BTreeSet::new());
         let state = Rc::new(ShellState {
             app_drawer_screen: Prop::new(String::new()),
             recents_screen: Prop::new(String::new()),
@@ -334,8 +355,10 @@ impl ShellState {
             shade_panel: Prop::new("notifications".to_owned()),
             power_menu_screen: Prop::new(String::new()),
             locked: Prop::new(false),
-            home_screens: Prop::new(BTreeSet::new()),
+            home_screens,
+            home_entered,
             reveal_screens: Prop::new(BTreeSet::new()),
+            transient_bars: Prop::new(BTreeSet::new()),
             pending_overlays: Prop::new(BTreeMap::new()),
             overlay_holds: Prop::new(BTreeMap::new()),
             desktop_raised: Prop::new(BTreeMap::new()),
@@ -354,7 +377,9 @@ impl ShellState {
             drawer_frames: FrameAnimation::new(),
             raise_records: RefCell::new(Vec::new()),
             raise_frames: FrameAnimation::new(),
-            hyprland: hyprland.clone(),
+            bars: RefCell::new(TransientBars::default()),
+            bar_timer: Timer::with_interval(std::time::Duration::from_millis(250)),
+            hyperwm: hyperwm.clone(),
             screen_names,
             now: RefCell::new(Rc::new(crate::core::now_ms)),
             _subscriptions: RefCell::new(Vec::new()),
@@ -381,34 +406,95 @@ impl ShellState {
                 state.step_raises();
             }
         }));
-        // Home ends on a screen when a window takes the focus there (Hyprland focuses the monitor with it), when a
-        // window opens there, whoever opened it, or when the screen shows another workspace: the windows come back.
+        // The bars' time runs while one shows.
+        state.bar_timer.repeat.set(true);
+        {
+            let bars = state.transient_bars.clone();
+            state
+                .bar_timer
+                .running
+                .bind(move || bars.with(|bars| !bars.is_empty()));
+        }
         let weak = Rc::downgrade(&state);
-        subscriptions.push(hyprland.raw_event.connect(move |event| {
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            // focusedScreen() inside the rawEvent handler: the focused monitor as of this event.
-            let focused = || {
-                state
-                    .hyprland
-                    .event_focused_monitor()
-                    .unwrap_or_else(|| state.focused_screen())
-            };
-            match event {
-                Event::ActiveWindowV2 { address: Some(_) } | Event::WorkspaceV2 { .. } => {
-                    state.leave_home(&focused());
-                }
-                Event::OpenWindow { workspace, .. } => {
-                    for screen in state.screens_showing(workspace, &focused()) {
-                        state.leave_home(&screen);
-                    }
-                }
-                _ => {}
+        subscriptions.push(state.bar_timer.triggered.connect(move |()| {
+            if let Some(state) = weak.upgrade() {
+                state.expire_transient_bars();
             }
         }));
         *state._subscriptions.borrow_mut() = subscriptions;
         state
+    }
+
+    /// The clock of the transient bars, ms.
+    fn bar_clock(&self) -> u64 {
+        self.now() as u64
+    }
+
+    /// Publishes the bars' screens.
+    fn publish_bars(&self) {
+        let screens: BTreeSet<String> = self.bars.borrow().screens().into_iter().collect();
+        if self
+            .transient_bars
+            .with_untracked(|shown| *shown != screens)
+        {
+            self.transient_bars.set(screens);
+        }
+    }
+
+    /// `transientBar(screen)` (tracked): the top bar shows alone on the screen.
+    pub fn transient_bar(&self, screen: &str) -> bool {
+        self.transient_bars.with(|bars| bars.contains(screen))
+    }
+
+    /// A pull from the top edge on `screen` (`""`: the focused one): over a fullscreen window the first one shows the
+    /// top bar only, as Android's immersive mode does; another while it shows, and a pull anywhere else, opens the
+    /// shade.
+    pub fn pull_from_top(&self, screen: &str) {
+        if self.locked.get_untracked() {
+            return;
+        }
+        let name = self.screen_or_focused(screen);
+        let shell_up = self.raised(&name) || self.shade_screen.get_untracked() == name;
+        let covered = hypertk::untracked(|| self.covered_by_fullscreen(&name));
+        let shown = self.bars.borrow().is_shown(&name);
+        match transient_bar::pull_action(covered, hypertk::untracked(|| shell_up), shown) {
+            PullAction::ShowBar => self.show_transient_bar(&name),
+            PullAction::OpenShade => self.open_shade(&name, "notifications"),
+        }
+    }
+
+    /// Shows the top bar alone on `screen` (its time starts again when it shows already).
+    pub fn show_transient_bar(&self, screen: &str) {
+        if self.locked.get_untracked() {
+            return;
+        }
+        let now = self.bar_clock();
+        self.bars.borrow_mut().show(screen, now);
+        self.publish_bars();
+    }
+
+    /// Hides the bar on `screen`.
+    pub fn hide_transient_bar(&self, screen: &str) {
+        let hidden = self.bars.borrow_mut().hide(screen);
+        if hidden {
+            self.publish_bars();
+        }
+    }
+
+    /// A touch or the pointer is on the bar of `screen` (`held`) or has left it: it stays while held and hides
+    /// `transient_bar::HIDE_MS` after.
+    pub fn hold_transient_bar(&self, screen: &str, held: bool) {
+        let now = self.bar_clock();
+        self.bars.borrow_mut().hold(screen, held, now);
+    }
+
+    /// Hides the bars whose time is up.
+    fn expire_transient_bars(&self) {
+        let now = self.bar_clock();
+        let gone = self.bars.borrow_mut().expire(now);
+        if !gone.is_empty() {
+            self.publish_bars();
+        }
     }
 
     /// `Date.now()`.
@@ -458,9 +544,9 @@ impl ShellState {
         });
     }
 
-    /// `focusedScreen()`: Hyprland's focused monitor, else the first screen, else "".
+    /// `focusedScreen()`: HyperWM's focused monitor, else the first screen, else "".
     pub fn focused_screen(&self) -> String {
-        if let Some(name) = self.hyprland.focused_monitor.get() {
+        if let Some(name) = self.hyperwm.focused_monitor.get() {
             return name;
         }
         self.screen_names
@@ -530,6 +616,11 @@ impl ShellState {
         self.recents_screen.set(String::new());
         self.shade_screen.set(String::new());
         self.power_menu_screen.set(String::new());
+        // The transient top bar gives way to whatever closes everything.
+        let bars = self.bars.borrow().screens();
+        for screen in bars {
+            self.hide_transient_bar(&screen);
+        }
         // What waited for the shell to come up over a fullscreen window opens no more.
         let pending: Vec<String> = self
             .pending_overlays
@@ -562,13 +653,18 @@ impl ShellState {
         self.home_screens.with(|screens| screens.contains(screen))
     }
 
-    /// `raised(screen)` (tracked): the shell is wanted over the windows there: home, or a reveal over a fullscreen
-    /// window.
-    pub fn raised(&self, screen: &str) -> bool {
-        self.is_home(screen) || self.reveal_screens.with(|screens| screens.contains(screen))
+    /// The screen is home and its windows have gone (tracked).
+    pub fn home_entered(&self, screen: &str) -> bool {
+        self.home_entered.with(|screens| screens.contains(screen))
     }
 
-    /// `goHome(screen)`.
+    /// `raised(screen)` (tracked): the shell is wanted over the windows there: a reveal over a fullscreen window.
+    /// Home does not raise it: the windows go under the desktop instead.
+    pub fn raised(&self, screen: &str) -> bool {
+        self.reveal_screens.with(|screens| screens.contains(screen))
+    }
+
+    /// `goHome(screen)`: the windows of the screen's active workspace go under the desktop (not while locked).
     pub fn go_home(&self, screen: &str) {
         if self.locked.get_untracked()
             || screen.is_empty()
@@ -576,38 +672,25 @@ impl ShellState {
         {
             return;
         }
-        self.home_screens.update(|screens| {
-            screens.insert(screen.to_owned());
-        });
-        self.sync_raise(screen);
+        self.ask_compositor_home("show", screen);
     }
 
-    /// `leaveHome(screen)`.
+    /// `leaveHome(screen)`: the screen's windows come back, the one that had the focus with the focus.
     pub fn leave_home(&self, screen: &str) {
         if !hypertk::untracked(|| self.is_home(screen)) {
             return;
         }
-        self.home_screens.update(|screens| {
-            screens.remove(screen);
-        });
-        self.sync_raise(screen);
+        self.ask_compositor_home("hide", screen);
     }
 
-    /// `screensShowing(workspaceName)`: the screens showing the workspace a window opened on (`focused` when none
-    /// does), from Hyprland's monitors and their active workspaces' names.
-    fn screens_showing(&self, workspace_name: &str, focused: &str) -> Vec<String> {
-        let names = self.hyprland.active_workspace_names.get_untracked();
-        let monitors: Vec<MonitorWorkspace> =
-            self.hyprland.monitor_places.with_untracked(|places| {
-                places
-                    .iter()
-                    .map(|place| MonitorWorkspace {
-                        name: place.name.clone(),
-                        workspace: names.get(&place.name).cloned().unwrap_or_default(),
-                    })
-                    .collect()
-            });
-        raise::screens_showing(&monitors, workspace_name, focused)
+    /// The compositor's `home` dispatcher (`show` or `hide` on the output); its `Event::Home` brings the state back
+    /// (`home_screens`, `home_entered`). Headless (no compositor) nothing happens.
+    fn ask_compositor_home(&self, action: &str, screen: &str) {
+        let Some(compositor) = self.hyperwm.compositor() else {
+            log::debug!("home {action} {screen}: no compositor");
+            return;
+        };
+        crate::embedded::host_calls::set_home(compositor, action, screen);
     }
 
     /// `raisedFully(screen)`: the shell is all the way up on screen: its way up is over.
@@ -625,6 +708,8 @@ impl ShellState {
     /// `reveal(screen, pending)`: brings the shell up over the fullscreen window on screen; `pending` opens once it is
     /// up.
     fn reveal(&self, screen: &str, pending: PendingOverlay) {
+        // The shell comes up whole: the bar that showed alone is part of it now.
+        self.hide_transient_bar(screen);
         self.pending_overlays.update(|overlays| {
             overlays.insert(screen.to_owned(), pending);
         });
@@ -871,12 +956,17 @@ impl ShellState {
             .with(|all| all.get(screen).copied() == Some(true))
     }
 
-    /// `coveredByFullscreen(screen)` (tracked): a window in Hyprland's fullscreen mode (internal mode 2) on the
-    /// workspace the screen shows, which Hyprland draws over the frame (a Top layer); a maximized one leaves the frame
-    /// shown (`raise::covered`). The windows' modes come from Hyprland's clients (`HyprlandState::fullscreen_modes`,
-    /// a missing entry being 0); no monitor, or a workspace id of -1: false.
+    /// `coveredByFullscreen(screen)` (tracked): a window in HyperWM's fullscreen mode (internal mode 2) on the
+    /// workspace the screen shows, which HyperWM draws over the frame (a Top layer); a maximized one leaves the frame
+    /// shown (`raise::covered`). The windows' modes come from HyperWM's clients (`HyperwmState::fullscreen_modes`,
+    /// a missing entry being 0); no monitor, or a workspace id of -1: false. While the screen is home nothing covers
+    /// it: HyperWM's `home` hides the windows where they are (its docs/HOME.md section 2.2); a window HyperWM reports
+    /// `hidden` covers nothing either.
     pub fn covered_by_fullscreen(&self, screen: &str) -> bool {
-        let workspace = self.hyprland.monitor_places.with(|places| {
+        if self.is_home(screen) {
+            return false;
+        }
+        let workspace = self.hyperwm.monitor_places.with(|places| {
             places
                 .iter()
                 .find(|place| place.name == screen)
@@ -885,10 +975,11 @@ impl ShellState {
         let Some(workspace) = workspace.filter(|&id| id != -1) else {
             return false;
         };
-        let windows: Vec<CoverWindow> = self.hyprland.fullscreen_modes.with(|modes| {
-            self.hyprland.clients.with(|clients| {
+        let windows: Vec<CoverWindow> = self.hyperwm.fullscreen_modes.with(|modes| {
+            self.hyperwm.clients.with(|clients| {
                 clients
                     .iter()
+                    .filter(|client| !client.hidden)
                     .map(|client| CoverWindow {
                         workspace: client.workspace,
                         fullscreen: modes.get(&client.address).copied().unwrap_or(0),
@@ -1308,8 +1399,9 @@ impl ShellState {
         }
     }
 
-    /// The IPC target `shell` (docs/SHELL.md, "IPC"): `drawer()`, `home()`, `toggleHome()`, `recents()`,
-    /// `shade(panel: string)`, `power()`, `lock()`, `close()`, `version(): string`, `wallpaper(path: string): string`.
+    /// The IPC target `shell` (docs/SHELL.md, "IPC"): `drawer()`, `home(action: string): string`, `toggleHome()`,
+    /// `recents()`, `shade(panel: string)`, `power()`, `lock()`, `close()`, `version(): string`,
+    /// `wallpaper(path: string): string`.
     pub fn register_ipc(
         self: &Rc<Self>,
         server: &IpcServer,
@@ -1329,13 +1421,40 @@ impl ShellState {
         void(&handler, "drawer", self, |state| {
             state.toggle_app_drawer("")
         });
-        // The desktop over the windows on the focused screen, as a quick swipe up from the bottom edge leaves it.
-        void(&handler, "home", self, |state| {
-            state.close_all();
-            state.go_home(&state.focused_screen());
-        });
-        // The desktop over the windows on the focused screen, or the windows back while it is there: the dock's home
-        // button, and a lone Super press in HyperDE.
+        // Home on the focused screen: "show" sends its windows under the desktop (as a quick swipe up from the bottom
+        // edge does), "hide" brings them back, "toggle" either; anything else is refused.
+        let weak = Rc::downgrade(self);
+        handler.function(
+            "home",
+            &[("action", IpcType::String)],
+            IpcType::String,
+            move |args| {
+                let Some(state) = weak.upgrade() else {
+                    return IpcValue::String(String::new());
+                };
+                let action = match args.first() {
+                    Some(IpcValue::String(action)) => action.as_str(),
+                    _ => "",
+                };
+                let screen = state.focused_screen();
+                match action {
+                    "show" => {
+                        state.close_all();
+                        state.go_home(&screen);
+                    }
+                    "hide" => state.leave_home(&screen),
+                    "toggle" => state.toggle_home(&screen),
+                    _ => {
+                        return IpcValue::String(format!(
+                            "unknown action {action:?}: show, hide or toggle"
+                        ));
+                    }
+                }
+                IpcValue::String(String::new())
+            },
+        );
+        // The windows of the focused screen under the desktop, or back while they are there: the dock's home button,
+        // and a lone Super press in HyperDE.
         void(&handler, "toggleHome", self, |state| state.toggle_home(""));
         void(&handler, "recents", self, |state| state.toggle_recents(""));
         let weak = Rc::downgrade(self);
@@ -1435,16 +1554,15 @@ mod tests {
     use hypertk::core::EventLoop;
     use hypertk::core::testing::ShortTempDir;
     use hypertk::{IpcServer, IpcValue, Prop};
-    use hypertk_svc_hyprland::{Address, Event};
 
     use super::*;
     use crate::core::settings::Settings;
     use crate::ipc::testing::call;
-    use crate::services::hyprland::{ClientInfo, HyprlandState, MonitorPlace};
+    use crate::services::hyperwm::{ClientInfo, HyperwmState, MonitorPlace};
 
     struct Fixture {
         state: Rc<ShellState>,
-        hyprland: Rc<HyprlandState>,
+        hyperwm: Rc<HyperwmState>,
         settings: Rc<Settings>,
         names: Prop<Vec<String>>,
         clock: Rc<Cell<f64>>,
@@ -1452,19 +1570,61 @@ mod tests {
 
     fn fixture() -> Fixture {
         let settings = Settings::in_memory(true);
-        let hyprland = HyprlandState::headless();
+        let hyperwm = HyperwmState::headless();
         let names = Prop::new(vec!["A".to_owned(), "B".to_owned()]);
-        let state = ShellState::new(&settings, &hyprland, names.read_only());
+        let state = ShellState::new(&settings, &hyperwm, names.read_only());
         let clock = Rc::new(Cell::new(1000.0));
         let time = clock.clone();
         state.set_clock(move || time.get());
         Fixture {
             state,
-            hyprland,
+            hyperwm,
             settings,
             names,
             clock,
         }
+    }
+
+    /// A fixture inside HyperWM: outputs A (focused) and B on a recording host. Going home is the compositor's `home`
+    /// dispatcher; its answer, the Home event, is what [`compositor_home`] writes.
+    fn embedded_fixture() -> (
+        Fixture,
+        Rc<crate::services::hyperwm::testing::RecordingHost>,
+    ) {
+        use crate::services::hyperwm::testing;
+        use hypertk::embedded::contract::{OutputId, Snapshot};
+        let mut a = testing::output(1, "A", 0.0);
+        a.focused = true;
+        let b = testing::output(2, "B", 1920.0);
+        let mut snapshot = Snapshot::default();
+        snapshot.outputs = vec![a, b];
+        snapshot.focus.output = Some(OutputId(1));
+        let (host, compositor) = testing::compositor(snapshot);
+        let settings = Settings::in_memory(true);
+        let hyperwm = HyperwmState::embedded(compositor);
+        let names = Prop::new(vec!["A".to_owned(), "B".to_owned()]);
+        let state = ShellState::new(&settings, &hyperwm, names.read_only());
+        let clock = Rc::new(Cell::new(1000.0));
+        let time = clock.clone();
+        state.set_clock(move || time.get());
+        (
+            Fixture {
+                state,
+                hyperwm,
+                settings,
+                names,
+                clock,
+            },
+            host,
+        )
+    }
+
+    /// What the embedded events' handler writes on the compositor's Home event (embedded/events.rs): the outputs that
+    /// are home.
+    fn compositor_home(f: &Fixture, screens: &[&str]) {
+        f.state
+            .home_screens
+            .set(screens.iter().map(|screen| (*screen).to_owned()).collect());
     }
 
     fn phone() -> DrawerMetrics {
@@ -1602,9 +1762,9 @@ mod tests {
     fn the_focused_screen_falls_back_to_the_first() {
         let f = fixture();
         assert_eq!(f.state.focused_screen(), "A");
-        f.hyprland.focused_monitor.set(Some("B".into()));
+        f.hyperwm.focused_monitor.set(Some("B".into()));
         assert_eq!(f.state.focused_screen(), "B");
-        f.hyprland.focused_monitor.set(None);
+        f.hyperwm.focused_monitor.set(None);
         f.names.set(Vec::new());
         assert_eq!(f.state.focused_screen(), "");
     }
@@ -1680,11 +1840,12 @@ mod tests {
     #[test]
     fn home_raise_and_keyboard_holds() {
         let f = fixture();
-        f.state.go_home("A");
-        assert!(f.state.is_home("A") && f.state.raised("A"));
+        compositor_home(&f, &["A"]);
+        assert!(f.state.is_home("A"));
+        assert!(!f.state.raised("A"), "home raises nothing");
         f.state.go_home("");
         assert_eq!(f.state.home_screens.get().len(), 1);
-        f.state.leave_home("A");
+        compositor_home(&f, &[]);
         assert!(!f.state.raised("A"));
         // An overlay's hold keeps a reveal up; it raises nothing by itself.
         f.state.hold_overlay("A", "shade", true);
@@ -1723,58 +1884,9 @@ mod tests {
         assert_eq!(f.state.drawer_metrics_of("Z"), DrawerMetrics::default());
     }
 
-    #[test]
-    fn hyprland_events_end_home() {
-        let f = fixture();
-        f.state.go_home("A");
-        // activewindowv2 with no window (",") keeps home.
-        f.hyprland
-            .raw_event
-            .emit(Event::ActiveWindowV2 { address: None });
-        assert!(f.state.is_home("A"));
-        f.hyprland.raw_event.emit(Event::ActiveWindowV2 {
-            address: Some(Address(0x55d0_c0ff_ee00)),
-        });
-        assert!(!f.state.is_home("A"));
-        f.state.go_home("A");
-        f.hyprland.raw_event.emit(Event::WorkspaceV2 {
-            address: "2".into(),
-            name: "2".into(),
-        });
-        assert!(!f.state.is_home("A"));
-        // A window that opens ends home on the screens showing its workspace (ADDRESS,WORKSPACENAME,CLASS,TITLE),
-        // whoever opened it, and on the focused one when none does.
-        show_workspaces(&f, &[("A", 1, "1"), ("B", 2, "2")]);
-        f.hyprland.focused_monitor.set(Some("A".into()));
-        f.state.go_home("A");
-        f.state.go_home("B");
-        let open_window = |workspace: &str| Event::OpenWindow {
-            address: Address(0x55d0_c0ff_ee01),
-            workspace: workspace.into(),
-            class: "foot".into(),
-            title: "foot".into(),
-        };
-        f.hyprland.raw_event.emit(open_window("2"));
-        assert!(f.state.is_home("A"));
-        assert!(!f.state.is_home("B"));
-        f.state.go_home("B");
-        f.hyprland.raw_event.emit(open_window("7"));
-        assert!(!f.state.is_home("A"), "none shows it: the focused screen");
-        assert!(f.state.is_home("B"));
-        // As of the event: the focused monitor then.
-        f.state.go_home("A");
-        f.hyprland
-            .emit_raw(open_window("special:scratch"), Some("B".into()));
-        assert!(f.state.is_home("A"));
-        assert!(!f.state.is_home("B"));
-        // Other events keep home.
-        f.hyprland.raw_event.emit(Event::ConfigReloaded);
-        assert!(f.state.is_home("A"));
-    }
-
-    /// Hyprland's monitors (`name`, active workspace's id and name).
+    /// HyperWM's monitors (`name`, active workspace's id and name).
     fn show_workspaces(f: &Fixture, monitors: &[(&str, i64, &str)]) {
-        f.hyprland.monitor_places.set(
+        f.hyperwm.monitor_places.set(
             monitors
                 .iter()
                 .map(|&(name, id, _)| MonitorPlace {
@@ -1784,7 +1896,7 @@ mod tests {
                 })
                 .collect(),
         );
-        f.hyprland.active_workspace_names.set(
+        f.hyperwm.active_workspace_names.set(
             monitors
                 .iter()
                 .map(|&(name, _, workspace)| (name.to_owned(), workspace.to_owned()))
@@ -1792,9 +1904,9 @@ mod tests {
         );
     }
 
-    /// Hyprland's windows: (address, workspace id, internal fullscreen mode; `None` leaves the mode out).
+    /// HyperWM's windows: (address, workspace id, internal fullscreen mode; `None` leaves the mode out).
     fn windows(f: &Fixture, windows: &[(&str, i64, Option<u8>)]) {
-        f.hyprland.clients.set(
+        f.hyperwm.clients.set(
             windows
                 .iter()
                 .map(|&(address, workspace, _)| ClientInfo {
@@ -1804,7 +1916,7 @@ mod tests {
                 })
                 .collect(),
         );
-        f.hyprland.fullscreen_modes.set(
+        f.hyperwm.fullscreen_modes.set(
             windows
                 .iter()
                 .filter_map(|&(address, _, mode)| Some((address.to_owned(), mode?)))
@@ -1812,7 +1924,7 @@ mod tests {
         );
     }
 
-    /// A window in Hyprland's fullscreen mode on A's workspace 1; B shows workspace 2.
+    /// A window in HyperWM's fullscreen mode on A's workspace 1; B shows workspace 2.
     fn cover_a(f: &Fixture) {
         show_workspaces(f, &[("A", 1, "1"), ("B", 2, "2")]);
         windows(f, &[("a1", 1, Some(2))]);
@@ -1827,13 +1939,25 @@ mod tests {
         f.state.desktop_raised.get().get(screen).copied() == Some(true)
     }
 
+    /// The shell wanted up over the windows on `screen`, or not (a reveal's own part, without what it waits for).
+    fn set_reveal(f: &Fixture, screen: &str, up: bool) {
+        f.state.reveal_screens.update(|screens| {
+            if up {
+                screens.insert(screen.to_owned());
+            } else {
+                screens.remove(screen);
+            }
+        });
+        f.state.sync_raise(screen);
+    }
+
     // raise.js: the whole way up takes 300 ms on emphasized decelerate, down 300 ms on emphasized accelerate; the shell
     // is in the overlay layer from the start of its way up to the end of its way down.
     #[test]
     fn the_shell_comes_up_and_goes_back_on_the_clock() {
         let f = fixture();
         assert_eq!(raise::DURATION_MS, 300.0);
-        f.state.go_home("A");
+        set_reveal(&f, "A", true);
         assert!(desktop_raised(&f, "A"), "into the overlay layer at once");
         assert_eq!(raise_progress(&f, "A"), None, "published by the frames");
         assert!(f.state.raise_frames.running().get());
@@ -1851,7 +1975,7 @@ mod tests {
         assert!(desktop_raised(&f, "A"));
         assert!(!f.state.raise_frames.running().get(), "nothing moves");
         // Down: still in the overlay layer until it has gone back.
-        f.state.leave_home("A");
+        set_reveal(&f, "A", false);
         assert!(desktop_raised(&f, "A"));
         assert!(f.state.raise_frames.running().get());
         f.clock.set(1450.0);
@@ -1871,16 +1995,95 @@ mod tests {
         assert!(!desktop_raised(&f, "B"));
     }
 
+    // Android's immersive mode: over a fullscreen window the first pull from the top edge shows the top bar only.
+    #[test]
+    fn the_first_pull_over_a_fullscreen_window_shows_only_the_top_bar() {
+        let f = fixture();
+        cover_a(&f);
+        f.state.pull_from_top("A");
+        assert!(f.state.transient_bar("A"));
+        assert!(!f.state.transient_bar("B"));
+        assert!(f.state.shade_screen.get().is_empty(), "no shade");
+        assert!(f.state.pending_overlays.get().is_empty());
+        assert!(!f.state.raised("A"), "the shell does not come up whole");
+        assert!(!desktop_raised(&f, "A"));
+    }
+
+    #[test]
+    fn the_top_bar_hides_after_three_seconds_without_a_touch() {
+        use hyper_shell_logic::core::transient_bar::HIDE_MS;
+        let f = fixture();
+        cover_a(&f);
+        f.state.pull_from_top("A");
+        f.clock.set(1000.0 + HIDE_MS as f64 - 1.0);
+        f.state.expire_transient_bars();
+        assert!(f.state.transient_bar("A"));
+        f.clock.set(1000.0 + HIDE_MS as f64);
+        f.state.expire_transient_bars();
+        assert!(!f.state.transient_bar("A"));
+        // A touch or the pointer on the bar keeps it, and its time starts again when it leaves.
+        f.clock.set(10_000.0);
+        f.state.pull_from_top("A");
+        f.state.hold_transient_bar("A", true);
+        f.clock.set(60_000.0);
+        f.state.expire_transient_bars();
+        assert!(f.state.transient_bar("A"));
+        f.state.hold_transient_bar("A", false);
+        f.clock.set(60_000.0 + HIDE_MS as f64);
+        f.state.expire_transient_bars();
+        assert!(!f.state.transient_bar("A"));
+    }
+
+    #[test]
+    fn a_second_pull_while_the_bar_shows_opens_the_shade() {
+        let f = fixture();
+        cover_a(&f);
+        f.state.pull_from_top("A");
+        assert!(f.state.transient_bar("A"));
+        f.state.pull_from_top("A");
+        assert!(
+            !f.state.transient_bar("A"),
+            "the bar is part of the shell now"
+        );
+        // Over a fullscreen window the shell comes up first, the shade opens once it is up.
+        assert!(f.state.raised("A"));
+        assert!(matches!(
+            f.state.pending_overlays.get().get("A"),
+            Some(PendingOverlay::Shade { .. })
+        ));
+    }
+
+    #[test]
+    fn without_a_fullscreen_window_a_pull_opens_the_shade_at_once() {
+        let f = fixture();
+        show_workspaces(&f, &[("A", 1, "1"), ("B", 2, "2")]);
+        f.state.pull_from_top("A");
+        assert!(!f.state.transient_bar("A"));
+        assert_eq!(f.state.shade_screen.get(), "A");
+    }
+
+    #[test]
+    fn closing_everything_and_locking_take_the_top_bar_away() {
+        let f = fixture();
+        cover_a(&f);
+        f.state.pull_from_top("A");
+        f.state.close_all();
+        assert!(!f.state.transient_bar("A"));
+        f.state.locked.set(true);
+        f.state.pull_from_top("A");
+        assert!(!f.state.transient_bar("A"), "nothing while locked");
+    }
+
     // A way cut short turns back from where it is and takes its part of the time.
     #[test]
     fn a_way_cut_short_turns_back_from_where_it_is() {
         let f = fixture();
-        f.state.go_home("A");
+        set_reveal(&f, "A", true);
         f.clock.set(1100.0);
         f.state.step_raises();
         let reached = drawer::ease("emphasizedDecelerate", 100.0 / 300.0);
         assert_eq!(raise_progress(&f, "A"), Some(reached));
-        f.state.leave_home("A");
+        set_reveal(&f, "A", false);
         let back = f.state.existing_raise("A").unwrap();
         let way = back.motion.unwrap();
         assert_eq!((way.from, way.to, way.start), (reached, 0.0, 1100.0));
@@ -1893,7 +2096,7 @@ mod tests {
             Some(reached - reached * drawer::ease("emphasizedAccelerate", 0.5))
         );
         // Up again on the way down: from where it is, the rest of the time.
-        f.state.go_home("A");
+        set_reveal(&f, "A", true);
         let up = f.state.existing_raise("A").unwrap().motion.unwrap();
         let from = raise_progress(&f, "A").unwrap();
         assert_eq!((up.from, up.to), (from, 1.0));
@@ -1909,36 +2112,66 @@ mod tests {
         assert!(desktop_raised(&f, "A"));
     }
 
-    // The dock's home button: home on its screen (closing everything), the windows back if it is home already.
+    // The dock's home button: home on its screen (closing everything), the windows back if it is home already; the
+    // compositor's `home` dispatcher does it and its Home event says so.
     #[test]
     fn toggle_home_goes_home_and_back() {
-        let f = fixture();
+        use crate::services::hyperwm::testing::dispatched;
+        let (f, host) = embedded_fixture();
         f.state.open_shade("B", "");
         f.state.toggle_home("A");
         assert_eq!(f.state.shade_screen.get(), "", "everything closes");
-        assert!(f.state.is_home("A") && f.state.raised("A"));
-        assert!(desktop_raised(&f, "A"));
+        assert_eq!(dispatched(&host), ["home show A"]);
+        assert!(!f.state.is_home("A"), "the state comes from the Home event");
+        compositor_home(&f, &["A"]);
+        assert!(
+            !f.state.raised("A") && !desktop_raised(&f, "A"),
+            "the desktop is never raised over the windows"
+        );
         f.state.recents_screen.set("B".into());
         f.state.toggle_home("A");
-        assert!(!f.state.is_home("A") && !f.state.raised("A"));
+        assert_eq!(dispatched(&host), ["home show A", "home hide A"]);
+        compositor_home(&f, &[]);
         assert_eq!(
             f.state.recents_screen.get(),
             "B",
             "leaving home closes nothing"
         );
         // "" is the focused screen.
-        f.hyprland.focused_monitor.set(Some("B".into()));
+        f.hyperwm.focused_monitor.set(Some("B".into()));
         f.state.toggle_home("");
-        assert!(f.state.is_home("B"));
+        assert_eq!(
+            dispatched(&host).last().map(String::as_str),
+            Some("home show B")
+        );
+        compositor_home(&f, &["B"]);
         f.state.toggle_home("");
-        assert!(!f.state.is_home("B"));
+        assert_eq!(
+            dispatched(&host).last().map(String::as_str),
+            Some("home hide B")
+        );
+        compositor_home(&f, &[]);
         // Locked: no home.
         f.state.locked.set(true);
         f.state.toggle_home("A");
-        assert!(!f.state.is_home("A"));
+        assert_eq!(dispatched(&host).len(), 4);
     }
 
-    // Only Hyprland's fullscreen mode (2) on the workspace a screen shows covers it.
+    // At home nothing covers the screen (HyperWM's `home` hides the windows where they are and tells no IPC client),
+    // and a window HyperWM reports hidden covers nothing.
+    #[test]
+    fn home_and_hidden_windows_cover_nothing() {
+        let f = fixture();
+        cover_a(&f);
+        compositor_home(&f, &["A"]);
+        assert!(!f.state.covered_by_fullscreen("A"), "home");
+        compositor_home(&f, &[]);
+        assert!(f.state.covered_by_fullscreen("A"), "back from home");
+        f.hyperwm.clients.update(|clients| clients[0].hidden = true);
+        assert!(!f.state.covered_by_fullscreen("A"), "hidden");
+    }
+
+    // Only HyperWM's fullscreen mode (2) on the workspace a screen shows covers it.
     #[test]
     fn only_a_fullscreen_window_on_the_active_workspace_covers_the_screen() {
         let f = fixture();
@@ -2138,10 +2371,10 @@ mod tests {
         f.state.close_all();
         assert!(f.state.pending_overlays.get().is_empty());
         assert!(!f.state.reveal_screens.get().contains("A"));
-        // Fully up already (home): all apps opens at once, no reveal.
-        f.state.go_home("A");
-        f.clock.set(2000.0);
-        f.state.step_raises();
+        // Home: HyperWM hides the windows where they are, nothing covers the screen, and all apps opens at once, no
+        // reveal.
+        compositor_home(&f, &["A"]);
+        assert!(!f.state.covered_by_fullscreen("A"));
         f.state.open_app_drawer("A");
         assert_eq!(f.state.drawer_state("A"), DrawerState::Opening);
         assert!(f.state.pending_overlays.get().is_empty());
@@ -2227,26 +2460,9 @@ mod tests {
     }
 
     #[test]
-    fn home_ends_on_the_monitor_focused_as_of_the_event() {
-        // A layer with the keyboard closes on B: Hyprland sends focusedmon>>A, activewindowv2 (A's window) and
-        // focusedmon>>B in one read; QML's handler runs with focusedMonitor A and leaves home on A (observed in the
-        // rig). The adapter's props may already show B when the event is passed on.
-        let f = fixture();
-        f.state.go_home("A");
-        f.hyprland.focused_monitor.set(Some("B".into()));
-        f.hyprland.emit_raw(
-            Event::ActiveWindowV2 {
-                address: Some(Address(0x55d0_c0ff_ee00)),
-            },
-            Some("A".into()),
-        );
-        assert!(!f.state.is_home("A"));
-        assert_eq!(f.hyprland.event_focused_monitor().as_deref(), Some("B"));
-    }
-
-    #[test]
     fn the_shell_target_answers_every_function() {
-        let f = fixture();
+        use crate::services::hyperwm::testing::dispatched;
+        let (f, host) = embedded_fixture();
         let event_loop = EventLoop::new().unwrap();
         let dir = ShortTempDir::new("hsshell").unwrap();
         let server = IpcServer::bind_at(&dir.path().join("ipc.sock")).unwrap();
@@ -2275,7 +2491,7 @@ mod tests {
             signatures,
             [
                 "drawer(): void",
-                "home(): void",
+                "home(action: string): string",
                 "toggleHome(): void",
                 "recents(): void",
                 "shade(panel: string): void",
@@ -2301,12 +2517,30 @@ mod tests {
         assert_eq!(f.state.power_menu_screen.get(), "A");
         assert_eq!(ok("close", &[]), Ok(IpcValue::Void));
         assert_eq!(f.state.power_menu_screen.get(), "");
-        assert_eq!(ok("home", &[]), Ok(IpcValue::Void));
-        assert!(f.state.is_home("A"));
+        // Home is the compositor's: each call is its `home` dispatcher, and its Home event brings the state back.
+        assert_eq!(ok("home", &["show"]), Ok(IpcValue::String(String::new())));
+        assert_eq!(dispatched(&host), ["home show A"]);
+        compositor_home(&f, &["A"]);
+        assert_eq!(ok("home", &["show"]), Ok(IpcValue::String(String::new())));
+        assert_eq!(dispatched(&host).len(), 1, "show while home asks nothing");
+        assert_eq!(ok("home", &["hide"]), Ok(IpcValue::String(String::new())));
+        assert_eq!(dispatched(&host)[1], "home hide A");
+        compositor_home(&f, &[]);
+        assert_eq!(ok("home", &["toggle"]), Ok(IpcValue::String(String::new())));
+        assert_eq!(dispatched(&host)[2], "home show A");
+        compositor_home(&f, &["A"]);
+        assert_eq!(
+            ok("home", &["up"]),
+            Ok(IpcValue::String(
+                "unknown action \"up\": show, hide or toggle".into()
+            ))
+        );
+        assert_eq!(dispatched(&host).len(), 3);
         assert_eq!(ok("toggleHome", &[]), Ok(IpcValue::Void));
-        assert!(!f.state.is_home("A"));
+        assert_eq!(dispatched(&host)[3], "home hide A");
+        compositor_home(&f, &[]);
         assert_eq!(ok("toggleHome", &[]), Ok(IpcValue::Void));
-        assert!(f.state.is_home("A"));
+        assert_eq!(dispatched(&host)[4], "home show A");
         let locks = Rc::new(RefCell::new(0));
         let counter = locks.clone();
         let _subscription = f
@@ -2334,5 +2568,53 @@ mod tests {
         );
         assert_eq!(f.settings.wallpaper.get(), "");
         assert!(ok("nothing", &[]).is_err());
+    }
+
+    // ---- Inside HyperWM (docs/SHELL-P7.md sections 3 and 7.1) ----
+
+    #[test]
+    fn embedded_home_is_the_compositors() {
+        use crate::services::hyperwm::testing;
+        let (host, compositor) = testing::compositor(testing::desk());
+        let hyperwm = HyperwmState::embedded(compositor);
+        let names = Prop::new(vec!["DP-1".to_owned(), "HDMI-A-1".to_owned()]);
+        let state = ShellState::new(&Settings::in_memory(true), &hyperwm, names.read_only());
+        // Going home asks the compositor, which answers with its Home event.
+        state.go_home("DP-1");
+        assert_eq!(testing::dispatched(&host), ["home show DP-1"]);
+        assert!(
+            !state.is_home("DP-1"),
+            "the state comes from the compositor's event"
+        );
+        // Not again while it is home, and not while locked.
+        state.home_screens.set(["DP-1".to_owned()].into());
+        state.go_home("DP-1");
+        assert_eq!(testing::dispatched(&host).len(), 1);
+        state.leave_home("HDMI-A-1");
+        assert_eq!(testing::dispatched(&host).len(), 1, "not home there");
+        state.leave_home("DP-1");
+        assert_eq!(
+            testing::dispatched(&host),
+            ["home show DP-1", "home hide DP-1"]
+        );
+        state.home_screens.set(Default::default());
+        state.locked.set(true);
+        state.go_home("HDMI-A-1");
+        assert_eq!(testing::dispatched(&host).len(), 2);
+    }
+
+    #[test]
+    fn embedded_the_fullscreen_cover_reads_the_compositors_windows() {
+        use crate::services::hyperwm::testing;
+        use hypertk::embedded::contract::window::FullscreenMode;
+        let mut snapshot = testing::desk();
+        snapshot.windows[1].fullscreen = FullscreenMode::Fullscreen;
+        let (_host, compositor) = testing::compositor(snapshot);
+        let hyperwm = HyperwmState::embedded(compositor);
+        let names = Prop::new(vec!["DP-1".to_owned(), "HDMI-A-1".to_owned()]);
+        let state = ShellState::new(&Settings::in_memory(true), &hyperwm, names.read_only());
+        assert!(state.covered_by_fullscreen("DP-1"));
+        assert!(!state.covered_by_fullscreen("HDMI-A-1"));
+        assert_eq!(state.focused_screen(), "DP-1");
     }
 }
